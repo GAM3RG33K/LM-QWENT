@@ -86,6 +86,68 @@ static void parser_cases(void) {
     CHECK(!lmq_dequant_row(2, blk, 50, out, 256), "unsupported type accepted");
 }
 
+
+static size_t put_tensor3(unsigned char *b, const char *name, uint32_t type, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t off) {
+    uint64_t nl = strlen(name); uint32_t nd = 3;
+    size_t p = 0;
+    memcpy(b + p, &nl, 8); p += 8; memcpy(b + p, name, nl); p += nl;
+    memcpy(b + p, &nd, 4); p += 4;
+    memcpy(b + p, &d0, 8); p += 8; memcpy(b + p, &d1, 8); p += 8; memcpy(b + p, &d2, 8); p += 8;
+    memcpy(b + p, &type, 4); p += 4; memcpy(b + p, &off, 8); p += 8;
+    return p;
+}
+
+static void loader_cases(void) {
+    unsigned char b[1024];
+    const char *err; char msg[160];
+    lmq_gguf *g; int fd;
+
+    /* unsupported codec (I8, type 24) refused, tensor named */
+    memset(b, 0, sizeof b);
+    size_t p = put_hdr(b, 3, 2, 0);
+    p += put_tensor(b + p, "good.weight", LMQ_TYPE_IQ1_S, 256, 0);
+    p += put_tensor(b + p, "bad.weight", 24, 64, 64);
+    fd = tmpfile_with(b, 1024); g = lmq_gguf_open_fd(fd, &err);
+    CHECK(g, "open: %s", err ? err : "");
+    if (g) {
+        CHECK(!lmq_gguf_check_codecs(g, msg, sizeof msg), "unsupported codec accepted");
+        CHECK(strstr(msg, "bad.weight") && strstr(msg, "24"), "message does not name tensor/type: %s", msg);
+        const char *need[] = { "good.weight", "token_embd.weight" };
+        CHECK(!lmq_gguf_require(g, need, 2, msg, sizeof msg) && strstr(msg, "token_embd.weight"), "missing tensor not named: %s", msg);
+        CHECK(lmq_gguf_require(g, need, 1, msg, sizeof msg), "present tensor refused");
+    }
+    lmq_gguf_free(g); close(fd);
+
+    /* row length not a block multiple refused with its own message */
+    memset(b, 0, sizeof b); p = put_hdr(b, 3, 1, 0); p += put_tensor(b + p, "odd.weight", LMQ_TYPE_IQ1_S, 100, 0);
+    fd = tmpfile_with(b, 1024); g = lmq_gguf_open_fd(fd, &err);
+    CHECK(g && !lmq_gguf_check_codecs(g, msg, sizeof msg) && strstr(msg, "block multiple"), "odd row: %s", g ? msg : err);
+    lmq_gguf_free(g); close(fd);
+
+    /* expert slicing: [256 cols, 2 rows, 4 experts] IQ1_S = 100 bytes per expert */
+    memset(b, 0, sizeof b); p = put_hdr(b, 3, 1, 0); p += put_tensor3(b + p, "blk.0.ffn_up_exps.weight", LMQ_TYPE_IQ1_S, 256, 2, 4, 0);
+    size_t data = (p + 31) / 32 * 32;
+    fd = tmpfile_with(b, data + 400); g = lmq_gguf_open_fd(fd, &err);
+    CHECK(g, "3D open: %s", err ? err : "");
+    if (g) {
+        const lmq_gguf_tensor *t = &g->tensors[0];
+        uint64_t off, n;
+        for (uint64_t e = 0; e < 4; e++) {
+            CHECK(lmq_gguf_expert_slice(t, e, &off, &n) && n == 100 && off == data + e * 100, "slice %llu wrong", (unsigned long long)e);
+        }
+        CHECK(!lmq_gguf_expert_slice(t, 4, &off, &n), "expert 4 of 4 accepted");
+        CHECK(!lmq_gguf_expert_slice(t, UINT64_MAX, &off, &n), "huge expert accepted");
+    }
+    lmq_gguf_free(g); close(fd);
+
+    /* 1D tensor has no experts */
+    memset(b, 0, sizeof b); p = put_hdr(b, 3, 1, 0); p += put_tensor(b + p, "t", LMQ_TYPE_IQ1_S, 256, 0);
+    fd = tmpfile_with(b, 512); g = lmq_gguf_open_fd(fd, &err);
+    uint64_t o2, n2;
+    CHECK(g && !lmq_gguf_expert_slice(&g->tensors[0], 0, &o2, &n2), "1D sliced");
+    lmq_gguf_free(g); close(fd);
+}
+
 static void check_row(get_traits_t gt, int fd, const lmq_gguf_tensor *t, uint64_t row, long *rows_checked) {
     size_t rb = lmq_gguf_row_bytes(t->type, t->dims[0]);
     unsigned char *src = malloc(rb);
@@ -152,21 +214,40 @@ static void synthetic_all(get_traits_t gt) {
 
 int main(int argc, char **argv) {
     parser_cases();
+    loader_cases();
     if (argc < 3) { printf("%s (parser only)\n", fails ? "FAILED" : "passed"); return fails != 0; }
     void *h = dlopen(argv[1], RTLD_NOW);
     if (!h) { printf("dlopen failed: %s\n", dlerror()); return 2; }
     get_traits_t gt = (get_traits_t)dlsym(h, "ggml_get_type_traits");
     if (!gt) { printf("no ggml_get_type_traits\n"); return 2; }
     synthetic_all(gt);
-    int seen[64] = {0}; long rows = 0;
+    int seen[64] = {0}; long rows = 0; int experts = 0;
     for (int a = 2; a < argc; a++) {
         int fd = open(argv[a], O_RDONLY);
         const char *err;
         lmq_gguf *g = fd >= 0 ? lmq_gguf_open_fd(fd, &err) : NULL;
         CHECK(g, "open %s: %s", argv[a], fd < 0 ? "open" : err);
         if (!g) continue;
+        char lm[160];
+        CHECK(lmq_gguf_check_codecs(g, lm, sizeof lm), "%s: %s", argv[a], lm);
         for (uint64_t i = 0; i < g->tensor_count; i++) {
             const lmq_gguf_tensor *t = &g->tensors[i];
+            if (t->n_dims == 3 && t->nbytes) {
+                /* expert slices tile the tensor exactly and match flat row addressing */
+                uint64_t off, n, end = t->abs_offset;
+                size_t rb = lmq_gguf_row_bytes(t->type, t->dims[0]);
+                for (uint64_t e = 0; e < t->dims[2]; e++) {
+                    CHECK(lmq_gguf_expert_slice(t, e, &off, &n) && off == end && n == t->dims[1] * rb, "%s expert %llu slice", t->name, (unsigned long long)e);
+                    end = off + n;
+                }
+                CHECK(end == t->abs_offset + t->nbytes, "%s slices do not tile tensor", t->name);
+                experts++;
+                if (experts <= 4) { /* first row of last expert via slice equals flat row view */
+                    lmq_gguf_expert_slice(t, t->dims[2] - 1, &off, &n);
+                    check_row(gt, fd, t, (t->dims[2] - 1) * t->dims[1], &rows);
+                    CHECK(off == t->abs_offset + (t->dims[2] - 1) * t->dims[1] * rb, "%s last expert offset", t->name);
+                }
+            }
             if (!t->nbytes || t->type == 0) continue; /* F32 has no ggml reference */
             uint64_t nrows = t->nbytes / lmq_gguf_row_bytes(t->type, t->dims[0]);
             /* sample first, middle, last row of every tensor (covers expert boundaries) */
@@ -179,7 +260,7 @@ int main(int argc, char **argv) {
     }
     printf("real tensors checked per type id:");
     for (int i = 0; i < 64; i++) if (seen[i]) printf(" %d:%d", i, seen[i]);
-    printf("; rows compared=%ld\n", rows);
+    printf("; rows compared=%ld; 3D expert tensors tiled=%d\n", rows, experts);
     CHECK(seen[LMQ_TYPE_IQ1_S] && seen[LMQ_TYPE_IQ1_M] && seen[LMQ_TYPE_IQ4_NL], "a codec had no tensors");
     printf("%s\n", fails ? "FAILED" : "passed");
     return fails != 0;

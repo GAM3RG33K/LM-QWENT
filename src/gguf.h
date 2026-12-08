@@ -41,4 +41,19 @@ const lmq_gguf_tensor *lmq_gguf_find(const lmq_gguf *g, const char *name);
 size_t lmq_gguf_row_bytes(uint32_t type, uint64_t n);
 uint32_t lmq_gguf_block_elems(uint32_t type);
 
+/* Load-time gate: refuses a file holding any tensor the engine cannot decode
+ * (unsupported type or row length not a block multiple). On failure writes a
+ * message naming the first offending tensor and its type id into msg. */
+bool lmq_gguf_check_codecs(const lmq_gguf *g, char *msg, size_t msg_size);
+
+/* Refuses when any of the n required names is missing. msg names the first. */
+bool lmq_gguf_require(const lmq_gguf *g, const char *const *names, size_t n,
+                      char *msg, size_t msg_size);
+
+/* Byte range of one expert in a stacked tensor with dims [cols, rows, experts].
+ * Fails for non-3D tensors, unsupported codecs or expert >= experts. The range
+ * is absolute within the file and lies inside the tensor. */
+bool lmq_gguf_expert_slice(const lmq_gguf_tensor *t, uint64_t expert,
+                           uint64_t *abs_offset, uint64_t *nbytes);
+
 #endif

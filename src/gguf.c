@@ -1,5 +1,6 @@
 #include "gguf.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -196,4 +197,43 @@ fail:
     if (!*err) *err = "parse error";
     lmq_gguf_free(g);
     return NULL;
+}
+
+static void set_msg(char *msg, size_t size, const char *fmt, const char *name, unsigned v) {
+    if (msg && size) snprintf(msg, size, fmt, name, v);
+}
+static void set_msg_name(char *msg, size_t size, const char *name) {
+    if (msg && size) snprintf(msg, size, "required tensor %s missing", name);
+}
+
+bool lmq_gguf_check_codecs(const lmq_gguf *g, char *msg, size_t msg_size) {
+    for (uint64_t i = 0; i < g->tensor_count; i++) {
+        const lmq_gguf_tensor *t = &g->tensors[i];
+        if (t->nbytes) continue;
+        if (lmq_gguf_block_elems(t->type))
+            set_msg(msg, msg_size, "tensor %s: row length %u is not a block multiple", t->name, (unsigned)t->dims[0]);
+        else
+            set_msg(msg, msg_size, "tensor %s: unsupported codec type %u", t->name, t->type);
+        return false;
+    }
+    return true;
+}
+
+bool lmq_gguf_require(const lmq_gguf *g, const char *const *names, size_t n, char *msg, size_t msg_size) {
+    for (size_t i = 0; i < n; i++) {
+        if (!lmq_gguf_find(g, names[i])) {
+            set_msg_name(msg, msg_size, names[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool lmq_gguf_expert_slice(const lmq_gguf_tensor *t, uint64_t expert, uint64_t *abs_offset, uint64_t *nbytes) {
+    if (!t || t->n_dims != 3 || !t->nbytes || expert >= t->dims[2]) return false;
+    uint64_t per = t->nbytes / t->dims[2];
+    if (per * t->dims[2] != t->nbytes) return false;
+    *abs_offset = t->abs_offset + expert * per;
+    *nbytes = per;
+    return true;
 }
