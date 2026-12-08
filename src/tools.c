@@ -23,6 +23,7 @@ struct lmq_toolset {
     lmq_tools_config cfg;
     char **roots; char *searxng;      /* owned copies of the configuration strings */
     tool *tools; size_t n, cap;
+    struct { void (*fn)(void *); void *ctx; } closers[16]; size_t n_closers;
 };
 
 const lmq_tools_config *lmq_toolset_config(const lmq_toolset *t) { return &t->cfg; }
@@ -44,8 +45,11 @@ lmq_toolset *lmq_toolset_new(const lmq_tools_config *cfg) {
     return t;
 }
 
+void lmq_toolset_on_free(lmq_toolset *t, void (*fn)(void *), void *ctx) { if (t->n_closers < 16) { t->closers[t->n_closers].fn = fn; t->closers[t->n_closers].ctx = ctx; t->n_closers++; } else fn(ctx); }
+
 void lmq_toolset_free(lmq_toolset *t) {
     if (!t) return;
+    for (size_t i = t->n_closers; i > 0; i--) t->closers[i - 1].fn(t->closers[i - 1].ctx);
     for (size_t i = 0; i < t->n; i++) { free(t->tools[i].name); free(t->tools[i].description); free(t->tools[i].schema_json); lmq_json_free(t->tools[i].schema); if (t->tools[i].free_ctx) t->tools[i].free_ctx(t->tools[i].ctx); }
     free(t->tools);
     for (size_t i = 0; i < t->cfg.n_roots; i++) free(t->roots[i]);

@@ -22,7 +22,7 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-json $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+test: all $(BUILD)/test-json $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
 	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
@@ -31,6 +31,8 @@ test: all $(BUILD)/test-json $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/t
 	$(BUILD)/test-gdn
 	$(BUILD)/test-attn
 	$(BUILD)/test-json tests/fixtures/json_cases.txt
+	$(BUILD)/test-tools tests/fixtures/mock_server.py
+	$(BUILD)/test-mcp tests/fixtures/mock_server.py tests/fixtures/mock_mcp_stdio.py
 	$(BUILD)/test-routing
 	$(BUILD)/test-kv
 	$(BUILD)/test-ngram
@@ -158,10 +160,17 @@ $(BUILD)/test-mtp: tests/mtp.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
 $(BUILD)/test-json: tests/json.c src/json.c src/json.h tests/fixtures/json_cases.txt | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/json.c src/json.c -lm -o $@
 
-TOOLS_SRC := src/tools.c src/tools_net.m src/http.m src/mcp.c src/json.c
+TOOLS_SRC := src/tools.c src/tools_net.m src/http.m src/mcp.c src/tools_config.c src/json.c
 $(BUILD)/test-tools: tests/tools.c $(TOOLS_SRC) src/tools.h src/http.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc tests/tools.c $(TOOLS_SRC) -framework Foundation -lm -o $@
 
 .PHONY: test-tools
 test-tools: $(BUILD)/test-tools
 	$(BUILD)/test-tools tests/fixtures/mock_server.py
+
+$(BUILD)/test-mcp: tests/mcp.c $(TOOLS_SRC) src/tools.h src/http.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc tests/mcp.c $(TOOLS_SRC) -framework Foundation -lm -o $@
+
+.PHONY: test-mcp
+test-mcp: $(BUILD)/test-mcp
+	$(BUILD)/test-mcp tests/fixtures/mock_server.py tests/fixtures/mock_mcp_stdio.py
