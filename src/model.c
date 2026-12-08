@@ -38,6 +38,9 @@ typedef struct {
     float *s_hc, *s_gdn, *s_attn, *s_moe;
     int32_t *ids; float *wts;
     const uint8_t *slab; uint32_t slot_bytes;
+    /* prefill block buffers (LMQ_PREFILL_BLOCK tokens) */
+    float *streams_n, *cur_n, *cur2_n, *blk_n, *inj1_n, *inj2_n, *logits_rn, *wts_n, *shc_n, *sg_n, *sa_n, *sm_n;
+    uint32_t *rps_n, *tok_n, *dst_n;
 } gpu_ctx;
 
 typedef struct {
@@ -188,7 +191,7 @@ static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
 void lmq_model_close(lmq_model *m) {
     if (!m) return;
     lmq_ecache_free(m->ecache); free(m->kv_dir);
-    if (m->gx) { gpu_ctx *g = m->gx; float *fl[] = { g->streams, g->cur, g->cur2, g->blk, g->inj1, g->inj2, g->mixed, g->logits_r, g->logits, g->s_hc, g->s_gdn, g->s_attn, g->s_moe, g->wts }; for (size_t i = 0; i < sizeof fl / sizeof *fl; i++) lmq_mtl_free(fl[i]); lmq_mtl_free(g->ids); free(g); }
+    if (m->gx) { gpu_ctx *g = m->gx; float *fl[] = { g->streams, g->cur, g->cur2, g->blk, g->inj1, g->inj2, g->mixed, g->logits_r, g->logits, g->s_hc, g->s_gdn, g->s_attn, g->s_moe, g->wts, g->streams_n, g->cur_n, g->cur2_n, g->blk_n, g->inj1_n, g->inj2_n, g->logits_rn, g->wts_n, g->shc_n, g->sg_n, g->sa_n, g->sm_n }; for (size_t i = 0; i < sizeof fl / sizeof *fl; i++) lmq_mtl_free(fl[i]); lmq_mtl_free(g->ids); lmq_mtl_free(g->rps_n); lmq_mtl_free(g->tok_n); lmq_mtl_free(g->dst_n); free(g); }
     if (m->arena) lmq_mtl_free(m->arena);
     lmq_tokenizer_free(m->tok);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
@@ -361,7 +364,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->session_bytes = sess;
         uint64_t fixed = hot + lmq_tokenizer_bytes(m->tok) + sess;
         for (size_t i = 0; i < m->n_owned; i++) fixed += 0; /* converted vectors are tiny (F16 conv weights); counted in the slack below */
-        fixed += 64ull << 20; /* scratch buffers, converted vectors and allocator slack */
+        fixed += (m->gpu ? 256ull : 64ull) << 20; /* scratch buffers (GPU prefill blocks included), converted vectors and allocator slack */
         if (!lmq_budget_reserve(&m->ledger, fixed)) {
             if (msg && msg_size) snprintf(msg, msg_size, "capacity error: working weights %.2f GB + tokenizer + one session %.2f GB exceed the %.2f GB usable under the engine cap (headroom %.2f GB)",
                 (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(LMQ_ENGINE_BYTE_CAP - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
@@ -391,6 +394,18 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         g->s_hc = lmq_mtl_alloc(hcs * 4); g->s_gdn = lmq_mtl_alloc((gdns + 16) * 4); g->s_attn = lmq_mtl_alloc((attns + 16) * 4); g->s_moe = lmq_mtl_alloc(moes * 4);
         g->ids = lmq_mtl_alloc(3 * U * 4); g->wts = lmq_mtl_alloc(U * 4);
         g->slab = lmq_ecache_slab(m->ecache, &g->slot_bytes);
+        {   const uint32_t NB = LMQ_PREFILL_BLOCK; size_t hcn = lmq_mtl_hc_scratch_floats_n(&m->head_mix, NB), gdnn = 0, attnn = 0, moen = 0;
+            for (uint32_t il = 0; il < bind_layers; il++) {
+                size_t t = lmq_mtl_hc_scratch_floats_n(&m->layer[il].attn_mix, NB); if (t > hcn) hcn = t;
+                if (m->layer[il].recurrent) { t = lmq_mtl_gdn_scratch_floats_n(&m->layer[il].gdn, NB); if (t > gdnn) gdnn = t; } else { t = lmq_mtl_attn_scratch_floats_n(&m->layer[il].attn, NB); if (t > attnn) attnn = t; }
+                t = lmq_mtl_moe_scratch_floats_n(&m->layer[il].moe, NB); if (t > moen) moen = t;
+            }
+            g->streams_n = lmq_mtl_alloc((size_t)NB * HD * 4); g->cur_n = lmq_mtl_alloc((size_t)NB * E * 4); g->cur2_n = lmq_mtl_alloc((size_t)NB * E * 4); g->blk_n = lmq_mtl_alloc((size_t)NB * E * 4);
+            g->inj1_n = lmq_mtl_alloc((size_t)NB * HC * 4); g->inj2_n = lmq_mtl_alloc((size_t)NB * HC * 4); g->logits_rn = lmq_mtl_alloc((size_t)NB * c->n_expert * 4); g->wts_n = lmq_mtl_alloc((size_t)NB * U * 4);
+            g->shc_n = lmq_mtl_alloc(hcn * 4); g->sg_n = lmq_mtl_alloc(gdnn * 4 + 64); g->sa_n = lmq_mtl_alloc(attnn * 4 + 64); g->sm_n = lmq_mtl_alloc(moen * 4);
+            g->rps_n = lmq_mtl_alloc((size_t)NB * 12); g->tok_n = lmq_mtl_alloc((size_t)NB * U * 4); g->dst_n = lmq_mtl_alloc((size_t)NB * U * 4);
+            if (!g->streams_n || !g->cur_n || !g->cur2_n || !g->blk_n || !g->inj1_n || !g->inj2_n || !g->logits_rn || !g->wts_n || !g->shc_n || !g->sg_n || !g->sa_n || !g->sm_n || !g->rps_n || !g->tok_n || !g->dst_n) FAIL("cannot allocate GPU prefill buffers");
+        }
         if (!g->streams || !g->cur || !g->cur2 || !g->blk || !g->inj1 || !g->inj2 || !g->mixed || !g->logits_r || !g->logits || !g->s_hc || !g->s_gdn || !g->s_attn || !g->s_moe || !g->ids || !g->wts) FAIL("cannot allocate GPU scratch memory");
     }
     return m;
@@ -663,6 +678,88 @@ bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uin
     return embd && forward_core(m, s, m->cfg.ple_image, embd, rp, m->run_layers, logits);
 }
 
+/* ---- GPU prefill block ---- */
+
+static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it, size_t nsz) {
+    gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t n = (uint32_t)nsz, E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NE = c->n_expert, NL = m->run_layers; const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
+    float *ple = malloc(n * PD * 4), *emb = malloc(E * 4);
+    bool ok = ple && emb;
+    lmq_ngram_history h = s->hist; uint32_t np = s->next_pos;
+    for (uint32_t t = 0; ok && t < n; t++) {
+        const uint32_t tok = it[t].embd ? c->ple_image : it[t].token;
+        if (tok >= c->vocab) { ok = false; break; }
+        if (it[t].embd) memcpy(emb, it[t].embd, (size_t)E * 4); else ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &tok, 1, emb);
+        if (!ok) break;
+        lmq_hc_init(emb, E, HC, g->streams_n + (size_t)t * HD);
+        uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS];
+        ok = lmq_ngram_step(&m->ngram, &h, tok, rows64);
+        for (int i = 0; ok && i < LMQ_NGRAM_HEADS; i++) { if (rows64[i] >= m->ple_table.rows) ok = false; else rows[i] = (uint32_t)rows64[i]; }
+        if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple + (size_t)t * PD);
+        if (it[t].embd && it[t].has_rp) memcpy(g->rps_n + t * 3, it[t].rp, 12); else { g->rps_n[t * 3] = g->rps_n[t * 3 + 1] = g->rps_n[t * 3 + 2] = np; if (!it[t].embd) np++; }
+    }
+    lmq_mtl_cmd *dense = NULL;
+    for (uint32_t il = 0; ok && il < NL; il++) {
+        const layer_t *L = &m->layer[il];
+        if (!dense) {
+            if (il == c->ple_layer) { lmq_mtl_sync(); for (uint32_t t = 0; ok && t < n; t++) ok = lmq_ple_apply(&m->ple, ple + (size_t)t * PD, s->ple_hist, g->streams_n + (size_t)t * HD); if (!ok) break; }
+            dense = lmq_mtl_begin();
+            ok = dense != NULL;
+        }
+        if (ok && dense) {      /* dense half of layer il */
+            ok = lmq_mtl_enc_hc_mix_n(dense, &L->attn_mix, g->streams_n, g->cur_n, g->inj1_n, g->shc_n, n);
+            if (ok) ok = L->recurrent ? lmq_mtl_enc_gdn_n(dense, &L->gdn, s->gdn_state[il], g->cur_n, g->blk_n, g->sg_n, n)
+                                      : lmq_mtl_enc_attn_n(dense, &L->attn, &s->acache[il], s->pos, g->rps_n, g->cur_n, g->blk_n, g->sa_n, n);
+            if (ok) ok = lmq_mtl_enc_hc_combine_n(dense, g->streams_n, g->blk_n, g->inj1_n, E, HC, n) &&
+                         lmq_mtl_enc_hc_mix_n(dense, &L->ffn_mix, g->streams_n, g->cur2_n, g->inj2_n, g->shc_n, n) &&
+                         lmq_mtl_enc_moe_router_n(dense, &L->moe, g->cur2_n, g->logits_rn, n);
+            if (!ok) { lmq_mtl_commit(dense, false); dense = NULL; break; }
+            ok = lmq_mtl_commit(dense, true); dense = NULL;
+            if (!ok) break;
+        }
+        /* host routing for every token, grouped by expert */
+        uint32_t *cnt = calloc(NE, sizeof *cnt), *start = malloc((NE + 1) * sizeof *start), *fill = calloc(NE, sizeof *fill);
+        size_t *ids = malloc((size_t)n * U * sizeof *ids); float *rw = malloc((size_t)n * U * sizeof *rw);
+        if (!cnt || !start || !fill || !ids || !rw) { ok = false; free(cnt); free(start); free(fill); free(ids); free(rw); break; }
+        for (uint32_t t = 0; ok && t < n; t++) {
+            ok = lmq_qwen4_route(g->logits_rn + (size_t)t * NE, NE, U, 1.0f, ids + (size_t)t * U, rw + (size_t)t * U);
+            for (uint32_t k = 0; ok && k < U; k++) { g->wts_n[t * U + k] = rw[(size_t)t * U + k]; cnt[ids[(size_t)t * U + k]]++; }
+        }
+        if (ok) {
+            start[0] = 0; for (uint32_t e = 0; e < NE; e++) start[e + 1] = start[e] + cnt[e];
+            for (uint32_t t = 0; t < n; t++) for (uint32_t k = 0; k < U; k++) { const uint32_t e = (uint32_t)ids[(size_t)t * U + k], i = start[e] + fill[e]++; g->tok_n[i] = t; g->dst_n[i] = t * U + k; }
+        }
+        /* make the chosen slices resident, 16 experts per batch of parallel reads */
+        uint32_t used[256], nused = 0; uint32_t slots[256][3]; uint32_t types[3] = { 0, 0, 0 };
+        for (uint32_t e = 0; ok && e < NE; e++) if (cnt[e]) used[nused++] = e;
+        for (uint32_t b0 = 0; ok && b0 < nused; b0 += 16) {
+            const uint32_t nb = nused - b0 < 16 ? nused - b0 : 16;
+            int jobs[3 * 16]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, used + b0, nb, jobs);
+            if (!pf) { ok = false; break; }
+            for (uint32_t i = 0; i < nb && ok; i++) for (int k = 0; k < 3; k++) {
+                lmq_weight w;
+                if (!L->moe.fetch(L->moe.fetch_ctx, k, used[b0 + i], &w)) { ok = false; break; }
+                slots[b0 + i][k] = (uint32_t)(((const uint8_t *)w.data - g->slab) / g->slot_bytes); types[k] = w.type;
+            }
+            if (!L->moe.prefetch_end(pf)) ok = false;
+        }
+        if (ok) {
+            lmq_mtl_moe_slab sl = { types[0], types[1], types[2], g->slab, g->slot_bytes };
+            lmq_mtl_cmd *c2 = lmq_mtl_begin(); lmq_mtl_set_tag(c2, 2);
+            ok = c2 != NULL;
+            for (uint32_t i = 0; ok && i < nused; i++) ok = lmq_mtl_enc_moe_expert_n(c2, &L->moe, &sl, slots[i][0], slots[i][1], slots[i][2], g->cur2_n, g->tok_n + start[used[i]], g->dst_n + start[used[i]], cnt[used[i]], g->sm_n, n);
+            if (ok) ok = lmq_mtl_enc_moe_shared_n(c2, &L->moe, g->cur2_n, g->sm_n, n) && lmq_mtl_enc_moe_combine_n(c2, &L->moe, g->wts_n, g->streams_n, g->inj2_n, HC, g->sm_n, n);
+            if (!ok) { if (c2) lmq_mtl_commit(c2, false); }
+            else ok = lmq_mtl_commit(c2, false);
+        }
+        free(cnt); free(start); free(fill); free(ids); free(rw);
+    }
+    lmq_mtl_sync();
+    if (ok) { s->hist = h; s->pos += n; s->next_pos = np; memcpy(s->h_last, g->streams_n + (size_t)(n - 1) * HD, HD * sizeof(float)); }
+    free(ple); free(emb);
+    return ok;
+}
+
 /* Batched prefill: layer-major over a block of tokens so each expert is fetched once per block and applied
  * to every token that chose it. Results are bit-identical to feeding the tokens one by one (CPU path). */
 #define PREFILL_BLOCK LMQ_PREFILL_BLOCK
@@ -672,6 +769,15 @@ bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it,
     const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
     if (HC > 16) return false;
     if (m->gx) lmq_mtl_sync();
+    if (m->gx && !g_hook && !g_rhook && !lmq_debug_enabled()) {
+        while (n) {
+            const size_t B = n < LMQ_PREFILL_BLOCK ? n : LMQ_PREFILL_BLOCK;
+            if (s->pos + B > m->max_context) return false;
+            if (s->pos + B <= 2048) { if (!gpu_prefill_block(m, s, it, B)) return false; it += B; n -= B; continue; }
+            break;            /* past the GPU kernels' window: the CPU path below handles the rest */
+        }
+        if (!n) return true;
+    }
     if (g_hook || g_rhook || lmq_debug_enabled()) {            /* observers expect one token at a time */
         for (size_t i = 0; i < n; i++) {
             bool ok = it[i].embd ? forward_core(m, s, c->ple_image, it[i].embd, it[i].has_rp ? it[i].rp : NULL, m->run_layers, NULL) : forward_core(m, s, it[i].token, NULL, NULL, m->run_layers, NULL);

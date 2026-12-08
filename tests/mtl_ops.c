@@ -134,11 +134,98 @@ static bool test_fetch_impl(void *ctx, int which, uint32_t e, lmq_weight *o) {
 }
 bool lmq_test_fetch(void *ctx, int which, uint32_t e, lmq_weight *o) { return test_fetch_impl(ctx, which, e, o); }
 
+/* ---- token-batched ops against the CPU path run token by token ---- */
+static void test_batch(void) {
+    const uint32_t N = 40;
+    /* hyper-connection */
+    {
+        const uint32_t E = 256, hc = 4, L = 32; const size_t hd = (size_t)E * hc;
+        lmq_hc_mix_weights w = { E, hc, L, 1e-6f, galloc(hd, 1.0), W(L + hc, hd, 0.05), {0}, W(hd, L, 0.5) };
+        for (size_t i = 0; i < hd; i++) ((float *)w.w_norm)[i] += 1.0f;
+        float *streams = galloc((size_t)N * hd, 2.0), *mixed = lmq_mtl_alloc((size_t)N * E * 4), *inject = lmq_mtl_alloc((size_t)N * hc * 4), *scratch = lmq_mtl_alloc(lmq_mtl_hc_scratch_floats_n(&w, N) * 4);
+        float *blk = galloc((size_t)N * E, 1.0), *cs = malloc((size_t)N * hd * 4); memcpy(cs, streams, (size_t)N * hd * 4);
+        float *cm = malloc((size_t)N * E * 4), *ci = malloc((size_t)N * hc * 4);
+        for (uint32_t t = 0; t < N; t++) { CHECK(lmq_hc_mix(&w, streams + t * hd, cm + (size_t)t * E, ci + (size_t)t * hc), "cpu hc"); lmq_hc_combine(cs + t * hd, blk + (size_t)t * E, ci + (size_t)t * hc, E, hc); }
+        lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_hc_mix_n(c, &w, streams, mixed, inject, scratch, N), "enc hc_n"); CHECK(lmq_mtl_enc_hc_combine_n(c, streams, blk, inject, E, hc, N), "enc combine_n"); CHECK(lmq_mtl_commit(c, true), "run");
+        double e1 = normwise(mixed, cm, (size_t)N * E), e2 = normwise(inject, ci, (size_t)N * hc), e3 = normwise(streams, cs, (size_t)N * hd);
+        printf("batched hc mix, %u tokens: mixed %.1e, inject %.1e, streams after combine %.1e\n", N, e1, e2, e3);
+        CHECK(e1 < 5e-3 && e2 < 5e-3 && e3 < 5e-3, "batched hc differs");
+    }
+    /* delta-net */
+    {
+        const uint32_t E = 256, Hk = 4, Hv = 8, D = 128, K = 4; const uint32_t C = (2 * Hk + Hv) * D, Z = Hv * D;
+        lmq_gdn g = { E, Hk, Hv, D, K, 1e-6f, W(C + Z, E, 0.3), W(2 * Hv, E, 0.5), galloc((size_t)C * K, 0.5), galloc(Hv, 0.5), galloc(Hv, 0.5), galloc(D, 0.5), W(E, Z, 0.2) };
+        for (uint32_t i = 0; i < Hv; i++) ((float *)g.a)[i] = -fabsf(((float *)g.a)[i]) - 0.1f;
+        for (uint32_t i = 0; i < D; i++) ((float *)g.norm)[i] += 1.0f;
+        const size_t sf = lmq_gdn_state_floats(&g);
+        float *sc = calloc(sf, 4), *sg = lmq_mtl_alloc(sf * 4), *x = galloc((size_t)N * E, 1.5), *out = lmq_mtl_alloc((size_t)N * E * 4), *oc = malloc((size_t)N * E * 4);
+        float *scratch = lmq_mtl_alloc(lmq_mtl_gdn_scratch_floats_n(&g, N) * 4);
+        lmq_set_exact_dot(true); lmq_set_qdot(false);
+        for (uint32_t t = 0; t < N; t++) CHECK(lmq_gdn_forward(&g, sc, x + (size_t)t * E, oc + (size_t)t * E), "cpu gdn");
+        lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_gdn_n(c, &g, sg, x, out, scratch, N), "enc gdn_n"); CHECK(lmq_mtl_commit(c, true), "run gdn_n");
+        double eo = normwise(out, oc, (size_t)N * E), es = normwise(sg, sc, sf);
+        printf("batched delta-net layer, %u tokens: output %.1e, final state %.1e\n", N, eo, es);
+        CHECK(eo < 1e-2 && es < 1e-2, "batched gdn differs");
+    }
+    /* attention: a few single tokens first, then a block that continues the sequence */
+    {
+        const uint32_t E = 64, H = 4, KH = 2, D = 64, RD = 16, KP = 4, TOP = 32, IH = 2, ID = 32, CAP = 128, T0 = 7;
+        lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, W((size_t)H * D * 2, E, 0.4), W((size_t)KH * D, E, 0.4), W((size_t)KH * D, E, 0.4), W(E, (size_t)H * D, 0.3), galloc(D, 0.5), galloc(D, 0.5),
+                       KP, TOP, IH, ID, W((size_t)IH * ID, E, 0.5), W(ID, E, 0.5), galloc(ID, 0.5), galloc(ID, 0.5), false, { 2, 1, 1 } };
+        for (uint32_t i = 0; i < D; i++) { ((float *)a.q_norm)[i] += 1.0f; ((float *)a.k_norm)[i] += 1.0f; }
+        for (uint32_t i = 0; i < ID; i++) ((float *)a.idx_k_norm)[i] += 1.0f;
+        lmq_attn_cache cc, cg; lmq_attn_cache_opts go = { 16, 0, NULL, true };
+        CHECK(lmq_attn_cache_init(&a, &cc, CAP) && lmq_attn_cache_init_ex(&a, &cg, CAP, &go), "attn caches");
+        float *x = galloc((size_t)(T0 + N) * E, 1.2), *out = lmq_mtl_alloc((size_t)N * E * 4), *oc = malloc((size_t)(T0 + N) * E * 4); uint32_t *rps = lmq_mtl_alloc((size_t)N * 12);
+        float *scratch1 = lmq_mtl_alloc(lmq_mtl_attn_scratch_floats(&a) * 4), *scratch = lmq_mtl_alloc(lmq_mtl_attn_scratch_floats_n(&a, N) * 4), *o1 = lmq_mtl_alloc(E * 4);
+        for (uint32_t t = 0; t < T0 + N; t++) {
+            const uint32_t rp[3] = { t, t >= 20 ? t + (t % 4) : t, t >= 20 ? t + (t % 3) : t };
+            CHECK(lmq_attn_forward_pos(&a, &cc, t, rp, x + (size_t)t * E, oc + (size_t)t * E), "cpu attn");
+            if (t < T0) { lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn(c, &a, &cg, t, rp, x + (size_t)t * E, o1, scratch1), "enc attn"); CHECK(lmq_mtl_commit(c, true), "run attn"); }
+            else { rps[(t - T0) * 3] = rp[0]; rps[(t - T0) * 3 + 1] = rp[1]; rps[(t - T0) * 3 + 2] = rp[2]; }
+        }
+        lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn_n(c, &a, &cg, T0, rps, x + (size_t)T0 * E, out, scratch, N), "enc attn_n"); CHECK(lmq_mtl_commit(c, true), "run attn_n");
+        double e = normwise(out, oc + (size_t)T0 * E, (size_t)N * E), ep = normwise(cg.pooled, cc.pooled, (size_t)((T0 + N) / KP) * ID);
+        printf("batched attention, %u tokens after %u single ones: output %.1e, pooled keys %.1e\n", N, T0, e, ep);
+        CHECK(e < 1e-2 && ep < 1e-2, "batched attention differs");
+    }
+    /* MoE with host routing and per-expert grouping */
+    {
+        const uint32_t E = 128, NE = 24, U = 4, FF = 64, SFF = 48, HC = 4, SLOTS = 80; const size_t slot_floats = (size_t)FF * E;
+        float *router = galloc((size_t)NE * E, 1.0), *sgi = galloc(E, 1.0); float *experts[3]; for (int k = 0; k < 3; k++) experts[k] = galloc((size_t)NE * slot_floats, 0.4);
+        lmq_weight shg = W(SFF, E, 0.4), shu = W(SFF, E, 0.4), shd = W(E, SFF, 0.4); float *slab = lmq_mtl_alloc((size_t)SLOTS * slot_floats * 4);
+        float *cx[3] = { experts[0], experts[1], experts[2] };
+        lmq_moe m = { E, NE, U, FF, SFF, { 0, NE, E, (const uint8_t *)router }, { 0, 1, E, (const uint8_t *)sgi }, shg, shu, shd, lmq_test_fetch, cx, NULL, NULL, NULL, NULL };
+        float *x = galloc((size_t)N * E, 1.2), *logits = lmq_mtl_alloc((size_t)N * NE * 4), *streams = galloc((size_t)N * E * HC, 1.5), *inject = galloc((size_t)N * HC, 1.0), *wts = lmq_mtl_alloc((size_t)N * U * 4);
+        float *scratch = lmq_mtl_alloc(lmq_mtl_moe_scratch_floats_n(&m, N) * 4), *cs = malloc((size_t)N * E * HC * 4); memcpy(cs, streams, (size_t)N * E * HC * 4);
+        uint32_t *tok = lmq_mtl_alloc((size_t)N * U * 4), *dst = lmq_mtl_alloc((size_t)N * U * 4);
+        for (uint32_t t = 0; t < N; t++) { float co[128]; CHECK(lmq_moe_forward(&m, x + (size_t)t * E, co, NULL, NULL), "cpu moe"); lmq_hc_combine(cs + (size_t)t * E * HC, co, inject + (size_t)t * HC, E, HC); }
+        lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_moe_router_n(c, &m, x, logits, N), "router_n"); CHECK(lmq_mtl_commit(c, true), "router run");
+        uint32_t cnt[24] = {0}, start[25]; size_t ids[N][4];
+        for (uint32_t t = 0; t < N; t++) { float rw[4]; CHECK(lmq_qwen4_route(logits + (size_t)t * NE, NE, U, 1.0f, ids[t], rw), "route"); for (uint32_t k = 0; k < U; k++) { wts[t * U + k] = rw[k]; cnt[ids[t][k]]++; } }
+        start[0] = 0; for (uint32_t e = 0; e < NE; e++) start[e + 1] = start[e] + cnt[e];
+        uint32_t fill[24] = {0}; for (uint32_t t = 0; t < N; t++) for (uint32_t k = 0; k < U; k++) { const uint32_t e = (uint32_t)ids[t][k], i = start[e] + fill[e]++; tok[i] = t; dst[i] = t * U + k; }
+        lmq_mtl_moe_slab sl = { 0, 0, 0, slab, slot_floats * 4 };
+        c = lmq_mtl_begin(); uint32_t next_slot = 0;
+        for (uint32_t e = 0; e < NE; e++) {
+            if (!cnt[e]) continue;
+            const uint32_t sg_ = next_slot++, su = next_slot++, sd = next_slot++;
+            memcpy(slab + (size_t)sg_ * slot_floats, experts[0] + (size_t)e * slot_floats, slot_floats * 4); memcpy(slab + (size_t)su * slot_floats, experts[1] + (size_t)e * slot_floats, slot_floats * 4); memcpy(slab + (size_t)sd * slot_floats, experts[2] + (size_t)e * slot_floats, slot_floats * 4);
+            CHECK(lmq_mtl_enc_moe_expert_n(c, &m, &sl, sg_, su, sd, x, tok + start[e], dst + start[e], cnt[e], scratch, N), "expert_n");
+            if (next_slot + 3 > SLOTS) break;
+        }
+        CHECK(lmq_mtl_enc_moe_shared_n(c, &m, x, scratch, N), "shared_n"); CHECK(lmq_mtl_enc_moe_combine_n(c, &m, wts, streams, inject, HC, scratch, N), "combine_n"); CHECK(lmq_mtl_commit(c, true), "moe run");
+        double e = normwise(streams, cs, (size_t)N * E * HC);
+        printf("batched moe, %u tokens (%u experts of %u used), streams after combine %.1e\n", N, next_slot / 3, NE, e);
+        CHECK(e < 1e-2, "batched moe differs");
+    }
+}
+
 int main(void) {
     if (!lmq_mtl_available()) { printf("no Metal\n"); return 1; }
     lmq_set_exact_dot(true); lmq_set_qdot(false);
     lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
-    test_hc(); test_gdn(); test_attn(); test_moe();
+    test_hc(); test_gdn(); test_attn(); test_moe(); test_batch();
     printf(fails ? "FAILED\n" : "passed\n");
     return fails != 0;
 }

@@ -28,6 +28,8 @@ bool lmq_mtl_enc_mv(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows,
  * precision unless exact32 is set, which keeps float32 tiles and runs slower). */
 bool lmq_mtl_enc_mm(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *X, uint32_t n, float *Y, bool exact32);
 bool lmq_mtl_supports_mm(uint32_t gguf_type);
+/* Force float32 tiles for every matrix-matrix product (default on: closer to the CPU path, slightly slower). */
+void lmq_mtl_set_mm_exact(bool on);
 
 /* Expert-indexed: for each of n_ids slots, y[i*rows ..] = W[ids[i]] x_i, where expert (slot) k starts at
  * slab + k*slot_bytes. x_stride is the float distance between inputs of consecutive ids (0: one shared input). */

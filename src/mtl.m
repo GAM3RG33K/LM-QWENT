@@ -157,7 +157,11 @@ static id<MTLComputePipelineState> mm_pipeline(const char *kname, bool bci, bool
 
 typedef struct { int32_t ne00, ne02; uint64_t nb01, nb02, nb03; int32_t ne12; uint64_t nb10, nb11, nb12, nb13; int32_t ne0, ne1; int16_t r2, r3; } kargs_mm;
 
+static bool g_mm_exact = true;
+void lmq_mtl_set_mm_exact(bool on) { g_mm_exact = on; }
+
 bool lmq_mtl_enc_mm(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *X, uint32_t n, float *Y, bool exact32) {
+    exact32 = exact32 || g_mm_exact;
     const char *tn = mm_name(type);
     if (!c || !tn || !n) { if (c) c->failed = true; return false; }
     const size_t rb = lmq_gguf_row_bytes(type, cols);
