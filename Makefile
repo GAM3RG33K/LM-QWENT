@@ -64,3 +64,15 @@ test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config
 	$(BUILD)/test-qwen4-config $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/test-iquant $(GGML_LIB) $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/lmq-iq1-gpu $(MODEL_DIR)/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+
+# Tokenizer differential test against the llama.cpp reference library (vocabulary
+# only, no weights). Usage: make test-tokenizer LLAMA_SRC=<llama.cpp checkout>
+# LLAMA_LIB=<dir with libllama.dylib> MODEL_DIR=<dir> [FUZZ=20000] [BENCH_FILE=<text>]
+FUZZ ?= 20000
+$(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/gguf.c src/unicode_tables.h | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-visibility -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/tokenizer.c src/gguf.c src/tokenizer.c \
+		-L$(LLAMA_LIB) -lllama -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+.PHONY: test-tokenizer
+test-tokenizer: $(BUILD)/test-tokenizer
+	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)

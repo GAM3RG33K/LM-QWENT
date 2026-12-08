@@ -30,6 +30,7 @@
 !/tests/*.py
 !/scripts/
 !/scripts/gen_iq_tables.py
+!/scripts/gen_unicode_tables.py
 !/scripts/verify_qwen4.py
 !/scripts/verify_qwen4.sh
 !/scripts/download_tui.py
