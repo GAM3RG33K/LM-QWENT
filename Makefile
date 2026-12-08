@@ -182,3 +182,15 @@ $(BUILD)/test-agent: tests/agent.c src/agent.c src/chat.c $(TOOLS_SRC) src/agent
 
 $(BUILD)/test-kvpage: tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c src/attn.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+
+# Vision encoder vs libmtmd. Usage: make test-vision LLAMA_SRC=<checkout> LLAMA_LIB=<dir with libllama/libmtmd>
+# MODEL_DIR=<dir> MMPROJ=<mmproj.gguf> (synthetic image, no weights in the repo)
+VISION_SRC := src/vision.c src/image.m src/gguf.c src/iquant.c src/linear.c
+$(BUILD)/test-vision: tests/vision.c $(VISION_SRC) src/vision.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/tools/mtmd \
+		tests/vision.c $(VISION_SRC) -framework Accelerate -framework Foundation -framework ImageIO -framework CoreGraphics -lm \
+		-L$(LLAMA_LIB) -lllama -lmtmd -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+.PHONY: test-vision
+test-vision: $(BUILD)/test-vision
+	$(BUILD)/test-vision $(MMPROJ) $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
