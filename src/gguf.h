@@ -18,6 +18,17 @@ typedef struct {
     uint64_t nbytes;          /* 0 when type is unsupported */
 } lmq_gguf_tensor;
 
+/* One metadata entry. Scalars are decoded in place. Strings and arrays are kept
+ * as file offsets so large tokenizer tables are never copied at open time. */
+typedef struct {
+    char key[LMQ_GGUF_NAME_MAX];
+    uint32_t type;        /* GGUF value type id (0..12) */
+    uint32_t elem_type;   /* arrays only */
+    uint64_t count;       /* arrays: element count; strings: byte length */
+    uint64_t data_offset; /* absolute offset of string bytes or array payload */
+    union { uint64_t u; int64_t i; double f; } v;
+} lmq_gguf_kv;
+
 typedef struct {
     uint32_t version;
     uint64_t tensor_count;
@@ -26,6 +37,8 @@ typedef struct {
     uint64_t data_offset;
     uint64_t file_size;
     lmq_gguf_tensor *tensors;
+    lmq_gguf_kv *kvs;      /* kv_count entries; keys of 128+ bytes are not retained */
+    uint64_t kv_stored;
 } lmq_gguf;
 
 /* Parses only the header and tensor index from fd. Rejects bad magic,
@@ -55,5 +68,18 @@ bool lmq_gguf_require(const lmq_gguf *g, const char *const *names, size_t n,
  * is absolute within the file and lies inside the tensor. */
 bool lmq_gguf_expert_slice(const lmq_gguf_tensor *t, uint64_t expert,
                            uint64_t *abs_offset, uint64_t *nbytes);
+
+/* Metadata lookup. Getters accept any integer width and fail on type mismatch,
+ * negative values for the unsigned getter, or a missing key. */
+const lmq_gguf_kv *lmq_gguf_kv_find(const lmq_gguf *g, const char *key);
+bool lmq_gguf_get_u64(const lmq_gguf *g, const char *key, uint64_t *out);
+bool lmq_gguf_get_f64(const lmq_gguf *g, const char *key, double *out);
+bool lmq_gguf_get_bool(const lmq_gguf *g, const char *key, bool *out);
+/* Copies a string value (NUL-terminated, fails if it does not fit). */
+bool lmq_gguf_get_string(const lmq_gguf *g, int fd, const char *key, char *buf, size_t size);
+
+/* Reads an integer/bool array into out (widened to int64). Fails if the key is
+ * missing, not an integer-like array, or longer than max. */
+bool lmq_gguf_get_int_array(const lmq_gguf *g, int fd, const char *key, int64_t *out, size_t max, size_t *n);
 
 #endif

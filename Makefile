@@ -48,7 +48,7 @@ $(BUILD)/test-routing: tests/routing.c src/routing.c src/routing.h | $(BUILD)
 
 # Parser/codec checks against local checkpoint files and the pinned llama.cpp
 # ggml library. Usage: make test-gguf GGML_LIB=/path/libggml-base.dylib MODEL_DIR=/path
-GGUF_SRC := src/gguf.c src/iquant.c src/gguf.h src/iquant.h src/iq1_grid.h
+GGUF_SRC := src/gguf.c src/iquant.c src/qwen4.c src/gguf.h src/iquant.h src/qwen4.h src/iq1_grid.h
 
 $(BUILD)/test-iquant: tests/iquant.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/iquant.c src/gguf.c src/iquant.c -o $@
@@ -56,7 +56,11 @@ $(BUILD)/test-iquant: tests/iquant.c $(GGUF_SRC) | $(BUILD)
 $(BUILD)/lmq-iq1-gpu: src/iq1_kernel.m $(GGUF_SRC) | $(BUILD)
 	$(CC) -O2 $(WARN) -fobjc-arc -Isrc src/iq1_kernel.m src/gguf.c src/iquant.c -framework Foundation -framework Metal -o $@
 
+$(BUILD)/test-qwen4-config: tests/qwen4_config.c $(GGUF_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/qwen4_config.c src/gguf.c src/qwen4.c -o $@
+
 .PHONY: test-gguf
-test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu
+test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config
+	$(BUILD)/test-qwen4-config $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/test-iquant $(GGML_LIB) $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/lmq-iq1-gpu $(MODEL_DIR)/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf

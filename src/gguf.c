@@ -114,6 +114,7 @@ size_t lmq_gguf_row_bytes(uint32_t type, uint64_t n) {
 void lmq_gguf_free(lmq_gguf *g) {
     if (!g) return;
     free(g->tensors);
+    free(g->kvs);
     free(g);
 }
 
@@ -145,19 +146,54 @@ lmq_gguf *lmq_gguf_open_fd(int fd, const char **err) {
     g->tensors = calloc(nt ? nt : 1, sizeof *g->tensors);
     if (!g->tensors) { *err = "oom"; lmq_gguf_free(g); return NULL; }
 
+    g->kvs = calloc(nkv ? nkv : 1, sizeof *g->kvs);
+    if (!g->kvs) { *err = "oom"; lmq_gguf_free(g); return NULL; }
     for (uint64_t i = 0; i < nkv; i++) {
         uint64_t kl; uint32_t t;
         if (!rd_u64(&r, &kl) || kl > MAX_STR) { *err = r.err ? r.err : "key too long"; goto fail; }
-        char key[64] = {0};
-        bool want = kl == 17; /* general.alignment */
-        if (want) { if (!rd_bytes(&r, key, 17)) { *err = r.err; goto fail; } }
+        lmq_gguf_kv tmp; memset(&tmp, 0, sizeof tmp);
+        bool keep = kl > 0 && kl < LMQ_GGUF_NAME_MAX;
+        if (keep) { if (!rd_bytes(&r, tmp.key, kl)) { *err = r.err; goto fail; } }
         else if (!rd_skip(&r, kl)) { *err = r.err; goto fail; }
         if (!rd_u32(&r, &t)) { *err = r.err; goto fail; }
-        if (want && !memcmp(key, "general.alignment", 17)) {
-            uint32_t a;
-            if (t != 4 || !rd_u32(&r, &a) || a == 0 || (a & (a - 1))) { *err = "bad alignment"; goto fail; }
-            g->alignment = a;
-        } else if (!skip_value(&r, t, 0)) { *err = r.err; goto fail; }
+        tmp.type = t;
+        uint64_t vstart = r.pos;
+        if (t == 8) {
+            uint64_t n;
+            if (!rd_u64(&r, &n) || n > MAX_STR) { *err = r.err ? r.err : "string too long"; goto fail; }
+            tmp.count = n; tmp.data_offset = r.pos;
+            if (!rd_skip(&r, n)) { *err = r.err; goto fail; }
+        } else if (t == 9) {
+            uint32_t et; uint64_t n;
+            if (!rd_u32(&r, &et) || !rd_u64(&r, &n)) { *err = r.err; goto fail; }
+            tmp.elem_type = et; tmp.count = n; tmp.data_offset = r.pos;
+            r.pos = vstart;
+            if (!skip_value(&r, t, 0)) { *err = r.err; goto fail; }
+        } else {
+            int sz = scalar_size(t);
+            unsigned char raw[8] = {0};
+            if (!sz || !rd_bytes(&r, raw, (size_t)sz)) { *err = r.err ? r.err : "bad kv type"; goto fail; }
+            switch (t) {
+            case 0: tmp.v.u = raw[0]; break;
+            case 1: tmp.v.i = (int8_t)raw[0]; break;
+            case 2: { uint16_t x; memcpy(&x, raw, 2); tmp.v.u = x; break; }
+            case 3: { int16_t x; memcpy(&x, raw, 2); tmp.v.i = x; break; }
+            case 4: { uint32_t x; memcpy(&x, raw, 4); tmp.v.u = x; break; }
+            case 5: { int32_t x; memcpy(&x, raw, 4); tmp.v.i = x; break; }
+            case 6: { float x; memcpy(&x, raw, 4); tmp.v.f = x; break; }
+            case 7: tmp.v.u = raw[0] != 0; break;
+            case 10: memcpy(&tmp.v.u, raw, 8); break;
+            case 11: memcpy(&tmp.v.i, raw, 8); break;
+            case 12: memcpy(&tmp.v.f, raw, 8); break;
+            }
+        }
+        if (keep) {
+            if (!strcmp(tmp.key, "general.alignment")) {
+                if (t != 4 || tmp.v.u == 0 || (tmp.v.u & (tmp.v.u - 1))) { *err = "bad alignment"; goto fail; }
+                g->alignment = tmp.v.u;
+            }
+            g->kvs[g->kv_stored++] = tmp;
+        }
     }
 
     for (uint64_t i = 0; i < nt; i++) {
@@ -235,5 +271,72 @@ bool lmq_gguf_expert_slice(const lmq_gguf_tensor *t, uint64_t expert, uint64_t *
     if (per * t->dims[2] != t->nbytes) return false;
     *abs_offset = t->abs_offset + expert * per;
     *nbytes = per;
+    return true;
+}
+
+const lmq_gguf_kv *lmq_gguf_kv_find(const lmq_gguf *g, const char *key) {
+    for (uint64_t i = 0; i < g->kv_stored; i++)
+        if (!strcmp(g->kvs[i].key, key)) return &g->kvs[i];
+    return NULL;
+}
+
+bool lmq_gguf_get_u64(const lmq_gguf *g, const char *key, uint64_t *out) {
+    const lmq_gguf_kv *k = lmq_gguf_kv_find(g, key);
+    if (!k) return false;
+    switch (k->type) {
+    case 0: case 2: case 4: case 10: *out = k->v.u; return true;
+    case 1: case 3: case 5: case 11: if (k->v.i < 0) return false; *out = (uint64_t)k->v.i; return true;
+    default: return false;
+    }
+}
+
+bool lmq_gguf_get_f64(const lmq_gguf *g, const char *key, double *out) {
+    const lmq_gguf_kv *k = lmq_gguf_kv_find(g, key);
+    if (!k || (k->type != 6 && k->type != 12)) return false;
+    *out = k->v.f;
+    return true;
+}
+
+bool lmq_gguf_get_bool(const lmq_gguf *g, const char *key, bool *out) {
+    const lmq_gguf_kv *k = lmq_gguf_kv_find(g, key);
+    if (!k || k->type != 7) return false;
+    *out = k->v.u != 0;
+    return true;
+}
+
+bool lmq_gguf_get_string(const lmq_gguf *g, int fd, const char *key, char *buf, size_t size) {
+    const lmq_gguf_kv *k = lmq_gguf_kv_find(g, key);
+    if (!k || k->type != 8 || k->count >= size) return false;
+    size_t got = 0;
+    while (got < k->count) {
+        ssize_t n = pread(fd, buf + got, k->count - got, (off_t)(k->data_offset + got));
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    buf[k->count] = 0;
+    return true;
+}
+
+bool lmq_gguf_get_int_array(const lmq_gguf *g, int fd, const char *key, int64_t *out, size_t max, size_t *n) {
+    const lmq_gguf_kv *k = lmq_gguf_kv_find(g, key);
+    if (!k || k->type != 9 || k->count > max) return false;
+    int sz = scalar_size(k->elem_type);
+    if (!sz || k->elem_type == 6 || k->elem_type == 12) return false;
+    for (uint64_t i = 0; i < k->count; i++) {
+        unsigned char b[8] = {0};
+        if (pread(fd, b, (size_t)sz, (off_t)(k->data_offset + i * (uint64_t)sz)) != sz) return false;
+        int64_t v = 0;
+        switch (k->elem_type) {
+        case 0: case 7: v = b[0]; break;
+        case 1: v = (int8_t)b[0]; break;
+        case 2: { uint16_t x; memcpy(&x, b, 2); v = x; break; }
+        case 3: { int16_t x; memcpy(&x, b, 2); v = x; break; }
+        case 4: { uint32_t x; memcpy(&x, b, 4); v = x; break; }
+        case 5: { int32_t x; memcpy(&x, b, 4); v = x; break; }
+        default: { int64_t x; memcpy(&x, b, 8); v = x; break; }
+        }
+        out[i] = v;
+    }
+    *n = (size_t)k->count;
     return true;
 }
