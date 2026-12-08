@@ -303,7 +303,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
         if (ok) lmq_hc_combine(streams, ffn, inject, E, HC);
     }
     if (ok && n_layers == m->run_layers) {
-        ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL) && logits && lmq_matvec(&m->output, cur, logits);
+        if (logits) ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL) && lmq_matvec(&m->output, cur, logits); /* NULL: prefill, skip the head */
     } else if (ok && logits) {
         memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
     }

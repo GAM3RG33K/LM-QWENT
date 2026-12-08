@@ -115,3 +115,6 @@ $(BUILD)/test-chat: tests/chat.c src/chat.c src/chat.h src/tokenizer.c src/gguf.
 .PHONY: test-chat
 test-chat: $(BUILD)/test-chat
 	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt
+
+$(BUILD)/lmq: src/main.c $(MODEL_SRC) src/chat.c src/model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc src/main.c src/chat.c $(MODEL_SRC) -lm -o $@
