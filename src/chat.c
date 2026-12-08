@@ -181,7 +181,7 @@ static int build_plan(const lmq_chat_msg *msgs, size_t n, const lmq_chat_opts *o
         if (!strcmp(role, "system") || !strcmp(role, "user")) {
             add_mark(p, "<|im_start|>");
             add_text(p, role, strlen(role)); add_text(p, "\n", strlen("\n"));
-            for (size_t k = 0; k < msgs[i].n_images; k++) { add_mark(p, "<|vision_start|>"); add_mark(p, "<|image_pad|>"); add_mark(p, "<|vision_end|>"); }
+            for (size_t k = 0; k < msgs[i].n_images; k++) { if (msgs[i].image_labels && msgs[i].image_labels[k]) add_text(p, msgs[i].image_labels[k], strlen(msgs[i].image_labels[k])); add_mark(p, "<|vision_start|>"); add_mark(p, "<|image_pad|>"); add_mark(p, "<|vision_end|>"); }
             add_text(p, content, strlen(content));
             add_mark(p, "<|im_end|>");
             add_text(p, "\n", strlen("\n"));

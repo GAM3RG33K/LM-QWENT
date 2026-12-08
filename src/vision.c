@@ -297,21 +297,21 @@ static void rope_vision(float *qk, int n, int heads, int hd, const int *py, cons
     free(cs);
 }
 
-bool lmq_vision_encode(lmq_vision *v, const uint8_t *rgb, int w, int h, int max_tokens,
-                       lmq_vision_image *out, char *err, size_t err_size) {
+/* rgb1 non-NULL: a video group of two frames (each kernel of the temporal patch embedding sees
+ * its own frame); NULL: a still image (both kernels see the same frame). */
+static bool encode_core(lmq_vision *v, const uint8_t *rgb, const uint8_t *rgb1, int w, int h, int tw, int th,
+                        lmq_vision_image *out, char *err, size_t err_size) {
     memset(out, 0, sizeof *out);
-    int tw, th;
-    if (!lmq_vision_target_size(v, w, h, max_tokens, &tw, &th)) { seterr(err, err_size, "bad image size%s", ""); return false; }
     const int P = v->patch, D = v->embd, HD = D / v->heads, NH = v->heads;
     const int gx = tw / P, gy = th / P, N = gx * gy;
     bool ok = false;
-    uint8_t *img = malloc((size_t)tw * th * 3);
+    uint8_t *img = malloc((size_t)tw * th * 3), *img1 = rgb1 ? malloc((size_t)tw * th * 3) : NULL;
     float *x = malloc((size_t)N * D * sizeof(float));
     float *pe = NULL, *pw = NULL, *res = NULL, *tmp = NULL, *qkv = NULL, *att = NULL, *scores = NULL, *hid = NULL;
     int *py = malloc((size_t)N * sizeof(int)), *px = malloc((size_t)N * sizeof(int));
     int *order = malloc((size_t)N * sizeof(int)); /* token -> raster patch index */
     if (!img || !x || !py || !px || !order) goto done;
-    if (!lmq_vision_resize_rgb(rgb, w, h, tw, th, img)) goto done;
+    if (!lmq_vision_resize_rgb(rgb, w, h, tw, th, img) || (rgb1 && (!img1 || !lmq_vision_resize_rgb(rgb1, w, h, tw, th, img1)))) goto done;
 
     /* token order: 2x2 blocks (yo, xo, yi, xi) */
     {
@@ -336,21 +336,24 @@ bool lmq_vision_encode(lmq_vision *v, const uint8_t *rgb, int w, int h, int max_
         float *bias = load_f32(v, "v.patch_embd.bias", NULL);
         const int K = P * P * 3;
         if (!k0 || !k1 || !bias || cnt0 != (size_t)K * D || cnt1 != cnt0) { free(k0); free(k1); free(bias); goto done; }
-        for (size_t i = 0; i < cnt0; i++) k0[i] += k1[i];
-        free(k1);
+        if (!img1) { for (size_t i = 0; i < cnt0; i++) k0[i] += k1[i]; }
         float *patches = malloc((size_t)N * K * sizeof(float));
-        if (!patches) { free(k0); free(bias); goto done; }
-        for (int t = 0; t < N; t++) {
-            const int pidx = order[t], y0 = (pidx / gx) * P, x0 = (pidx % gx) * P;
-            float *dst = patches + (size_t)t * K;
-            for (int c = 0; c < 3; c++)
-                for (int yy = 0; yy < P; yy++)
-                    for (int xx = 0; xx < P; xx++) {
-                        const float val = (float)img[((size_t)(y0 + yy) * tw + (x0 + xx)) * 3 + c] / 255.0f;
-                        dst[c * P * P + yy * P + xx] = (val - v->mean[c]) / v->std[c];
-                    }
+        if (!patches) { free(k0); free(k1); free(bias); goto done; }
+        for (int f = 0; f < (img1 ? 2 : 1); f++) {
+            const uint8_t *src = f ? img1 : img;
+            for (int t = 0; t < N; t++) {
+                const int pidx = order[t], y0 = (pidx / gx) * P, x0 = (pidx % gx) * P;
+                float *dst = patches + (size_t)t * K;
+                for (int c = 0; c < 3; c++)
+                    for (int yy = 0; yy < P; yy++)
+                        for (int xx = 0; xx < P; xx++) {
+                            const float val = (float)src[((size_t)(y0 + yy) * tw + (x0 + xx)) * 3 + c] / 255.0f;
+                            dst[c * P * P + yy * P + xx] = (val - v->mean[c]) / v->std[c];
+                        }
+            }
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, N, D, K, 1.0f, patches, K, f ? k1 : k0, K, f ? 1.0f : 0.0f, x, D);
         }
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, N, D, K, 1.0f, patches, K, k0, K, 0.0f, x, D);
+        free(k1);
         for (int t = 0; t < N; t++)
             for (int j = 0; j < D; j++) x[(size_t)t * D + j] += bias[j];
         free(patches); free(k0); free(bias);
@@ -486,10 +489,51 @@ bool lmq_vision_encode(lmq_vision *v, const uint8_t *rgb, int w, int h, int max_
         ok = true;
     }
 done:
-    free(img); free(x); free(pe); free(res); free(tmp); free(qkv); free(att); free(scores); free(hid);
+    free(img); free(img1); free(x); free(pe); free(res); free(tmp); free(qkv); free(att); free(scores); free(hid);
     free(py); free(px); free(order); free(pw);
     if (!ok) seterr(err, err_size, "vision encode failed%s", "");
     return ok;
+}
+
+bool lmq_vision_encode(lmq_vision *v, const uint8_t *rgb, int w, int h, int max_tokens,
+                       lmq_vision_image *out, char *err, size_t err_size) {
+    int tw, th;
+    if (!lmq_vision_target_size(v, w, h, max_tokens, &tw, &th)) { seterr(err, err_size, "bad image size%s", ""); return false; }
+    return encode_core(v, rgb, NULL, w, h, tw, th, out, err, err_size);
+}
+
+/* mtmd qwen3vl video: frames are first resized to the smart_resize size for the whole clip
+ * (temporal factor 2, 4096 .. max_pixels over all frames), then each edge rounds to a multiple of 32. */
+bool lmq_vision_video_frame_size(const lmq_vision *v, int n_frames, int width, int height, int64_t max_pixels, int *ow, int *oh) {
+    if (width <= 0 || height <= 0 || n_frames <= 0) return false;
+    const int factor = v->patch * v->merge;
+    double h = height, w = width;
+    if (h < factor || w < factor) { const double sc = fmax(factor / h, factor / w); h = (int)(h * sc); w = (int)(w * sc); }
+    const int64_t t_bar = (int64_t)nearbyint((double)n_frames / 2) * 2;
+    if (max_pixels <= 0) max_pixels = 25165824;
+    int h_bar = (int)nearbyint(h / factor) * factor, w_bar = (int)nearbyint(w / factor) * factor;
+    if (t_bar * h_bar * w_bar > max_pixels) {
+        const double beta = sqrt(n_frames * h * w / (double)max_pixels);
+        h_bar = (int)floor(h / beta / factor) * factor;
+        w_bar = (int)floor(w / beta / factor) * factor;
+    } else if (t_bar * h_bar * w_bar < 4096) {
+        const double beta = sqrt(4096.0 / (n_frames * h * w));
+        h_bar = (int)ceil(h * beta / factor) * factor;
+        w_bar = (int)ceil(w * beta / factor) * factor;
+    }
+    *ow = w_bar > factor ? w_bar : factor;
+    *oh = h_bar > factor ? h_bar : factor;
+    return true;
+}
+
+bool lmq_vision_encode_group(lmq_vision *v, const uint8_t *f0, const uint8_t *f1, int w, int h,
+                             lmq_vision_image *out, char *err, size_t err_size) {
+    const int f = v->patch * v->merge;
+    if (w <= 0 || h <= 0) { seterr(err, err_size, "bad frame size%s", ""); return false; }
+    int tw = (int)nearbyint((double)w / f) * f, th = (int)nearbyint((double)h / f) * f;
+    if (tw < f) tw = f;
+    if (th < f) th = f;
+    return encode_core(v, f0, f1, w, h, tw, th, out, err, err_size);
 }
 
 void lmq_vision_image_free(lmq_vision_image *img) {

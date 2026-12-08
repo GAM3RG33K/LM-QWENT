@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <mach/mach.h>
 
 #include "agent.h"
@@ -104,10 +105,22 @@ static void show_tool(void *ctx, const char *tool, const char *args, const char 
     fprintf(stderr, "[tool %s%s] %s -> %s%s\n", tool, bad ? " failed" : "", args, shown, strlen(result) > 300 ? "..." : "");
 }
 
+/* One-line live status on stderr: phase, bar, count, rate, ETA, memory, expert-cache hit rate. */
+static void status(const lmq_model *m, const char *phase, long done, long total, double t0, bool final_line) {
+    const double el = now() - t0, rate = el > 0 ? (double)done / el : 0, eta = rate > 0 && total > done ? (double)(total - done) / rate : 0;
+    lmq_model_stats st = lmq_model_get_stats(m);
+    const double hit = st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0;
+    char bar[25]; const int fill = total > 0 ? (int)(24 * done / total) : 0;
+    for (int i = 0; i < 24; i++) bar[i] = i < fill ? '#' : '.'; bar[24] = 0;
+    fprintf(stderr, "\r\033[K[%-7s %s] %ld/%ld %3ld%%  %.2f tok/s  elapsed %.0fs  eta %dm%02ds  mem %.1f GB  experts hit %.0f%%%s",
+            phase, bar, done, total, total ? 100 * done / total : 0, rate, el, (int)eta / 60, (int)eta % 60, (double)phys_footprint() / 1e9, hit, final_line ? "\n" : "");
+    fflush(stderr);
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -139,7 +152,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8]; int n_img_files = 0, image_tokens = 256; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -155,6 +168,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--max-rounds") && i + 1 < argc) max_rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) { if (n_img_files >= 8) { fprintf(stderr, "at most 8 images\n"); return 2; } img_files[n_img_files++] = argv[++i]; }
+        else if (!strcmp(argv[i], "--video") && i + 1 < argc) video_file = argv[++i];
+        else if (!strcmp(argv[i], "--video-frames") && i + 1 < argc) video_frames = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident")) && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat")) { /* read before the model opens */ }
@@ -175,9 +191,9 @@ int main(int argc, char **argv) {
     }
 
     /* images: decode and encode up front, each becomes a block of embeddings fed in place of one <|image_pad|> */
-    lmq_vision_image imgs[8]; memset(imgs, 0, sizeof imgs); int n_imgs = 0; uint32_t img_extra = 0;
-    if (n_img_files && !mmproj) { fprintf(stderr, "--image needs --mmproj FILE\n"); return 2; }
-    if (n_img_files) {
+    lmq_vision_image imgs[128]; memset(imgs, 0, sizeof imgs); char labels[128][40]; const char *label_ptr[128] = { 0 }; int n_imgs = 0; uint32_t img_extra = 0;
+    if ((n_img_files || video_file) && !mmproj) { fprintf(stderr, "--image needs --mmproj FILE\n"); return 2; }
+    if (n_img_files || video_file) {
         char verr[256]; lmq_vision *vis = lmq_vision_open(mmproj, verr, sizeof verr);
         if (!vis) { fprintf(stderr, "vision: %s\n", verr); return 1; }
         if ((uint32_t)lmq_vision_embd_dim(vis) != lmq_model_embd(m)) { fprintf(stderr, "vision: projector width %d does not match the model's %u\n", lmq_vision_embd_dim(vis), lmq_model_embd(m)); return 1; }
@@ -195,11 +211,39 @@ int main(int argc, char **argv) {
             fprintf(stderr, "image %s: %dx%d -> %d tokens (%dx%d) in %.1f s\n", img_files[k], iw, ih, imgs[n_imgs].n_tokens, imgs[n_imgs].grid_w, imgs[n_imgs].grid_h, now() - tv);
             img_extra += (uint32_t)imgs[n_imgs].n_tokens - 1; n_imgs++;
         }
+        if (video_file) {
+            int vw, vh, total; double fps;
+            if (!lmq_video_info(video_file, &vw, &vh, &fps, &total)) { fprintf(stderr, "cannot read video %s\n", video_file); return 1; }
+            /* mtmd sampling: 2 fps, 4..768 frames, at most the source frames; capped by --video-frames */
+            int nf = (int)((double)total / fps * 2.0); if (nf < 4) nf = 4; if (nf > 768) nf = 768; if (nf > total) nf = total;
+            if (video_frames > 0 && nf > video_frames) nf = video_frames;
+            if (nf > 240) nf = 240;
+            if (nf < 1) { fprintf(stderr, "video has no frames\n"); return 1; }
+            int fw, fh; if (!lmq_vision_video_frame_size(vis, nf, vw, vh, video_tokens > 0 ? (int64_t)video_tokens * 2 * 1024 : 0, &fw, &fh)) { fprintf(stderr, "bad video size\n"); return 1; }
+            double tv = now(); double sfps; int stotal;
+            uint8_t **fr = lmq_video_frames(video_file, nf, fw, fh, &sfps, &stotal);
+            if (!fr) { fprintf(stderr, "cannot decode frames of %s\n", video_file); return 1; }
+            fprintf(stderr, "video %s: %dx%d %.1f fps %d frames; sampling %d frames at %dx%d (%d tokens per pair)\n", video_file, vw, vh, fps, total, nf, fw, fh, (fw / 32) * (fh / 32));
+            const double step = nf > 1 ? (double)(total - 1) / (nf - 1) : 0.0;
+            for (int g = 0; g * 2 < nf; g++) {
+                if (n_imgs >= 128) { fprintf(stderr, "too many images and video groups\n"); return 1; }
+                const int first = g * 2, last = first + 1 < nf ? first + 1 : nf - 1;
+                snprintf(labels[n_imgs], sizeof labels[0], "<%.1f seconds>", (nearbyint(first * step) / fps + nearbyint(last * step) / fps) / 2.0);
+                label_ptr[n_imgs] = labels[n_imgs];
+                double tg = now();
+                if (!lmq_vision_encode_group(vis, fr[first], first + 1 < nf ? fr[first + 1] : NULL, fw, fh, &imgs[n_imgs], verr, sizeof verr)) { fprintf(stderr, "vision: %s\n", verr); return 1; }
+                fprintf(stderr, "\rvideo group %d/%d: %d tokens (%.1f s)", g + 1, (nf + 1) / 2, imgs[n_imgs].n_tokens, now() - tg);
+                img_extra += (uint32_t)imgs[n_imgs].n_tokens - 1; n_imgs++;
+            }
+            fprintf(stderr, "\nvideo encoded in %.1f s\n", now() - tv);
+            for (int k = 0; k < nf; k++) free(fr[k]);
+            free(fr);
+        }
         lmq_vision_free(vis);
     }
     lmq_conv *conv = lmq_conv_new();
     if (system) lmq_conv_add(conv, "system", system);
-    lmq_conv_add_images(conv, "user", prompt, (size_t)n_imgs);
+    lmq_conv_add_images(conv, "user", prompt, (size_t)n_imgs, label_ptr);
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; if (no_think) opts.enable_thinking = 0;
     opts.tools = (const char *const *)schemas; opts.n_tools = ns;
@@ -232,17 +276,17 @@ int main(int argc, char **argv) {
                 const lmq_vision_image *im = &imgs[which]; const uint32_t base = lmq_session_next_position(s);
                 for (int r = 0; r < im->grid_h && !exit_code; r++) for (int c = 0; c < im->grid_w; c++) {
                     if (!lmq_forward_embd(m, s, im->embd + ((size_t)r * (size_t)im->grid_w + (size_t)c) * lmq_model_embd(m), (uint32_t)r, (uint32_t)c, base, NULL)) { fprintf(stderr, "forward failed in image %zu\n", which); exit_code = 1; break; }
-                    fprintf(stderr, "\rimage %zu: token %d/%d", which + 1, r * im->grid_w + c + 1, im->n_tokens);
+                    status(m, "image", (long)(r * im->grid_w + c + 1), (long)im->n_tokens, tp, false);
                 }
                 if (exit_code) break;
                 lmq_session_skip_positions(s, (uint32_t)(im->grid_w > im->grid_h ? im->grid_w : im->grid_h));
                 fprintf(stderr, "\n");
             } else if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
             fed[nfed] = ids[nfed]; nfed++;
-            if (i == 0 || (i + 1) % 8 == 0 || i + 1 == todo) fprintf(stderr, "\rprompt %lld/%lld", (long long)i + 1, (long long)todo);
+            status(m, "prefill", (long)i + 1, (long)todo, tp, false);
         }
         if (exit_code) break;
-        if (todo > 0) fprintf(stderr, "\rprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
+        if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
         else { fprintf(stderr, "no new prompt tokens\n"); exit_code = 1; break; }
 
         utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
@@ -252,10 +296,11 @@ int main(int argc, char **argv) {
             char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
             if (pn > 0) { emit(&u, piece, (size_t)pn); if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
             fflush(stdout);
+            if (!isatty(1) && isatty(2)) status(m, "generate", gen + 1, budget, tg, false);   /* text goes elsewhere: show a live bar */
             if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); exit_code = 1; break; }
             fed[nfed++] = (int32_t)next;
         }
-        reply[rl] = 0; printf("\n");
+        reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
         fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6);
         if (exit_code) break;
         if (!use_tools) break;

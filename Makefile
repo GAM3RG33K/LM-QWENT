@@ -125,7 +125,7 @@ test-chat: $(BUILD)/test-chat
 	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt
 
 $(BUILD)/lmq: src/main.c src/agent.c src/vision.c src/image.m $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -lm -o $@
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
@@ -188,7 +188,7 @@ $(BUILD)/test-kvpage: tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.
 VISION_SRC := src/vision.c src/image.m src/gguf.c src/iquant.c src/linear.c
 $(BUILD)/test-vision: tests/vision.c $(VISION_SRC) src/vision.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/tools/mtmd \
-		tests/vision.c $(VISION_SRC) -framework Accelerate -framework Foundation -framework ImageIO -framework CoreGraphics -lm \
+		tests/vision.c $(VISION_SRC) -framework Accelerate -framework Foundation -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm \
 		-L$(LLAMA_LIB) -lllama -lmtmd -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
 
 .PHONY: test-vision

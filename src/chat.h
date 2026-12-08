@@ -21,10 +21,11 @@ typedef struct {
     size_t n_tool_calls;
     const char *tool_call_id;             /* tool only; links a result to the call it answers */
     size_t n_images;                      /* system/user: images placed before the text, each rendered as <|vision_start|><|image_pad|><|vision_end|> (one pad id; the caller expands it to the image's tokens) */
+    const char *const *image_labels;      /* optional (NULL or n_images entries, entries may be NULL): plain text before each image's markers, e.g. a video group timestamp */
 } lmq_chat_msg;
 
 /* A message with just a role and text. */
-#define LMQ_MSG(role_, content_) ((lmq_chat_msg){ (role_), (content_), NULL, NULL, 0, NULL, 0 })
+#define LMQ_MSG(role_, content_) ((lmq_chat_msg){ (role_), (content_), NULL, NULL, 0, NULL, 0, NULL })
 
 typedef struct {
     int enable_thinking;           /* -1 unset, 0 false, 1 true */
