@@ -56,7 +56,10 @@ int main(void) {
         CHECK(ps.misses == 5 && ps.used == 5 && ps.hits == 0, "prefetch stats: %llu misses %u used", (unsigned long long)ps.misses, ps.used);
         for (int i = 0; i < 5; i++) { const uint8_t *p = lmq_ecache_get(pc, keys[i], fd, offs[i], 200); CHECK(p && memcmp(p, data + offs[i], 200) == 0, "prefetched bytes wrong for %d", i); }
         ps = lmq_ecache_stats_get(pc);
-        CHECK(ps.hits == 5 && ps.misses == 5, "gets after prefetch were not hits (%llu hits)", (unsigned long long)ps.hits);
+        CHECK(ps.hits == 0 && ps.misses == 5, "first lookups of prefetched slices must not count as hits or misses (%llu hits, %llu misses)", (unsigned long long)ps.hits, (unsigned long long)ps.misses);
+        for (int i = 0; i < 5; i++) lmq_ecache_get(pc, keys[i], fd, offs[i], 200);
+        ps = lmq_ecache_stats_get(pc);
+        CHECK(ps.hits == 5 && ps.misses == 5, "second lookups should be hits (%llu hits)", (unsigned long long)ps.hits);
         offs[2] = 4090;                                   /* short read: this key must end up unmapped, the others stay */
         uint32_t k2[3] = { 20, 21, 22 }; int f2[3] = { fd, fd, fd }; uint64_t o2[3] = { 0, 4090, 256 }; uint32_t n2[3] = { 100, 200, 100 };
         CHECK(!lmq_ecache_prefetch(pc, 3, k2, f2, o2, n2), "short read accepted by prefetch");

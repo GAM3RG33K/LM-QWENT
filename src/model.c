@@ -131,6 +131,25 @@ static void expert_prefetch(void *ctx, const uint32_t *experts, size_t n) {
     g_t_fetch += wall() - tf;
 }
 
+static void *expert_prefetch_begin(void *ctx, const uint32_t *experts, size_t n, int *job_of_slice) {
+    const expert_ctx *c = ctx;
+    lmq_model *m = (lmq_model *)c->m;
+    const layer_t *L = &m->layer[c->layer];
+    uint32_t keys[96], nb[96]; int fds[96], jobs[96]; uint64_t offs[96]; size_t k = 0;
+    if (n > 32) n = 32;
+    for (size_t i = 0; i < n; i++) for (int w = 0; w < 3; w++) {
+        const lmq_gguf_tensor *t = w == LMQ_EXPERT_GATE ? L->gate_exps : w == LMQ_EXPERT_UP ? L->up_exps : L->down_exps;
+        uint64_t off, nn;
+        if (!lmq_gguf_expert_slice(t, experts[i], &off, &nn) || nn > UINT32_MAX) return NULL;
+        keys[k] = ((uint32_t)c->layer * 3u + (uint32_t)w) * m->cfg.n_expert + experts[i]; fds[k] = m->nfd[L->exp_shard[w]]; offs[k] = off; nb[k] = (uint32_t)nn; k++;
+    }
+    lmq_prefetch *h = lmq_ecache_prefetch_begin(m->ecache, k, keys, fds, offs, nb, jobs);
+    if (h && job_of_slice) memcpy(job_of_slice, jobs, k * sizeof(int));
+    return h;
+}
+static bool expert_prefetch_wait(void *h, int job) { return lmq_prefetch_wait(h, job); }
+static bool expert_prefetch_end(void *h) { return lmq_prefetch_end(h); }
+
 static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
     double tf = wall();
     const expert_ctx *c = ctx;
@@ -240,7 +259,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
         }
         lmq_moe *mo = &L->moe;
-        *mo = (lmq_moe){ E, c->n_expert, c->n_expert_used, c->expert_ff, c->shared_ff, {0}, {0}, {0}, {0}, {0}, expert_fetch, &L->ectx, expert_prefetch };
+        *mo = (lmq_moe){ E, c->n_expert, c->n_expert_used, c->expert_ff, c->shared_ff, {0}, {0}, {0}, {0}, {0}, expert_fetch, &L->ectx, expert_prefetch, expert_prefetch_begin, expert_prefetch_wait, expert_prefetch_end };
         WT("ffn_gate_inp.weight", mo->router);
         { size_t sh; const lmq_gguf_tensor *gt = find(m, N("ffn_gate_inp_shexp.weight"), &sh);   /* stored as a 1-D F32 vector of n_embd */
           if (!gt || gt->n_dims != 1 || gt->type != LMQ_TYPE_F32 || gt->dims[0] != E) FAIL("cannot bind %s", nm);

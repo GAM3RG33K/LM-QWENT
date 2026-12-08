@@ -31,6 +31,17 @@ const uint8_t *lmq_ecache_get(lmq_ecache *c, uint32_t key, int fd, uint64_t offs
  * any read failed; the failed keys are left unmapped and the cache stays consistent. */
 bool lmq_ecache_prefetch(lmq_ecache *c, size_t n, const uint32_t *keys, const int *fds, const uint64_t *offsets, const uint32_t *nbytes);
 
+/* Asynchronous form: slots are assigned and the misses start reading on background threads right away.
+ * job_of_req[i] receives the job index of request i, or -1 when its slice was already resident. A later
+ * lmq_ecache_get on the same key returns the slot pointer at once (a hit) but the bytes are valid only after
+ * lmq_prefetch_wait(h, job) returned true for that request's job. lmq_prefetch_end waits for every job,
+ * unmaps the keys whose read failed (false when any did) and releases the handle; the cache must not be
+ * used for other lookups between begin and end except lmq_ecache_get on keys of this batch. */
+typedef struct lmq_prefetch lmq_prefetch;
+lmq_prefetch *lmq_ecache_prefetch_begin(lmq_ecache *c, size_t n, const uint32_t *keys, const int *fds, const uint64_t *offsets, const uint32_t *nbytes, int *job_of_req);
+bool lmq_prefetch_wait(lmq_prefetch *h, int job);
+bool lmq_prefetch_end(lmq_prefetch *h);
+
 lmq_ecache_stats lmq_ecache_stats_get(const lmq_ecache *c);
 
 #endif

@@ -327,7 +327,7 @@ int main(int argc, char **argv) {
         }
         reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
         if (getenv("LMQ_PROF")) lmq_prof_report();
-        fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6);
+        { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
         if (exit_code) break;
         if (!use_tools) break;
         char perr[300] = ""; int k = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr);

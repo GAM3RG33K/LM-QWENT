@@ -17,6 +17,13 @@ typedef bool (*lmq_expert_fetch_fn)(void *ctx, int which, uint32_t expert, lmq_w
 /* Optional: told which experts are about to be fetched (all three matrices of each) so the backing store can load them concurrently. */
 typedef void (*lmq_expert_prefetch_fn)(void *ctx, const uint32_t *experts, size_t n);
 
+/* Asynchronous variant: begin returns a handle and, for the 3 slices of each expert (gate, up, down), a job index
+ * or -1 when already resident; wait blocks until one slice's bytes are valid (false if its read failed); end
+ * finishes the batch. fetch() may be called between begin and the waits to obtain the slice pointers. */
+typedef void *(*lmq_expert_prefetch_begin_fn)(void *ctx, const uint32_t *experts, size_t n, int *job_of_slice);
+typedef bool (*lmq_expert_prefetch_wait_fn)(void *handle, int job);
+typedef bool (*lmq_expert_prefetch_end_fn)(void *handle);
+
 typedef struct {
     uint32_t n_embd, n_expert, n_used, ff, shared_ff;
     lmq_weight router;                 /* n_expert rows x n_embd cols */
@@ -26,6 +33,9 @@ typedef struct {
     lmq_expert_fetch_fn fetch;
     void *fetch_ctx;
     lmq_expert_prefetch_fn prefetch;   /* may be NULL */
+    lmq_expert_prefetch_begin_fn prefetch_begin;   /* may be NULL (then prefetch is used synchronously) */
+    lmq_expert_prefetch_wait_fn prefetch_wait;
+    lmq_expert_prefetch_end_fn prefetch_end;
 } lmq_moe;
 
 /* Routed experts (softmax over the selected logits, weights sum to 1) plus the

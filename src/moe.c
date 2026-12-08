@@ -16,10 +16,13 @@ static float silu(float v) { return v / (1.0f + expf(-v)); }
  * identical to the sequential path; they are summed in routing order afterwards. */
 typedef struct {
     const lmq_moe *m; const float *x; const lmq_weight *w[3 * 64 + 3]; float *ys; float gate; volatile int failed; uint32_t n_tasks;
+    void *pf; const int *jobs; const uint32_t *order;   /* async prefetch handle, 3 jobs per routed expert, task order */
 } ptask;
 
-static void run_expert(void *ctx, size_t i) {
+static void run_expert(void *ctx, size_t slot) {
     ptask *t = ctx; const lmq_moe *m = t->m;
+    const size_t i = t->order ? t->order[slot] : slot;
+    if (t->pf && i < m->n_used) for (int k = 0; k < 3; k++) if (!m->prefetch_wait(t->pf, t->jobs[3 * i + k])) { t->failed = 1; return; }
     const bool shared = i == m->n_used;
     const uint32_t ff = shared ? m->shared_ff : m->ff, E = m->n_embd;
     const lmq_weight *wg = t->w[3 * i], *wu = t->w[3 * i + 1], *wd = t->w[3 * i + 2];
@@ -35,24 +38,38 @@ static void run_expert(void *ctx, size_t i) {
 
 static bool moe_parallel(const lmq_moe *m, const float *x, float *out, const size_t *ids, const float *wts) {
     const uint32_t E = m->n_embd, U = m->n_used, T = U + (m->shared_gate_in.data ? 1 : 0);
+    void *pf = NULL; int jobs[3 * 64]; uint32_t order[65];
     ptask *t = calloc(1, sizeof *t); float *ys = malloc((size_t)T * E * sizeof(float));
     lmq_weight *ws = malloc((size_t)T * 3 * sizeof(lmq_weight));
     bool ok = t && ys && ws;
+    if (ok && m->prefetch_begin) {
+        uint32_t pe[64]; for (uint32_t i = 0; i < U; i++) pe[i] = (uint32_t)ids[i];
+        pf = m->prefetch_begin(m->fetch_ctx, pe, U, jobs);
+        if (!pf) ok = false;
+        else {                                            /* tasks without pending reads first, the shared expert among them */
+            uint32_t n = 0;
+            if (T > U) order[n++] = U;
+            for (int pass = 0; pass < 2; pass++) for (uint32_t i = 0; i < U; i++) { bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (pend == (pass == 1)) order[n++] = i; }
+        }
+    }
     for (uint32_t i = 0; ok && i < U; i++)
         for (int k = 0; k < 3 && ok; k++) { ok = m->fetch(m->fetch_ctx, k, (uint32_t)ids[i], &ws[3 * i + k]); t->w[3 * i + k] = &ws[3 * i + k]; }
     if (ok && T > U) { ws[3 * U] = m->shared_gate; ws[3 * U + 1] = m->shared_up; ws[3 * U + 2] = m->shared_down; for (int k = 0; k < 3; k++) t->w[3 * U + k] = &ws[3 * U + k];
         ok = m->shared_gate_in.rows == 1 && m->shared_gate_in.cols == E; }
     if (ok) {
         t->m = m; t->x = x; t->ys = ys; t->n_tasks = T;
+        t->pf = pf; t->jobs = jobs; t->order = pf ? order : NULL;
         dispatch_apply_f(T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), t, run_expert);
         ok = !t->failed;
     }
+    if (pf && !m->prefetch_end(pf)) ok = false;
     if (ok) {
         memset(out, 0, E * sizeof *out);
         for (uint32_t i = 0; i < U; i++) for (uint32_t e = 0; e < E; e++) out[e] += wts[i] * ys[(size_t)i * E + e];
         LMQ_DBG("ffn_moe_out", out, E);
         if (T > U) { const float sg = 1.0f / (1.0f + expf(-t->gate)); LMQ_DBG("ffn_shexp", ys + (size_t)U * E, E); for (uint32_t e = 0; e < E; e++) out[e] += ys[(size_t)U * E + e] * sg; }
     }
+    if (pf && !t) m->prefetch_end(pf);
     free(t); free(ys); free(ws);
     return ok;
 }
@@ -68,8 +85,7 @@ bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *sel
     if (ok) LMQ_DBG("ffn_moe_logits", logits, m->n_expert);
     if (ok) ok = lmq_qwen4_route(logits, m->n_expert, m->n_used, 1.0f, ids, wts);
     if (ok && m->prefetch && !lmq_matvec_hook_active() && m->n_used <= 64 && m->shared_ff && m->ff) {
-        uint32_t pe[64]; for (uint32_t i = 0; i < m->n_used; i++) pe[i] = (uint32_t)ids[i];
-        m->prefetch(m->fetch_ctx, pe, m->n_used);
+        if (!m->prefetch_begin) { uint32_t pe[64]; for (uint32_t i = 0; i < m->n_used; i++) pe[i] = (uint32_t)ids[i]; m->prefetch(m->fetch_ctx, pe, m->n_used); }
         ok = moe_parallel(m, x, out, ids, wts);
         if (ok) for (uint32_t i = 0; i < m->n_used; i++) { if (selected_out) selected_out[i] = (uint32_t)ids[i]; if (weights_out) weights_out[i] = wts[i]; }
         free(logits); free(g); free(u); free(y);

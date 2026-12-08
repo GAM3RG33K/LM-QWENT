@@ -15,6 +15,16 @@ Per generated token (about 96 ms): gated delta-net blocks 33 ms, expert fetch fr
 
 Bandwidth model: one token reads about 1.9 GB of weights (1.6 GB dense including the 286 MB output head, about 0.3 GB of expert slices). The CPU integer-dot kernels reach 85 to 110 GB/s on large matrices (21 ms per token at that rate); a well-tuned Metal kernel should reach 150 GB/s or more (13 ms). The ceilings are therefore about 45 tok/s on the CPU and about 75 tok/s on the GPU, against 10 today. The gap is structure, not arithmetic.
 
+### Phase 0 results (2026-12-08, same machine, 300-token decode, temperature 0.7)
+
+| Step | Decode tok/s |
+|---|---|
+| Start of this plan (integer dots, expert-parallel MoE) | 8.7 to 10 |
+| Delta-net heads in parallel with vectorized dots (block 2.41 s to 1.23 s per 40 tokens) | 12.7 |
+| Prefill blocks of 256 tokens, expert reads overlapped with resident experts | 13.3 (96.8% expert hits, 4.4 GB read, peak 4.4 GB) |
+
+Prefill of a 430-token prompt: 32 s (13.3 tok/s). Per-layer time at steady state: dense half about 1.0 ms, MoE 0.7 ms, attention block 1.5 ms. The expert cache is not the limit once warm (96.8% hits); what remains is dispatch and single-thread serial work that the GPU path removes.
+
 ## Why the Metal path is slower than the CPU path
 
 Micro-benchmark of `--gpu` against the CPU integer-dot path (weights registered, so no copies):
