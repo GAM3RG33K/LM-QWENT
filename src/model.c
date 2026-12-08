@@ -1,0 +1,313 @@
+#include "model.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "attn.h"
+#include "gdn.h"
+#include "gguf.h"
+#include "iquant.h"
+#include "moe.h"
+#include "ngram.h"
+#include "qwen4.h"
+#include "qwen4_ops.h"
+
+#define MAXL LMQ_QWEN4_MAX_LAYERS
+#define MAXSHARDS 8
+#define FAIL(...) do { if (msg && msg_size) snprintf(msg, msg_size, __VA_ARGS__); goto fail; } while (0)
+
+typedef struct { const lmq_model *m; uint32_t layer; } expert_ctx;
+
+typedef struct {
+    bool recurrent;
+    lmq_hc_mix_weights attn_mix, ffn_mix;
+    lmq_gdn gdn;
+    lmq_attn attn;
+    lmq_moe moe;
+    expert_ctx ectx;
+    const lmq_gguf_tensor *gate_exps, *up_exps, *down_exps;
+    const uint8_t *gate_base, *up_base, *down_base;
+} layer_t;
+
+struct lmq_model {
+    lmq_qwen4_config cfg;
+    lmq_gguf *g[MAXSHARDS]; int fd[MAXSHARDS]; uint8_t *map[MAXSHARDS]; size_t maplen[MAXSHARDS]; size_t n;
+    lmq_tokenizer *tok;
+    layer_t layer[MAXL];
+    uint32_t run_layers;
+    lmq_weight token_embd, output, ple_table;
+    lmq_hc_mix_weights head_mix;
+    lmq_ple_weights ple;
+    float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
+    uint32_t ple_ngram_vocab;
+    lmq_ngram_config ngram;
+};
+
+struct lmq_session {
+    const lmq_model *m;
+    uint32_t pos;
+    float *gdn_state[MAXL];
+    float *kcache[MAXL], *vcache[MAXL];
+    float *ple_hist;
+    lmq_ngram_history hist;
+    size_t bytes;
+};
+
+/* ---- binding helpers ---- */
+
+static const lmq_gguf_tensor *find(const lmq_model *m, const char *name, size_t *shard) {
+    for (size_t i = 0; i < m->n; i++) { const lmq_gguf_tensor *t = lmq_gguf_find(m->g[i], name); if (t) { *shard = i; return t; } }
+    return NULL;
+}
+
+static bool wt(const lmq_model *m, const char *name, lmq_weight *w) {
+    size_t s; const lmq_gguf_tensor *t = find(m, name, &s);
+    if (!t || t->n_dims != 2 || !t->nbytes) return false;
+    *w = (lmq_weight){ t->type, t->dims[1], t->dims[0], m->map[s] + t->abs_offset };
+    return true;
+}
+
+/* float vector: zero-copy for F32 (offsets are 32-byte aligned), converted copy otherwise */
+static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
+    size_t s; const lmq_gguf_tensor *t = find(m, name, &s);
+    if (!t || !t->nbytes) return NULL;
+    uint64_t n = 1; for (uint32_t d = 0; d < t->n_dims; d++) n *= t->dims[d];
+    if (n != expect_n) return NULL;
+    if (t->type == LMQ_TYPE_F32) return (const float *)(const void *)(m->map[s] + t->abs_offset);
+    if (m->n_owned >= 256) return NULL;
+    float *f = malloc(n * sizeof *f);
+    size_t rb = lmq_gguf_row_bytes(t->type, t->dims[0]);
+    if (!f || !rb) { free(f); return NULL; }
+    uint64_t rows = n / t->dims[0];
+    for (uint64_t r = 0; r < rows; r++)
+        if (!lmq_dequant_row(t->type, m->map[s] + t->abs_offset + r * rb, rb, f + r * t->dims[0], t->dims[0])) { free(f); return NULL; }
+    m->owned[m->n_owned++] = f;
+    return f;
+}
+
+static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
+    const expert_ctx *c = ctx;
+    const layer_t *L = &c->m->layer[c->layer];
+    const lmq_gguf_tensor *t = which == LMQ_EXPERT_GATE ? L->gate_exps : which == LMQ_EXPERT_UP ? L->up_exps : L->down_exps;
+    const uint8_t *base = which == LMQ_EXPERT_GATE ? L->gate_base : which == LMQ_EXPERT_UP ? L->up_base : L->down_base;
+    uint64_t off, n;
+    if (!lmq_gguf_expert_slice(t, e, &off, &n)) return false;
+    *out = (lmq_weight){ t->type, t->dims[1], t->dims[0], base + off }; /* off is absolute in the file */
+    return true;
+}
+
+void lmq_model_close(lmq_model *m) {
+    if (!m) return;
+    lmq_tokenizer_free(m->tok);
+    for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
+    for (size_t i = 0; i < m->n; i++) {
+        if (m->map[i] && m->map[i] != MAP_FAILED) munmap(m->map[i], m->maplen[i]);
+        if (m->fd[i] >= 0) close(m->fd[i]);
+        lmq_gguf_free(m->g[i]);
+    }
+    free(m);
+}
+
+const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m) { return m->tok; }
+uint32_t lmq_model_vocab(const lmq_model *m) { return m->cfg.vocab; }
+uint32_t lmq_model_layers(const lmq_model *m) { return m->run_layers; }
+uint32_t lmq_model_window(const lmq_model *m) { return m->cfg.idx_top_k; }
+
+lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, size_t msg_size) {
+    if (n_shards == 0 || n_shards > MAXSHARDS) { if (msg && msg_size) snprintf(msg, msg_size, "shard count out of range"); return NULL; }
+    lmq_model *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    for (size_t i = 0; i < MAXSHARDS; i++) m->fd[i] = -1;
+    for (size_t i = 0; i < n_shards; i++) {
+        const char *err = NULL;
+        m->fd[i] = open(paths[i], O_RDONLY);
+        if (m->fd[i] < 0) FAIL("cannot open %s", paths[i]);
+        m->n = i + 1;
+        m->g[i] = lmq_gguf_open_fd(m->fd[i], &err);
+        if (!m->g[i]) FAIL("%s: %s", paths[i], err ? err : "parse error");
+        char cm[200];
+        if (!lmq_gguf_check_codecs(m->g[i], cm, sizeof cm)) FAIL("%s", cm);
+        m->maplen[i] = (size_t)m->g[i]->file_size;
+        m->map[i] = mmap(NULL, m->maplen[i], PROT_READ, MAP_PRIVATE, m->fd[i], 0);
+        if (m->map[i] == MAP_FAILED) FAIL("cannot map %s", paths[i]);
+    }
+    if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
+    { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
+      if (!lmq_qwen4_check_tensors(&m->cfg, gs, n_shards, msg, msg_size)) goto fail; }
+    m->tok = lmq_tokenizer_load(m->g[0], m->fd[0], msg, msg_size);
+    if (!m->tok) goto fail;
+    if (lmq_tokenizer_vocab_size(m->tok) != m->cfg.vocab) FAIL("tokenizer size differs from vocab");
+
+    const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t E = c->n_embd, HC = c->hc_count;
+    const size_t HD = (size_t)E * HC;
+    m->run_layers = c->n_layers - c->mtp_layers;
+    char nm[128];
+    for (uint32_t il = 0; il < m->run_layers; il++) {
+        layer_t *L = &m->layer[il];
+        L->recurrent = c->recurrent[il];
+        #define N(fmt) (snprintf(nm, sizeof nm, "blk.%u." fmt, il), nm)
+        #define WT(fmt, dst) do { if (!wt(m, N(fmt), &(dst))) FAIL("cannot bind %s", nm); } while (0)
+        #define VEC(fmt, n, dst) do { (dst) = vec(m, N(fmt), (n)); if (!(dst)) FAIL("cannot bind %s", nm); } while (0)
+        for (int k = 0; k < 2; k++) {
+            lmq_hc_mix_weights *h = k ? &L->ffn_mix : &L->attn_mix;
+            *h = (lmq_hc_mix_weights){ E, HC, c->hc_low_rank, c->rms_eps, NULL, {0}, {0}, {0} };
+            if (k) { VEC("hc_ffn_norm.weight", HD, h->w_norm); WT("hc_ffn_down_inject.weight", h->down_inject); WT("hc_ffn_up.weight", h->up); }
+            else   { VEC("hc_attn_norm.weight", HD, h->w_norm); WT("hc_attn_down_inject.weight", h->down_inject); WT("hc_attn_up.weight", h->up); }
+        }
+        if (L->recurrent) {
+            lmq_gdn *g = &L->gdn;
+            *g = (lmq_gdn){ E, c->ssm_groups, c->ssm_rank, c->ssm_state, c->ssm_conv, c->rms_eps, {0}, {0}, NULL, NULL, NULL, NULL, {0} };
+            WT("attn_qkv_gate.weight", g->qkvz); WT("ssm_beta_alpha.weight", g->beta_alpha); WT("ssm_out.weight", g->out);
+            VEC("ssm_conv1d.weight", (uint64_t)lmq_gdn_conv_channels(g) * c->ssm_conv, g->conv_w);
+            VEC("ssm_dt.bias", c->ssm_rank, g->dt_bias); VEC("ssm_a", c->ssm_rank, g->a); VEC("ssm_norm.weight", c->ssm_state, g->norm);
+        } else {
+            lmq_attn *a = &L->attn;
+            *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->idx_top_k, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL };
+            WT("attn_q.weight", a->wq); WT("attn_k.weight", a->wk); WT("attn_v.weight", a->wv); WT("attn_output.weight", a->wo);
+            VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
+        }
+        lmq_moe *mo = &L->moe;
+        *mo = (lmq_moe){ E, c->n_expert, c->n_expert_used, c->expert_ff, c->shared_ff, {0}, {0}, {0}, {0}, {0}, expert_fetch, &L->ectx };
+        WT("ffn_gate_inp.weight", mo->router);
+        { size_t sh; const lmq_gguf_tensor *gt = find(m, N("ffn_gate_inp_shexp.weight"), &sh);   /* stored as a 1-D F32 vector of n_embd */
+          if (!gt || gt->n_dims != 1 || gt->type != LMQ_TYPE_F32 || gt->dims[0] != E) FAIL("cannot bind %s", nm);
+          mo->shared_gate_in = (lmq_weight){ LMQ_TYPE_F32, 1, E, m->map[sh] + gt->abs_offset }; }
+        WT("ffn_gate_shexp.weight", mo->shared_gate); WT("ffn_up_shexp.weight", mo->shared_up); WT("ffn_down_shexp.weight", mo->shared_down);
+        { size_t s;
+          L->gate_exps = find(m, N("ffn_gate_exps.weight"), &s); L->gate_base = m->map[s];
+          L->up_exps = find(m, N("ffn_up_exps.weight"), &s);     L->up_base = m->map[s];
+          L->down_exps = find(m, N("ffn_down_exps.weight"), &s); L->down_base = m->map[s]; }
+        L->ectx = (expert_ctx){ m, il };
+        #undef WT
+        #undef VEC
+        #undef N
+    }
+    if (!wt(m, "token_embd.weight", &m->token_embd) || !wt(m, "output.weight", &m->output) || !wt(m, "per_layer_token_embd.weight", &m->ple_table)) FAIL("cannot bind embeddings");
+    m->head_mix = (lmq_hc_mix_weights){ E, HC, c->hc_low_rank, c->rms_eps, vec(m, "output_hc_norm.weight", HD), {0}, {0}, {0} };
+    if (!m->head_mix.w_norm || !wt(m, "output_hc_down.weight", &m->head_mix.down) || !wt(m, "output_hc_up.weight", &m->head_mix.up)) FAIL("cannot bind output head");
+    {   /* PLE block (one layer) */
+        snprintf(nm, sizeof nm, "blk.%u.ple_key.weight", c->ple_layer);
+        lmq_ple_weights *p = &m->ple;
+        *p = (lmq_ple_weights){ E, HC, c->ple_conv, c->ple_ngram, c->rms_eps, {0}, {0}, NULL, NULL, NULL, NULL };
+        char a[96], b[96], d[96], e[96], f[96];
+        snprintf(a, sizeof a, "blk.%u.ple_key.weight", c->ple_layer); snprintf(b, sizeof b, "blk.%u.ple_value.weight", c->ple_layer);
+        snprintf(d, sizeof d, "blk.%u.ple_norm_key.weight", c->ple_layer); snprintf(e, sizeof e, "blk.%u.ple_norm_query.weight", c->ple_layer);
+        snprintf(f, sizeof f, "blk.%u.ple_norm_conv.weight", c->ple_layer);
+        char g2[96]; snprintf(g2, sizeof g2, "blk.%u.ple_conv1d.weight", c->ple_layer);
+        p->norm_key = vec(m, d, HD); p->norm_query = vec(m, e, HD); p->norm_conv = vec(m, f, HD); p->conv_w = vec(m, g2, HD * c->ple_conv);
+        if (!wt(m, a, &p->key) || !wt(m, b, &p->value) || !p->norm_key || !p->norm_query || !p->norm_conv || !p->conv_w) FAIL("cannot bind PLE block");
+    }
+    m->ngram.vocab_size = c->vocab; m->ngram.eos = c->ple_eos;
+    for (int i = 0; i < 3; i++) m->ngram.multipliers[i] = (uint64_t)c->ple_multipliers[i];
+    for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
+    return m;
+fail:
+    lmq_model_close(m);
+    return NULL;
+}
+
+/* ---- session ---- */
+
+lmq_session *lmq_session_new(const lmq_model *m) {
+    lmq_session *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->m = m;
+    s->hist = (lmq_ngram_history){ m->cfg.ple_eos, m->cfg.ple_eos };
+    const lmq_qwen4_config *c = &m->cfg;
+    for (uint32_t il = 0; il < m->run_layers; il++) {
+        if (m->layer[il].recurrent) {
+            s->gdn_state[il] = calloc(lmq_gdn_state_floats(&m->layer[il].gdn), sizeof(float));
+            s->bytes += lmq_gdn_state_floats(&m->layer[il].gdn) * sizeof(float);
+            if (!s->gdn_state[il]) { lmq_session_free(s); return NULL; }
+        } else {
+            size_t n = (size_t)c->idx_top_k * c->n_head_kv * c->key_len;
+            s->kcache[il] = calloc(n, sizeof(float)); s->vcache[il] = calloc(n, sizeof(float));
+            s->bytes += 2 * n * sizeof(float);
+            if (!s->kcache[il] || !s->vcache[il]) { lmq_session_free(s); return NULL; }
+        }
+    }
+    size_t hn = lmq_ple_history_floats(&m->ple);
+    s->ple_hist = calloc(hn, sizeof(float)); s->bytes += hn * sizeof(float);
+    if (!s->ple_hist) { lmq_session_free(s); return NULL; }
+    return s;
+}
+
+void lmq_session_free(lmq_session *s) {
+    if (!s) return;
+    for (uint32_t i = 0; i < MAXL; i++) { free(s->gdn_state[i]); free(s->kcache[i]); free(s->vcache[i]); }
+    free(s->ple_hist);
+    free(s);
+}
+
+uint32_t lmq_session_position(const lmq_session *s) { return s->pos; }
+size_t lmq_session_bytes(const lmq_session *s) { return s->bytes; }
+
+/* ---- forward ---- */
+
+#ifdef LMQ_DEBUG
+#include <math.h>
+#define STAGE(name, buf, n, il) do { size_t bad_ = 0; double mx_ = 0; for (size_t i_ = 0; i_ < (size_t)(n); i_++) { if (!isfinite((buf)[i_])) bad_++; else if (fabs((buf)[i_]) > mx_) mx_ = fabs((buf)[i_]); } \
+    fprintf(stderr, "  [layer %u] %-10s max|x|=%.4g nonfinite=%zu\n", (unsigned)(il), name, mx_, bad_); } while (0)
+#else
+#define STAGE(name, buf, n, il) ((void)0)
+#endif
+
+bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits) {
+    const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t E = c->n_embd, HC = c->hc_count;
+    const size_t HD = (size_t)E * HC;
+    if (token >= c->vocab || n_layers > m->run_layers || s->pos >= c->idx_top_k) return false;
+    float *emb = malloc(E * 4), *streams = malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
+    float *ple_emb = malloc((size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS * 4);
+    float inject[16];
+    bool ok = emb && streams && cur && blk && ffn && ple_emb && HC <= 16;
+    if (ok) {
+        size_t rb = lmq_gguf_row_bytes(m->token_embd.type, m->token_embd.cols);
+        ok = lmq_dequant_row(m->token_embd.type, m->token_embd.data + (size_t)token * rb, rb, emb, E);
+    }
+    if (ok) {
+        STAGE("embedding", emb, E, 0);
+        lmq_hc_init(emb, E, HC, streams);
+        uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS];
+        lmq_ngram_history h = s->hist;
+        ok = lmq_ngram_step(&m->ngram, &h, token, rows64);
+        if (ok) {
+            size_t rbp = lmq_gguf_row_bytes(m->ple_table.type, m->ple_table.cols);
+            for (int i = 0; i < LMQ_NGRAM_HEADS && ok; i++) {
+                if (rows64[i] >= m->ple_table.rows) { ok = false; break; }
+                rows[i] = (uint32_t)rows64[i];
+                ok = lmq_dequant_row(m->ple_table.type, m->ple_table.data + (size_t)rows[i] * rbp, rbp, ple_emb + (size_t)i * c->ple_layer_dim, (size_t)c->ple_layer_dim);
+            }
+        }
+        if (ok) s->hist = h;
+    }
+    for (uint32_t il = 0; il < n_layers && ok; il++) {
+        const layer_t *L = &m->layer[il];
+        STAGE("streams_in", streams, HD, il);
+        if (il == c->ple_layer) { ok = lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, streams); STAGE("after_ple", streams, HD, il); }
+        if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
+        STAGE("attn_mix", cur, E, il);
+        if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
+                                  : lmq_attn_forward(&L->attn, s->kcache[il], s->vcache[il], s->pos, cur, blk);
+        STAGE("block_out", blk, E, il);
+        if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
+        STAGE("ffn_mix", cur, E, il);
+        if (ok) ok = lmq_moe_forward(&L->moe, cur, ffn, NULL);
+        STAGE("moe_out", ffn, E, il);
+        if (ok) lmq_hc_combine(streams, ffn, inject, E, HC);
+    }
+    if (ok && n_layers == m->run_layers) {
+        ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL) && logits && lmq_matvec(&m->output, cur, logits);
+    } else if (ok && logits) {
+        memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
+    }
+    if (ok) s->pos++;
+    free(emb); free(streams); free(cur); free(blk); free(ffn); free(ple_emb);
+    return ok;
+}

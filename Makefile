@@ -76,7 +76,8 @@ $(BUILD)/test-qwen4-config: tests/qwen4_config.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_config.c src/gguf.c src/qwen4.c -o $@
 
 .PHONY: test-gguf
-test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn
+test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-model
+	$(BUILD)/test-model $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/test-attn $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
 	$(BUILD)/test-gdn $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
 	$(BUILD)/test-qwen4-ops $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
@@ -96,3 +97,11 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 .PHONY: test-tokenizer
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
+
+MODEL_SRC := src/model.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+$(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/model.c $(MODEL_SRC) -lm -o $@
+
+.PHONY: test-model
+test-model: $(BUILD)/test-model
+	$(BUILD)/test-model $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
