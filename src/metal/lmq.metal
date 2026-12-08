@@ -126,7 +126,10 @@ kernel void lmq_gdn_gnorm(constant gdn_gnorm_args &a [[buffer(0)]], device float
 
 // ---- attention ----
 
-struct attn_prep_args { uint H; uint KH; uint D; uint rope_dims; float base; float eps; uint pos; uint rp_t; uint rp_h; uint rp_w; uint sec_h; uint sec_w; uint kv_half; uint capacity; };
+struct attn_prep_args { uint H; uint KH; uint D; uint rope_dims; float base; float eps; uint pos; uint rp_t; uint rp_h; uint rp_w; uint sec_h; uint sec_w; uint kv_half; uint PG; };
+// KV pages: [K plane: PG rows | V plane: PG rows] of KH*D elements, pages back to back
+static inline uint lmq_kidx(uint p, uint kh, uint i, uint PG, uint KH, uint D) { return (p / PG) * (2 * PG * KH * D) + (p % PG) * (KH * D) + kh * D + i; }
+static inline uint lmq_vidx(uint p, uint kh, uint i, uint PG, uint KH, uint D) { return lmq_kidx(p, kh, i, PG, KH, D) + PG * KH * D; }
 static inline void lmq_store_kv(device void *cache, uint idx, float v, uint half_) {
     if (half_) ((device half *)cache)[idx] = (half)v; else ((device float *)cache)[idx] = v;
 }
@@ -168,13 +171,13 @@ kernel void lmq_attn_prep(constant attn_prep_args &a [[buffer(0)]], device const
         }
         if (is_q) qo[(size_t)head * a.D + i] = val;
         else {
-            lmq_store_kv(kc, (a.pos * a.KH + head) * a.D + i, val, a.kv_half);
-            lmq_store_kv(vc, (a.pos * a.KH + head) * a.D + i, vn[(size_t)head * a.D + i], a.kv_half);
+            lmq_store_kv(kc, lmq_kidx(a.pos, head, i, a.PG, a.KH, a.D), val, a.kv_half);
+            lmq_store_kv(vc, lmq_vidx(a.pos, head, i, a.PG, a.KH, a.D), vn[(size_t)head * a.D + i], a.kv_half);
         }
     }
 }
 
-struct attn_dec_args { uint H; uint KH; uint D; uint n; uint kv_half; };
+struct attn_dec_args { uint H; uint KH; uint D; uint n; uint kv_half; uint PG; };
 static inline float lmq_load_kv(device const void *cache, uint idx, uint half_) { return half_ ? (float)((device const half *)cache)[idx] : ((device const float *)cache)[idx]; }
 // One threadgroup (256 threads) per query head: dense causal softmax attention over n cached positions, times sigmoid(gate).
 kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device const float *qo [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf [[buffer(4)]], device float *out [[buffer(5)]],
@@ -189,7 +192,7 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     float mx = -INFINITY;
     for (uint p = tid; p < a.n; p += ntg) {
         float dot_ = 0;
-        const uint base = (p * a.KH + kh) * a.D;
+        const uint base = lmq_kidx(p, kh, 0, a.PG, a.KH, a.D);
         for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
@@ -205,7 +208,7 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_load_kv(vc, (p * a.KH + kh) * a.D + d, a.kv_half);
+        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_load_kv(vc, lmq_vidx(p, kh, d, a.PG, a.KH, a.D), a.kv_half);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
@@ -226,4 +229,50 @@ kernel void lmq_moe_combine(constant moe_comb_args &a [[buffer(0)]], device cons
     for (uint k = 0; k < a.U; k++) acc += w[k] * y[(size_t)k * a.E + e];
     if (a.has_shared) acc += ys[e] * lmq_sigmoid(gate[0]);
     for (uint s = 0; s < a.hc; s++) streams[(size_t)s * a.E + e] += acc * (2.0f * lmq_sigmoid(inject[s]));
+}
+
+// ---- sparse-attention indexer keys (kept up to date while attention itself runs dense) ----
+
+struct attn_idx_args { uint ID; uint KP; uint pos; uint rope_dims; float base; float eps; uint kv_half; uint rp_t; };
+// one threadgroup of ID (=128) threads: store the raw key in the ring, and when a block completes pool it
+// (mean, rms norm, rotation at the t position of the block's first slot, half rounding)
+kernel void lmq_attn_idx(constant attn_idx_args &a [[buffer(0)]], device const float *rawk [[buffer(1)]], device float *ring [[buffer(2)]], device float *pooled [[buffer(3)]], device uint *slot_t [[buffer(4)]], device const float *knorm [[buffer(5)]],
+                         ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    threadgroup float buf[256];
+    if (tid == 0) slot_t[a.pos] = a.rp_t;
+    for (uint i = tid; i < a.ID; i += ntg) {
+        float v = rawk[i];
+        if (a.kv_half) v = (float)(half)v;
+        ring[(a.pos % a.KP) * a.ID + i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if ((a.pos + 1) % a.KP != 0) return;
+    const uint j = a.pos / a.KP;
+    float ss = 0;
+    for (uint i = tid; i < a.ID; i += ntg) {
+        float s = 0;
+        for (uint m = 0; m < a.KP; m++) s += ring[m * a.ID + i];
+        const float v = s / (float)a.KP;
+        buf[i] = v; ss += v * v;
+    }
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float inv = 1.0f / sqrt(ss / (float)a.ID + a.eps);
+    for (uint i = tid; i < a.ID; i += ntg) buf[i] = buf[i] * inv * knorm[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_ = a.rope_dims / 2;
+    const float scale = pow(a.base, -2.0f / (float)a.rope_dims);
+    const float t0 = (float)slot_t[j * a.KP];
+    for (uint i = tid; i < a.ID; i += ntg) {
+        float val = buf[i];
+        if (i < a.rope_dims) {
+            const uint p = i < half_ ? i : i - half_;
+            float theta = t0; for (uint q = 0; q < p; q++) theta *= scale;
+            const float c = cos(theta), s = sin(theta);
+            const float x0 = buf[p], x1 = buf[p + half_];
+            val = i < half_ ? x0 * c - x1 * s : x0 * s + x1 * c;
+        }
+        if (a.kv_half) val = (float)(half)val;
+        pooled[j * a.ID + i] = val;
+    }
 }

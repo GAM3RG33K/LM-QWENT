@@ -63,10 +63,36 @@ static void test_gdn(void) {
     CHECK(worst < 2e-3 && worst_state < 2e-3, "gdn differs");
 }
 
+static void test_attn(void) {
+    const uint32_t E = 64, H = 4, KH = 2, D = 64, RD = 16, KP = 4, TOP = 16, IH = 2, ID = 32, T = 40, CAP = 64;
+    for (int variant = 0; variant < 4; variant++) {
+        const bool half = variant & 1, grid = variant & 2;
+        lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, W((size_t)H * D * 2, E, 0.4), W((size_t)KH * D, E, 0.4), W((size_t)KH * D, E, 0.4), W(E, (size_t)H * D, 0.3), galloc(D, 0.5), galloc(D, 0.5),
+                       KP, TOP, IH, ID, W((size_t)IH * ID, E, 0.5), W(ID, E, 0.5), galloc(ID, 0.5), galloc(ID, 0.5), half, { 2, 1, 1 } };
+        for (uint32_t i = 0; i < D; i++) { ((float *)a.q_norm)[i] += 1.0f; ((float *)a.k_norm)[i] += 1.0f; }
+        for (uint32_t i = 0; i < ID; i++) ((float *)a.idx_q_norm)[i] += 1.0f, ((float *)a.idx_k_norm)[i] += 1.0f;
+        lmq_attn_cache cc, cg; lmq_attn_cache_opts go = { 16, 0, NULL, true };
+        if (!lmq_attn_cache_init(&a, &cc, CAP) || !lmq_attn_cache_init_ex(&a, &cg, CAP, &go)) { printf("cache init failed\n"); fails++; return; }
+        float *x = lmq_mtl_alloc(E * 4), *out = lmq_mtl_alloc(E * 4), *scratch = lmq_mtl_alloc(lmq_mtl_attn_scratch_floats(&a) * 4), oc[64]; double worst = 0, wpool = 0;
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t i = 0; i < E; i++) x[i] = (float)(urand() * 1.2);
+            const uint32_t rp[3] = { t, grid && t >= 20 ? t + (t % 4) : t, grid && t >= 20 ? t + (t % 3) : t };   /* a few image-like positions */
+            CHECK(lmq_attn_forward_pos(&a, &cc, t, rp, x, oc), "cpu attention failed");
+            lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn(c, &a, &cg, t, rp, x, out, scratch), "encode attention failed"); CHECK(lmq_mtl_commit(c, true), "GPU run failed");
+            double e = normwise(out, oc, E); if (e > worst) worst = e;
+        }
+        wpool = normwise(cg.pooled, cc.pooled, (size_t)(T / KP) * ID);
+        printf("attention variant %d (%s KV, %s positions): 40 tokens, output worst %.1e, pooled indexer keys %.1e\n", variant, half ? "half" : "float", grid ? "grid" : "plain", worst, wpool);
+        CHECK(worst < (half ? 5e-3 : 5e-4) && wpool < (half ? 5e-3 : 5e-4), "attention differs");
+        lmq_attn_cache_free(&cc); lmq_attn_cache_free(&cg);
+    }
+}
+
 int main(void) {
     if (!lmq_mtl_available()) { printf("no Metal\n"); return 1; }
     lmq_set_exact_dot(true); lmq_set_qdot(false);
-    test_hc(); test_gdn();
+    lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
+    test_hc(); test_gdn(); test_attn();
     printf(fails ? "FAILED\n" : "passed\n");
     return fails != 0;
 }

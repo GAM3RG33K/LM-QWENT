@@ -58,3 +58,30 @@ bool lmq_mtl_enc_gdn(lmq_mtl_cmd *c, const lmq_gdn *g, float *state, const float
       if (!lmq_mtl_enc(c, "lmq_gdn_gnorm", &a, sizeof a, b, 3, Hv, 1, 1, 128, 1, 1)) return false; }
     return lmq_mtl_enc_mv(c, g->out.type, g->out.data, g->out.rows, g->out.cols, o, out);
 }
+
+size_t lmq_mtl_attn_scratch_floats(const lmq_attn *a) {
+    return (size_t)a->n_head * a->dim * 2 + 2 * (size_t)a->n_head_kv * a->dim + (size_t)a->n_head * a->dim * 2 + a->idx_dim + 16;
+}
+
+bool lmq_mtl_enc_attn(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const uint32_t rp[3], const float *x, float *out, float *scratch) {
+    const uint32_t H = a->n_head, KH = a->n_head_kv, D = a->dim;
+    if (!cache->gpu_pages || pos >= 2048 || pos >= cache->capacity || D > 512 || D % 2 || a->rope_dims > D) return false;
+    float *qf = scratch, *kn = qf + (size_t)H * D * 2, *vn = kn + (size_t)KH * D, *qo = vn + (size_t)KH * D, *att = qo + (size_t)H * D, *rawk = att + (size_t)H * D;
+    if (!lmq_mtl_enc_mv(c, a->wq.type, a->wq.data, a->wq.rows, a->wq.cols, x, qf) || !lmq_mtl_enc_mv(c, a->wk.type, a->wk.data, a->wk.rows, a->wk.cols, x, kn) ||
+        !lmq_mtl_enc_mv(c, a->wv.type, a->wv.data, a->wv.rows, a->wv.cols, x, vn)) return false;
+    const size_t cache_bytes = (size_t)cache->n_pages * cache->page_bytes;
+    { struct { uint32_t H, KH, D, rope_dims; float base, eps; uint32_t pos, rp_t, rp_h, rp_w, sec_h, sec_w, kv_half, PG; } p =
+          { H, KH, D, a->rope_dims, a->rope_base, a->eps, pos, rp[0], rp[1], rp[2], a->mrope[1], a->mrope[2], a->kv_half ? 1u : 0u, cache->page_positions };
+      lmq_mtl_arg b[9] = { ARG(qf, (size_t)H * D * 2), ARG(kn, (size_t)KH * D), ARG(vn, (size_t)KH * D), ARG(a->q_norm, D), ARG(a->k_norm, D), ARG(qo, (size_t)H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes } };
+      if (!lmq_mtl_enc(c, "lmq_attn_prep", &p, sizeof p, b, 8, H + KH, 1, 1, 256, 1, 1)) return false; }
+    if (a->kpool) {
+        if (!lmq_mtl_enc_mv(c, a->idx_k.type, a->idx_k.data, a->idx_k.rows, a->idx_k.cols, x, rawk)) return false;
+        struct { uint32_t ID, KP, pos, rope_dims; float base, eps; uint32_t kv_half, rp_t; } p = { a->idx_dim, a->kpool, pos, a->rope_dims, a->rope_base, a->eps, a->kv_half ? 1u : 0u, rp[0] };
+        lmq_mtl_arg b[5] = { ARG(rawk, a->idx_dim), ARG(cache->raw_ring, (size_t)a->kpool * a->idx_dim), ARG(cache->pooled, (size_t)(cache->capacity / a->kpool + 1) * a->idx_dim), { cache->slot_t, (size_t)cache->capacity * 4 }, ARG(a->idx_k_norm, a->idx_dim) };
+        if (!lmq_mtl_enc(c, "lmq_attn_idx", &p, sizeof p, b, 5, 1, 1, 1, 128, 1, 1)) return false;
+    }
+    { struct { uint32_t H, KH, D, n, kv_half, PG; } p = { H, KH, D, pos + 1, a->kv_half ? 1u : 0u, cache->page_positions };
+      lmq_mtl_arg b[5] = { ARG(qo, (size_t)H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes }, ARG(qf, (size_t)H * D * 2), ARG(att, (size_t)H * D) };
+      if (!lmq_mtl_enc(c, "lmq_attn_decode", &p, sizeof p, b, 5, H, 1, 1, 256, 1, 1)) return false; }
+    return lmq_mtl_enc_mv(c, a->wo.type, a->wo.data, a->wo.rows, a->wo.cols, att, out);
+}

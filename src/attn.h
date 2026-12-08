@@ -45,7 +45,11 @@ typedef struct {
     uint32_t page_positions;   /* 0 selects 128 */
     uint32_t resident_pages;   /* 0 keeps every page resident (only meaningful with ssd_dir) */
     const char *ssd_dir;       /* NULL: RAM only */
+    bool gpu;                  /* allocate everything with the hook of lmq_attn_set_gpu_alloc, pages in one contiguous block (no SSD paging) */
 } lmq_attn_cache_opts;
+
+/* Allocator for GPU-visible (shared) memory, used when lmq_attn_cache_opts.gpu is set. Returned memory is zeroed. */
+void lmq_attn_set_gpu_alloc(void *(*alloc)(size_t), void (*release)(void *));
 
 typedef struct lmq_attn_cache {
     uint32_t capacity, page_positions, n_pages, max_resident, resident;
@@ -56,6 +60,7 @@ typedef struct lmq_attn_cache {
     float *raw_ring;                    /* the last kpool raw indexer keys */
     float *pooled;                      /* one pooled key per completed block */
     uint32_t *slot_t;                   /* t position of every stored slot (indexer layers: pooled keys rotate at their first member's) */
+    void *gpu_pages;                    /* one block holding every page when gpu allocated (pages[i] point into it) */
     uint64_t reads, writes;             /* pages read from and written to the spill file */
 } lmq_attn_cache;
 

@@ -52,6 +52,9 @@ static void geometry(const lmq_attn *a, uint32_t capacity, const lmq_attn_cache_
     *page_bytes = 2 * (size_t)*pg * *row * (a->kv_half ? 2 : 4);
 }
 
+static void *(*g_gpu_alloc)(size_t); static void (*g_gpu_free)(void *);
+void lmq_attn_set_gpu_alloc(void *(*alloc)(size_t), void (*release)(void *)) { g_gpu_alloc = alloc; g_gpu_free = release; }
+
 size_t lmq_attn_cache_bytes_ex(const lmq_attn *a, uint32_t capacity, const lmq_attn_cache_opts *o) {
     uint32_t pg, np; size_t pb, row; geometry(a, capacity, o, &pg, &np, &pb, &row);
     size_t pages = o && o->ssd_dir && o->resident_pages && o->resident_pages < np ? o->resident_pages : np;
@@ -70,23 +73,35 @@ bool lmq_attn_cache_init_ex(const lmq_attn *a, lmq_attn_cache *c, uint32_t capac
     c->pages = calloc(c->n_pages ? c->n_pages : 1, sizeof *c->pages); c->last_use = calloc(c->n_pages ? c->n_pages : 1, sizeof *c->last_use); c->flushed = calloc(c->n_pages ? c->n_pages : 1, 1);
     if (!c->pages || !c->last_use || !c->flushed) { lmq_attn_cache_free(c); return false; }
     c->kv.fd = -1;
-    if (o && o->ssd_dir) {
+    if (o && o->gpu) {
+        if (!g_gpu_alloc || (o->ssd_dir) || !c->n_pages) { lmq_attn_cache_free(c); return false; }
+        c->gpu_pages = g_gpu_alloc((size_t)c->n_pages * c->page_bytes);
+        if (!c->gpu_pages) { lmq_attn_cache_free(c); return false; }
+        for (uint32_t i = 0; i < c->n_pages; i++) c->pages[i] = (uint8_t *)c->gpu_pages + (size_t)i * c->page_bytes;
+        c->resident = c->n_pages; c->max_resident = c->n_pages;
+    } else if (o && o->ssd_dir) {
         if (c->n_pages == 0 || !lmq_kv_init(&c->kv, LMQ_KV_SSD, c->page_bytes, c->n_pages, o->ssd_dir, NULL)) { lmq_attn_cache_free(c); return false; }
         c->paged = true; c->max_resident = o->resident_pages && o->resident_pages < c->n_pages ? o->resident_pages : c->n_pages;
         if (c->max_resident < 2) c->max_resident = 2 < c->n_pages ? 2 : c->n_pages;
     } else c->max_resident = c->n_pages;
     if (a->kpool) {
-        c->raw_ring = calloc((size_t)a->kpool * a->idx_dim, sizeof(float));
-        c->pooled = calloc((size_t)(capacity / a->kpool + 1) * a->idx_dim, sizeof(float));
-        c->slot_t = calloc(capacity ? capacity : 1, sizeof(uint32_t));
+        const bool gpu = o && o->gpu;
+        c->raw_ring = gpu ? g_gpu_alloc((size_t)a->kpool * a->idx_dim * sizeof(float)) : calloc((size_t)a->kpool * a->idx_dim, sizeof(float));
+        c->pooled = gpu ? g_gpu_alloc((size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float)) : calloc((size_t)(capacity / a->kpool + 1) * a->idx_dim, sizeof(float));
+        c->slot_t = gpu ? g_gpu_alloc((size_t)(capacity ? capacity : 1) * sizeof(uint32_t)) : calloc(capacity ? capacity : 1, sizeof(uint32_t));
         if (!c->raw_ring || !c->pooled || !c->slot_t) { lmq_attn_cache_free(c); return false; }
     }
     return true;
 }
 
 void lmq_attn_cache_free(lmq_attn_cache *c) {
-    if (c->pages) for (uint32_t i = 0; i < c->n_pages; i++) free(c->pages[i]);
-    free(c->pages); free(c->last_use); free(c->flushed); free(c->raw_ring); free(c->pooled); free(c->slot_t);
+    if (c->gpu_pages) {
+        g_gpu_free(c->gpu_pages); g_gpu_free(c->raw_ring); g_gpu_free(c->pooled); g_gpu_free(c->slot_t);
+        free(c->pages); free(c->last_use); free(c->flushed);
+    } else {
+        if (c->pages) for (uint32_t i = 0; i < c->n_pages; i++) free(c->pages[i]);
+        free(c->pages); free(c->last_use); free(c->flushed); free(c->raw_ring); free(c->pooled); free(c->slot_t);
+    }
     if (c->paged) lmq_kv_destroy(&c->kv);
     memset(c, 0, sizeof *c); c->kv.fd = -1;
 }
