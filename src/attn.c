@@ -27,6 +27,24 @@ static void rope(float *v, uint32_t rope_dims, uint32_t pos, float base) {
     }
 }
 
+/* Interleaved M-RoPE (ggml IMROPE): pair i rotates by the t, h or w position for i % 3 == 0, 1, 2
+ * while i stays inside that axis' section, with one shared frequency ladder. */
+static void rope_m(float *v, uint32_t rope_dims, const uint32_t rp[3], const uint32_t sec[3], float base) {
+    const uint32_t half = rope_dims / 2;
+    const float scale = powf(base, -2.0f / (float)rope_dims);
+    float tt = (float)rp[0], th = (float)rp[1], tw = (float)rp[2];
+    for (uint32_t i = 0; i < half; i++) {
+        float theta = tt;
+        if (i % 3 == 1 && i < 3 * sec[1]) theta = th;
+        else if (i % 3 == 2 && i < 3 * sec[2]) theta = tw;
+        float c = cosf(theta), s = sinf(theta);
+        float x0 = v[i], x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+        tt *= scale; th *= scale; tw *= scale;
+    }
+}
+
 static void geometry(const lmq_attn *a, uint32_t capacity, const lmq_attn_cache_opts *o, uint32_t *pg, uint32_t *n_pages, size_t *page_bytes, size_t *row) {
     *pg = o && o->page_positions ? o->page_positions : 128;
     *n_pages = (capacity + *pg - 1) / *pg;
@@ -38,7 +56,7 @@ size_t lmq_attn_cache_bytes_ex(const lmq_attn *a, uint32_t capacity, const lmq_a
     uint32_t pg, np; size_t pb, row; geometry(a, capacity, o, &pg, &np, &pb, &row);
     size_t pages = o && o->ssd_dir && o->resident_pages && o->resident_pages < np ? o->resident_pages : np;
     size_t bytes = pages * pb + (size_t)np * sizeof(void *) * 3;
-    if (a->kpool) bytes += (size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float) + (size_t)a->kpool * a->idx_dim * sizeof(float);
+    if (a->kpool) bytes += (size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float) + (size_t)a->kpool * a->idx_dim * sizeof(float) + (size_t)capacity * sizeof(uint32_t);
     return bytes;
 }
 size_t lmq_attn_cache_bytes(const lmq_attn *a, uint32_t capacity) { return lmq_attn_cache_bytes_ex(a, capacity, NULL); }
@@ -60,14 +78,15 @@ bool lmq_attn_cache_init_ex(const lmq_attn *a, lmq_attn_cache *c, uint32_t capac
     if (a->kpool) {
         c->raw_ring = calloc((size_t)a->kpool * a->idx_dim, sizeof(float));
         c->pooled = calloc((size_t)(capacity / a->kpool + 1) * a->idx_dim, sizeof(float));
-        if (!c->raw_ring || !c->pooled) { lmq_attn_cache_free(c); return false; }
+        c->slot_t = calloc(capacity ? capacity : 1, sizeof(uint32_t));
+        if (!c->raw_ring || !c->pooled || !c->slot_t) { lmq_attn_cache_free(c); return false; }
     }
     return true;
 }
 
 void lmq_attn_cache_free(lmq_attn_cache *c) {
     if (c->pages) for (uint32_t i = 0; i < c->n_pages; i++) free(c->pages[i]);
-    free(c->pages); free(c->last_use); free(c->flushed); free(c->raw_ring); free(c->pooled);
+    free(c->pages); free(c->last_use); free(c->flushed); free(c->raw_ring); free(c->pooled); free(c->slot_t);
     if (c->paged) lmq_kv_destroy(&c->kv);
     memset(c, 0, sizeof *c); c->kv.fd = -1;
 }
@@ -120,6 +139,11 @@ static int cmp_scored(const void *x, const void *y) {
 static int cmp_u32(const void *x, const void *y) { uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y; return a < b ? -1 : a > b; }
 
 bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const float *x, float *out) {
+    const uint32_t rp[3] = { pos, pos, pos };
+    return lmq_attn_forward_pos(a, cache, pos, rp, x, out);
+}
+
+bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const uint32_t rp[3], const float *x, float *out) {
     const uint32_t H = a->n_head, KH = a->n_head_kv, D = a->dim, E = a->n_embd;
     if (!H || !KH || H % KH || !D || a->rope_dims > D || a->rope_dims % 2 || pos >= cache->capacity) return false;
     if (a->wq.rows != (uint64_t)H * D * 2 || a->wk.rows != (uint64_t)KH * D || a->wv.rows != (uint64_t)KH * D || a->wo.rows != E || a->wo.cols != (uint64_t)H * D) return false;
@@ -141,11 +165,13 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
             memcpy(q + (size_t)h * D, qf + (size_t)h * D * 2, D * 4);
             memcpy(gate + (size_t)h * D, qf + (size_t)h * D * 2 + D, D * 4);
             rms_norm_inplace(q + (size_t)h * D, D, a->q_norm, a->eps);
-            rope(q + (size_t)h * D, a->rope_dims, pos, a->rope_base);
+            if (rp[0] == rp[1] && rp[1] == rp[2]) rope(q + (size_t)h * D, a->rope_dims, rp[0], a->rope_base);
+            else rope_m(q + (size_t)h * D, a->rope_dims, rp, a->mrope, a->rope_base);
         }
         for (uint32_t h = 0; h < KH; h++) {
             rms_norm_inplace(kn + (size_t)h * D, D, a->k_norm, a->eps);
-            rope(kn + (size_t)h * D, a->rope_dims, pos, a->rope_base);
+            if (rp[0] == rp[1] && rp[1] == rp[2]) rope(kn + (size_t)h * D, a->rope_dims, rp[0], a->rope_base);
+            else rope_m(kn + (size_t)h * D, a->rope_dims, rp, a->mrope, a->rope_base);
         }
         LMQ_DBG("Qcur", q, (size_t)H * D); LMQ_DBG("Kcur", kn, row); LMQ_DBG("Vcur", vn, row);
         /* store this position's key and value row in its page (rounded to the page's precision) */
@@ -159,6 +185,7 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
     /* ---- which positions does this token attend to ---- */
     if (ok && !KP) { for (uint32_t t = 0; t <= pos; t++) sel[n_sel++] = t; }
     if (ok && KP) {
+        cache->slot_t[pos] = rp[0];
         float *rawk = cache->raw_ring + (size_t)(pos % KP) * ID;
         ok = lmq_matvec(&a->idx_k, x, rawk);
         if (ok && a->kv_half) for (uint32_t i = 0; i < ID; i++) rawk[i] = (float)(_Float16)rawk[i];
@@ -167,7 +194,7 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
             float *pk = cache->pooled + (size_t)j * ID;
             for (uint32_t i = 0; i < ID; i++) { double s = 0; for (uint32_t m = 0; m < KP; m++) s += cache->raw_ring[(size_t)m * ID + i]; pk[i] = (float)(s / KP); }
             rms_norm_inplace(pk, ID, a->idx_k_norm, a->eps);
-            rope(pk, a->rope_dims, j * KP, a->rope_base);
+            rope(pk, a->rope_dims, cache->slot_t[j * KP], a->rope_base);
             if (a->kv_half) for (uint32_t i = 0; i < ID; i++) pk[i] = (float)(_Float16)pk[i];
         }
         const uint32_t nv = (pos + 1) / KP;           /* visible blocks: those ending at or before pos */
@@ -177,7 +204,7 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
             float *iq = malloc((size_t)IH * ID * 4); scored *sc = malloc((size_t)nv * sizeof *sc);
             ok = iq && sc && lmq_matvec(&a->idx_q, x, iq);
             if (ok) {
-                for (uint32_t h = 0; h < IH; h++) { rms_norm_inplace(iq + (size_t)h * ID, ID, a->idx_q_norm, a->eps); rope(iq + (size_t)h * ID, a->rope_dims, pos, a->rope_base); }
+                for (uint32_t h = 0; h < IH; h++) { rms_norm_inplace(iq + (size_t)h * ID, ID, a->idx_q_norm, a->eps); rope(iq + (size_t)h * ID, a->rope_dims, rp[0], a->rope_base); }
                 const float w = 1.0f / sqrtf((float)ID);
                 for (uint32_t j = 0; j < nv; j++) {
                     const float *pk = cache->pooled + (size_t)j * ID; float s = 0;

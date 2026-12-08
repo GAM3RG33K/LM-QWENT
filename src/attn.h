@@ -33,6 +33,7 @@ typedef struct {
     lmq_weight idx_q, idx_k;    /* idx_heads*idx_dim rows | idx_dim rows, x n_embd cols */
     const float *idx_q_norm, *idx_k_norm; /* idx_dim each */
     bool kv_half;               /* round stored keys and values (and indexer keys) to half precision, as llama.cpp's default KV cache does */
+    uint32_t mrope[3];          /* interleaved M-RoPE sections (t, h, w); zeros: plain rotation by the t position */
 } lmq_attn;
 
 /* Where a layer's keys and values live. Rows are grouped in pages of page_positions positions
@@ -54,6 +55,7 @@ typedef struct lmq_attn_cache {
     lmq_kv kv;                          /* spill file (paged only) */
     float *raw_ring;                    /* the last kpool raw indexer keys */
     float *pooled;                      /* one pooled key per completed block */
+    uint32_t *slot_t;                   /* t position of every stored slot (indexer layers: pooled keys rotate at their first member's) */
     uint64_t reads, writes;             /* pages read from and written to the spill file */
 } lmq_attn_cache;
 
@@ -67,5 +69,10 @@ void lmq_attn_cache_free(lmq_attn_cache *c);
 /* Processes the token at position pos (0-based, consecutive from 0). Fails when pos
  * is past the cache capacity or a shape check fails. */
 bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const float *x, float *out);
+
+/* Same for a token whose rotary position differs from its slot (image tokens): `pos` is the
+ * slot (consecutive from 0), rp = {t, h, w} the position on each M-RoPE axis. With
+ * rp = {pos, pos, pos} this is lmq_attn_forward. */
+bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const uint32_t rp[3], const float *x, float *out);
 
 #endif

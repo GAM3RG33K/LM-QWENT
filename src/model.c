@@ -61,7 +61,8 @@ struct lmq_model {
 
 struct lmq_session {
     const lmq_model *m;
-    uint32_t pos;
+    uint32_t pos;       /* next slot */
+    uint32_t next_pos;  /* next rotary position of a text token (differs from pos after images) */
     float *gdn_state[MAXL];
     lmq_attn_cache acache[MAXL];
     float *ple_hist, *ple_emb, *h_last;
@@ -140,6 +141,7 @@ void lmq_model_close(lmq_model *m) {
 
 const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m) { return m->tok; }
 uint32_t lmq_model_vocab(const lmq_model *m) { return m->cfg.vocab; }
+uint32_t lmq_model_embd(const lmq_model *m) { return m->cfg.n_embd; }
 uint32_t lmq_model_layers(const lmq_model *m) { return m->run_layers; }
 uint32_t lmq_model_window(const lmq_model *m) { return m->max_context; }
 
@@ -209,7 +211,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             lmq_attn *a = &L->attn;
             uint32_t kp = c->compress_ratio[il];
             *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL,
-                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL, m->compat };
+                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL, m->compat, { c->rope_sections[0], c->rope_sections[1], c->rope_sections[2] } };
             if (kp) { WT("indexer.q_proj.weight", a->idx_q); WT("indexer.k_proj.weight", a->idx_k); VEC("indexer.q_norm.weight", c->idx_key_len, a->idx_q_norm); VEC("indexer.k_norm.weight", c->idx_key_len, a->idx_k_norm); }
             WT("attn_q.weight", a->wq); WT("attn_k.weight", a->wk); WT("attn_v.weight", a->wv); WT("attn_output.weight", a->wo);
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
@@ -354,7 +356,7 @@ void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx) { g_hook = fn; g_hook_ctx 
 #endif
 
 /* One layer for the token at s->pos: PLE on its layer, attention-side mix and block, FFN-side mix and MoE. */
-static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
+static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
     const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
@@ -366,7 +368,7 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
     if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
     STAGE("attn_mix", cur, E, il);
     if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
-                              : lmq_attn_forward(&L->attn, &s->acache[il], pos, cur, blk);
+                              : (rp ? lmq_attn_forward_pos(&L->attn, &s->acache[il], pos, rp, cur, blk) : lmq_attn_forward(&L->attn, &s->acache[il], pos, cur, blk));
     STAGE("block_out", blk, E, il);
     if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
     STAGE("ffn_mix", cur, E, il);
@@ -381,7 +383,10 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
     return ok;
 }
 
-bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits) {
+/* One token through the stack. embd (n_embd floats) replaces the token-embedding row when given;
+ * `token` then only feeds the PLE n-gram hash. rp: rotary positions, or NULL for the session's
+ * next text position (which advances). */
+static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, const float *embd, const uint32_t *rp_in, uint32_t n_layers, float *logits) {
     const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
@@ -391,8 +396,11 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
     float inject[16];
     bool ok = emb && streams && cur && blk && ffn && ple_emb && HC <= 16;
     if (ok) {
-        ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &token, 1, emb);
+        if (embd) memcpy(emb, embd, (size_t)E * 4);
+        else ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &token, 1, emb);
     }
+    const uint32_t rp_text[3] = { s->next_pos, s->next_pos, s->next_pos };
+    const uint32_t *rp = rp_in ? rp_in : rp_text;
     if (ok) {
         STAGE("embedding", emb, E, 0);
         lmq_hc_init(emb, E, HC, streams);
@@ -409,16 +417,28 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
         }
         if (ok) { s->hist = h; LMQ_DBG("ple_embd", ple_emb, (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS); }
     }
-    for (uint32_t il = 0; il < n_layers && ok; il++) ok = layer_body(m, s, il, s->pos, ple_emb, streams, cur, blk, ffn, inject);
+    for (uint32_t il = 0; il < n_layers && ok; il++) ok = layer_body(m, s, il, s->pos, rp, ple_emb, streams, cur, blk, ffn, inject);
     if (ok && n_layers == m->run_layers) {
         memcpy(s->h_last, streams, HD * sizeof *streams);
         if (logits) { ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL); if (ok && g_hook) g_hook(g_hook_ctx, m->run_layers, cur, E); ok = ok && lmq_matvec(&m->output, cur, logits); } /* NULL: prefill, skip the head */
     } else if (ok && logits) {
         memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
     }
-    if (ok) s->pos++;
+    if (ok) { s->pos++; if (!rp_in) s->next_pos++; }
     free(emb); free(streams); free(cur); free(blk); free(ffn); free(ple_emb);
     return ok;
+}
+
+bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits) {
+    return forward_core(m, s, token, NULL, NULL, n_layers, logits);
+}
+
+uint32_t lmq_session_next_position(const lmq_session *s) { return s->next_pos; }
+void lmq_session_skip_positions(lmq_session *s, uint32_t n) { s->next_pos += n; }
+
+bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uint32_t row, uint32_t col, uint32_t base, float *logits) {
+    const uint32_t rp[3] = { base, base + row, base + col };
+    return embd && forward_core(m, s, m->cfg.ple_image, embd, rp, m->run_layers, logits);
 }
 
 lmq_model_stats lmq_model_get_stats(const lmq_model *m) {
@@ -453,7 +473,7 @@ bool lmq_layerwise_run(const lmq_model *m, lmq_session *s, uint32_t layer, float
     if (layer >= m->run_layers || c->hc_count > 16) return false;
     const uint32_t E = c->n_embd;
     float *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4), inject[16];
-    bool ok = cur && blk && ffn && layer_body(m, s, layer, s->pos, s->ple_emb, streams, cur, blk, ffn, inject);
+    bool ok = cur && blk && ffn && layer_body(m, s, layer, s->pos, NULL, s->ple_emb, streams, cur, blk, ffn, inject);
     free(cur); free(blk); free(ffn);
     return ok;
 }
@@ -479,7 +499,7 @@ bool lmq_mtp_step(const lmq_model *m, lmq_session *s, uint32_t token, const floa
         }
         LMQ_DBG("mtp_eh_proj", res, HD);
     }
-    if (ok) ok = layer_body(m, s, m->run_layers, pos, NULL, res, cur, blk, ffn, inject);
+    if (ok) { const uint32_t d = s->next_pos - s->pos, rp[3] = { pos + d, pos + d, pos + d }; ok = layer_body(m, s, m->run_layers, pos, rp, NULL, res, cur, blk, ffn, inject); }
     if (ok && h_out) memcpy(h_out, res, HD * 4);
     if (ok) { ok = lmq_hc_mix(&m->mtp_head, res, cur, NULL); if (ok) LMQ_DBG("mtp_result_norm", cur, E); ok = ok && lmq_matvec(&m->output, cur, logits); }
     free(emb); free(hn); free(cat); free(res); free(cur); free(blk); free(ffn);

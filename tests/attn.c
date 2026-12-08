@@ -104,7 +104,7 @@ static void synthetic(void) {
     for (int i = 0; i < D; i++) { qn[i] += 1.0f; kn[i] += 1.0f; } for (int i = 0; i < ID; i++) { iqn[i] += 1.0f; ikn[i] += 1.0f; }
     lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, { LMQ_TYPE_F32, (uint64_t)H * D * 2, E, (const uint8_t *)Wq }, { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wk },
                    { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wv }, { LMQ_TYPE_F32, E, (uint64_t)H * D, (const uint8_t *)Wo }, qn, kn,
-                   KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn, false };
+                   KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn, false, {0} };
     lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, CAP), "cache init failed");
     float (*x)[E] = malloc(sizeof(float[T][E])), (*out)[E] = malloc(sizeof(float[T][E])); double *xs = malloc(T * E * 8), *ref = malloc(T * E * 8), *dense = malloc(T * E * 8);
     for (int t = 0; t < T; t++) { fill(x[t], E, 1.0); for (int i = 0; i < E; i++) xs[t * E + i] = x[t][i]; }
@@ -125,6 +125,25 @@ static void synthetic(void) {
     { lmq_attn bad = a; bad.wo.cols = 1; CHECK(!lmq_attn_forward(&bad, &cache, 0, x[0], out[0]), "bad wo shape accepted"); }
     { lmq_attn bad = a; bad.idx_k.rows = ID + 1; CHECK(!lmq_attn_forward(&bad, &cache, 0, x[0], out[0]), "bad indexer shape accepted"); }
     { lmq_attn dense_cfg = a; dense_cfg.kpool = 0; lmq_attn_cache c2; CHECK(lmq_attn_cache_init(&dense_cfg, &c2, 8), "dense cache"); CHECK(lmq_attn_forward(&dense_cfg, &c2, 0, x[0], out[0]), "indexer-free layer failed"); lmq_attn_cache_free(&c2); }
+    /* interleaved M-RoPE: equal axes are plain rotation, a common shift changes nothing, distinct axes do */
+    {
+        lmq_attn d = a; d.kpool = 0; d.mrope[0] = 2; d.mrope[1] = 1; d.mrope[2] = 1;
+        enum { N = 6 }; float o_plain[N][E], o_eq[N][E], o_shift[N][E], o_grid[N][E], o_grid_shift[N][E];
+        const uint32_t grid[N][3] = { {5, 5, 5}, {6, 6, 6}, {7, 7, 7}, {7, 7, 8}, {7, 8, 7}, {7, 8, 8} };   /* a 2x2 image after 3 text tokens */
+        lmq_attn_cache c; double eq_diff = 0, shift_diff = 0, grid_vs_text = 0;
+        CHECK(lmq_attn_cache_init(&d, &c, 16), "mrope cache"); for (int t = 0; t < N; t++) CHECK(lmq_attn_forward(&d, &c, (uint32_t)t, x[t], o_plain[t]), "plain"); lmq_attn_cache_free(&c);
+        CHECK(lmq_attn_cache_init(&d, &c, 16), "mrope cache"); for (int t = 0; t < N; t++) { const uint32_t rp[3] = { (uint32_t)t, (uint32_t)t, (uint32_t)t }; CHECK(lmq_attn_forward_pos(&d, &c, (uint32_t)t, rp, x[t], o_eq[t]), "eq"); } lmq_attn_cache_free(&c);
+        for (int t = 0; t < N; t++) for (int i = 0; i < E; i++) if (o_plain[t][i] != o_eq[t][i]) eq_diff = 1;
+        CHECK(eq_diff == 0, "equal-axis positions differ from the plain path");
+        CHECK(lmq_attn_cache_init(&d, &c, 16), "mrope cache"); for (int t = 0; t < N; t++) CHECK(lmq_attn_forward_pos(&d, &c, (uint32_t)t, grid[t], x[t], o_grid[t]), "grid"); lmq_attn_cache_free(&c);
+        CHECK(lmq_attn_cache_init(&d, &c, 16), "mrope cache"); for (int t = 0; t < N; t++) { const uint32_t rp[3] = { grid[t][0] + 37, grid[t][1] + 37, grid[t][2] + 37 }; CHECK(lmq_attn_forward_pos(&d, &c, (uint32_t)t, rp, x[t], o_grid_shift[t]), "shift"); } lmq_attn_cache_free(&c);
+        (void)o_shift;
+        for (int t = 0; t < N; t++) { double mx = 1e-9; for (int i = 0; i < E; i++) if (fabs(o_grid[t][i]) > mx) mx = fabs(o_grid[t][i]);
+            for (int i = 0; i < E; i++) { double dd = fabs((double)o_grid[t][i] - o_grid_shift[t][i]) / mx; if (dd > shift_diff) shift_diff = dd; dd = fabs((double)o_grid[t][i] - o_plain[t][i]) / mx; if (dd > grid_vs_text) grid_vs_text = dd; } }
+        CHECK(shift_diff < 2e-4, "a common position shift changed the output (%g)", shift_diff);
+        CHECK(grid_vs_text > 1e-3, "image-grid positions behave like text positions (%g)", grid_vs_text);
+        printf("mrope: equal axes bit-identical to plain rotation, common shift of all axes changes output by %.2g, a 2x2 image grid by %.2g\n", shift_diff, grid_vs_text);
+    }
     printf("synthetic: %d tokens, selection engaged on %d of them (top %d blocks of %d), engine vs sparse double reference worst %.2g; differs from dense by %.2g; early positions equal dense\n", T, sparse, TOP, KP, worst, vs_dense);
     lmq_attn_cache_free(&cache); free(x); free(out); free(xs); free(ref); free(dense);
 }
@@ -150,7 +169,7 @@ static void real(const char *path) {
     float *qn = dq(tqn, dqn), *kn = dq(tkn, dkn), *iqn = dq(tiqn, diqn), *ikn = dq(tikn, dikn);
     lmq_attn a = { 2048, 16, 2, 256, 64, 1e7f, 1e-6f, { tq->type, tq->dims[1], tq->dims[0], dq_ }, { tk->type, tk->dims[1], tk->dims[0], dk },
                    { tv->type, tv->dims[1], tv->dims[0], dv }, { to->type, to->dims[1], to->dims[0], do_ }, qn, kn,
-                   4, 512, 4, 128, { tiq->type, tiq->dims[1], tiq->dims[0], diq }, { tik->type, tik->dims[1], tik->dims[0], dik }, iqn, ikn, false };
+                   4, 512, 4, 128, { tiq->type, tiq->dims[1], tiq->dims[0], diq }, { tik->type, tik->dims[1], tik->dims[0], dik }, iqn, ikn, false, {0} };
     enum { T = 9, E = 2048 };
     lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, 16), "cache init");
     float *x = malloc((size_t)T * E * 4), *out = malloc((size_t)T * E * 4);

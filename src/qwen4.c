@@ -47,6 +47,10 @@ bool lmq_qwen4_config_load(const lmq_gguf *g, int fd, lmq_qwen4_config *c, char 
     if (t.n_head % t.n_head_kv) FAIL("head_count not a multiple of head_count_kv");
 
     int64_t a[LMQ_QWEN4_MAX_LAYERS]; size_t n;
+    if (lmq_gguf_get_int_array(g, fd, "qwen4exp.rope.dimension_sections", a, 4, &n) && n == 4) {
+        for (int i = 0; i < 4; i++) { if (a[i] < 0 || a[i] > 64) FAIL("rope.dimension_sections[%d] out of range", i); t.rope_sections[i] = (uint32_t)a[i]; }
+        if (t.rope_sections[3] != 0 || t.rope_sections[0] + t.rope_sections[1] + t.rope_sections[2] != t.rope_dims / 2) FAIL("unsupported rope.dimension_sections");
+    }
     if (!lmq_gguf_get_int_array(g, fd, "qwen4exp.attention.recurrent_layers", a, LMQ_QWEN4_MAX_LAYERS, &n) || n != t.n_layers)
         FAIL("qwen4exp.attention.recurrent_layers missing or length != block_count");
     for (size_t i = 0; i < n; i++) t.recurrent[i] = a[i] != 0;

@@ -30,7 +30,7 @@ static lmq_attn make(bool half, float **keep) {
     float *all[] = { Wq, Wk, Wv, Wo, qn, kn, Iq, Ik, iqn, ikn }; memcpy(keep, all, sizeof all);
     return (lmq_attn){ E, H, KH, D, RD, 10000.0f, 1e-6f, { LMQ_TYPE_F32, (uint64_t)H * D * 2, E, (const uint8_t *)Wq }, { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wk },
                        { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wv }, { LMQ_TYPE_F32, E, (uint64_t)H * D, (const uint8_t *)Wo }, qn, kn,
-                       KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn, half };
+                       KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn, half, {0} };
 }
 
 static int files_in(const char *dir) { int n = 0; DIR *d = opendir(dir); struct dirent *e; while (d && (e = readdir(d))) if (e->d_name[0] != '.' || (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))) n++; if (d) closedir(d); return n; }

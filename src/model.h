@@ -43,6 +43,7 @@ void lmq_model_close(lmq_model *m);
 
 const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m);
 uint32_t lmq_model_vocab(const lmq_model *m);
+uint32_t lmq_model_embd(const lmq_model *m);      /* hidden size */
 uint32_t lmq_model_layers(const lmq_model *m);    /* layers run per token (MTP layer excluded) */
 uint32_t lmq_model_window(const lmq_model *m);    /* positions a session can hold (the max_context option) */
 
@@ -51,6 +52,19 @@ lmq_session *lmq_session_new(const lmq_model *m);
 void lmq_session_free(lmq_session *s);
 uint32_t lmq_session_position(const lmq_session *s);
 size_t lmq_session_bytes(const lmq_session *s);
+
+/* Rotary position of the next text token. It equals lmq_session_position until an image is fed,
+ * because an image of nx x ny tokens occupies nx*ny cache slots but only max(nx, ny) positions. */
+uint32_t lmq_session_next_position(const lmq_session *s);
+void lmq_session_skip_positions(lmq_session *s, uint32_t n);
+
+/* Feeds one image token: embd (n_embd floats from the vision encoder) replaces the token
+ * embedding; PLE hashes the checkpoint's image token id. The token at grid cell (row, col)
+ * rotates at t = base, h = base + row, w = base + col, where base is
+ * lmq_session_next_position before the first image token. After the last token of the
+ * image the caller advances with lmq_session_skip_positions(s, max(nx, ny)). Needs the same
+ * slot and window checks as lmq_forward. logits may be NULL (prefill). */
+bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uint32_t row, uint32_t col, uint32_t base, float *logits);
 
 /* Runs one token through the first n_layers layers (pass lmq_model_layers(m) for
  * the full model). At full depth logits receives vocab floats; at partial depth

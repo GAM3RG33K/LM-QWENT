@@ -1,3 +1,4 @@
+#define ACCELERATE_NEW_LAPACK 1
 #include "vision.h"
 
 #include <Accelerate/Accelerate.h>

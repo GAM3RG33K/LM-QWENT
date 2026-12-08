@@ -15,15 +15,16 @@ typedef struct {
 
 typedef struct {
     const char *role;       /* system, developer, user, assistant, tool */
-    const char *content;    /* NULL is empty; text only (media parts are not supported) */
+    const char *content;    /* NULL is empty; text only (media comes through n_images) */
     const char *reasoning;  /* assistant only; NULL when the message has no reasoning field */
     const lmq_chat_tool_call *tool_calls; /* assistant only */
     size_t n_tool_calls;
     const char *tool_call_id;             /* tool only; links a result to the call it answers */
+    size_t n_images;                      /* system/user: images placed before the text, each rendered as <|vision_start|><|image_pad|><|vision_end|> (one pad id; the caller expands it to the image's tokens) */
 } lmq_chat_msg;
 
 /* A message with just a role and text. */
-#define LMQ_MSG(role_, content_) ((lmq_chat_msg){ (role_), (content_), NULL, NULL, 0, NULL })
+#define LMQ_MSG(role_, content_) ((lmq_chat_msg){ (role_), (content_), NULL, NULL, 0, NULL, 0 })
 
 typedef struct {
     int enable_thinking;           /* -1 unset, 0 false, 1 true */

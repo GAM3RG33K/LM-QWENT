@@ -124,8 +124,8 @@ $(BUILD)/test-chat: tests/chat.c src/chat.c src/chat.h src/tokenizer.c src/gguf.
 test-chat: $(BUILD)/test-chat
 	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt
 
-$(BUILD)/lmq: src/main.c src/agent.c $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -lm -o $@
+$(BUILD)/lmq: src/main.c src/agent.c src/vision.c src/image.m $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)

@@ -15,6 +15,7 @@
 #include "agent.h"
 #include "chat.h"
 #include "model.h"
+#include "vision.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -106,7 +107,7 @@ static void show_tool(void *ctx, const char *tool, const char *args, const char 
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -138,7 +139,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8]; int n_img_files = 0, image_tokens = 256; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -152,6 +153,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
         else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
         else if (!strcmp(argv[i], "--max-rounds") && i + 1 < argc) max_rounds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj = argv[++i];
+        else if (!strcmp(argv[i], "--image") && i + 1 < argc) { if (n_img_files >= 8) { fprintf(stderr, "at most 8 images\n"); return 2; } img_files[n_img_files++] = argv[++i]; }
+        else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident")) && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
@@ -170,9 +174,32 @@ int main(int argc, char **argv) {
         fprintf(stderr, "tools: %zu available", lmq_toolset_count(ts)); for (size_t i = 0; i < lmq_toolset_count(ts); i++) fprintf(stderr, "%s%s", i ? ", " : " (", lmq_toolset_name(ts, i)); fprintf(stderr, ")\n");
     }
 
+    /* images: decode and encode up front, each becomes a block of embeddings fed in place of one <|image_pad|> */
+    lmq_vision_image imgs[8]; memset(imgs, 0, sizeof imgs); int n_imgs = 0; uint32_t img_extra = 0;
+    if (n_img_files && !mmproj) { fprintf(stderr, "--image needs --mmproj FILE\n"); return 2; }
+    if (n_img_files) {
+        char verr[256]; lmq_vision *vis = lmq_vision_open(mmproj, verr, sizeof verr);
+        if (!vis) { fprintf(stderr, "vision: %s\n", verr); return 1; }
+        if ((uint32_t)lmq_vision_embd_dim(vis) != lmq_model_embd(m)) { fprintf(stderr, "vision: projector width %d does not match the model's %u\n", lmq_vision_embd_dim(vis), lmq_model_embd(m)); return 1; }
+        for (int k = 0; k < n_img_files; k++) {
+            FILE *f = fopen(img_files[k], "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", img_files[k]); return 1; }
+            fseek(f, 0, SEEK_END); long fl = ftell(f); fseek(f, 0, SEEK_SET);
+            void *buf = fl > 0 && fl < (256l << 20) ? malloc((size_t)fl) : NULL;
+            if (!buf || fread(buf, 1, (size_t)fl, f) != (size_t)fl) { fprintf(stderr, "cannot read %s\n", img_files[k]); fclose(f); return 1; }
+            fclose(f);
+            int iw, ih; uint8_t *rgb = lmq_image_decode(buf, (size_t)fl, &iw, &ih); free(buf);
+            if (!rgb) { fprintf(stderr, "cannot decode %s as an image\n", img_files[k]); return 1; }
+            double tv = now();
+            if (!lmq_vision_encode(vis, rgb, iw, ih, image_tokens, &imgs[n_imgs], verr, sizeof verr)) { fprintf(stderr, "vision: %s\n", verr); free(rgb); return 1; }
+            free(rgb);
+            fprintf(stderr, "image %s: %dx%d -> %d tokens (%dx%d) in %.1f s\n", img_files[k], iw, ih, imgs[n_imgs].n_tokens, imgs[n_imgs].grid_w, imgs[n_imgs].grid_h, now() - tv);
+            img_extra += (uint32_t)imgs[n_imgs].n_tokens - 1; n_imgs++;
+        }
+        lmq_vision_free(vis);
+    }
     lmq_conv *conv = lmq_conv_new();
     if (system) lmq_conv_add(conv, "system", system);
-    lmq_conv_add(conv, "user", prompt);
+    lmq_conv_add_images(conv, "user", prompt, (size_t)n_imgs);
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; if (no_think) opts.enable_thinking = 0;
     opts.tools = (const char *const *)schemas; opts.n_tools = ns;
@@ -184,21 +211,33 @@ int main(int argc, char **argv) {
     char *reply = malloc(1 << 20);
     lmq_session *s = NULL;
     if (!ids || !fed || !logits || !scratch || !idx || !reply) { fprintf(stderr, "out of memory\n"); return 1; }
-    const int32_t stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
+    const int32_t pad = lmq_tokenizer_find(tok, "<|image_pad|>", 13), stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
     int exit_code = 0;
 
     for (int round = 0; round < max_rounds; round++) {
         size_t nm; const lmq_chat_msg *msgs = lmq_conv_messages(conv, &nm);
         int64_t np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window);
         if (np_ < 0) { fprintf(stderr, "cannot render the conversation (error %lld; too long for the %u-token window?)\n", (long long)np_, window); exit_code = 1; break; }
-        int budget = max_tokens; if ((uint32_t)np_ + (uint32_t)budget > window) budget = (int)(window - (uint32_t)np_);
+        int budget = max_tokens; if ((uint32_t)np_ + img_extra + (uint32_t)budget > window) budget = (int)(window - (uint32_t)np_ - img_extra);
+        if ((uint32_t)np_ + img_extra >= window) budget = 0;
         if (budget < 1) { fprintf(stderr, "the conversation fills the context window\n"); exit_code = 1; break; }
         /* continue the session when what it already processed is a prefix of the new prompt, otherwise start over */
         size_t cp = 0; while (cp < nfed && cp < (size_t)np_ && fed[cp] == ids[cp]) cp++;
         if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
         double tp = now(); int64_t todo = np_ - (int64_t)nfed;
         for (int64_t i = 0; i < todo; i++) {
-            if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+            if (pad >= 0 && ids[nfed] == pad) {
+                size_t which = 0; for (size_t q = 0; q < nfed; q++) if (ids[q] == pad) which++;
+                if ((int)which >= n_imgs) { fprintf(stderr, "image placeholder without an image\n"); exit_code = 1; break; }
+                const lmq_vision_image *im = &imgs[which]; const uint32_t base = lmq_session_next_position(s);
+                for (int r = 0; r < im->grid_h && !exit_code; r++) for (int c = 0; c < im->grid_w; c++) {
+                    if (!lmq_forward_embd(m, s, im->embd + ((size_t)r * (size_t)im->grid_w + (size_t)c) * lmq_model_embd(m), (uint32_t)r, (uint32_t)c, base, NULL)) { fprintf(stderr, "forward failed in image %zu\n", which); exit_code = 1; break; }
+                    fprintf(stderr, "\rimage %zu: token %d/%d", which + 1, r * im->grid_w + c + 1, im->n_tokens);
+                }
+                if (exit_code) break;
+                lmq_session_skip_positions(s, (uint32_t)(im->grid_w > im->grid_h ? im->grid_w : im->grid_h));
+                fprintf(stderr, "\n");
+            } else if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
             fed[nfed] = ids[nfed]; nfed++;
             if (i == 0 || (i + 1) % 8 == 0 || i + 1 == todo) fprintf(stderr, "\rprompt %lld/%lld", (long long)i + 1, (long long)todo);
         }
@@ -225,6 +264,7 @@ int main(int argc, char **argv) {
         if (k == 0) break;
         if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds);
     }
+    for (int k = 0; k < n_imgs; k++) lmq_vision_image_free(&imgs[k]);
     lmq_session_free(s); lmq_conv_free(conv); lmq_toolset_free_schemas(schemas, ns); lmq_toolset_free(ts); lmq_model_close(m);
     return exit_code;
 }

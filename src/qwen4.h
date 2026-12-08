@@ -23,6 +23,7 @@ typedef struct {
     uint32_t context_length, vocab;
     uint64_t ple_rows;          /* rows of the stacked PLE embedding (last head end rounded up to 512, as observed in the checkpoint) */
     float rope_base, rms_eps;
+    uint32_t rope_sections[4];                /* interleaved M-RoPE sections (t, h, w, extra); all zero when the key is absent */
     bool recurrent[LMQ_QWEN4_MAX_LAYERS];     /* true: SSM layer, false: attention */
     uint32_t compress_ratio[LMQ_QWEN4_MAX_LAYERS];
     uint32_t ple_layer;                       /* the single layer that carries PLE tensors */

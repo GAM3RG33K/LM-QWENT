@@ -35,6 +35,11 @@ bool lmq_conv_add(lmq_conv *c, const char *role, const char *content) {
     lmq_chat_msg *m = push(c); m->role = own(c, strdup(role)); m->content = own(c, strdup(content ? content : "")); return true;
 }
 
+bool lmq_conv_add_images(lmq_conv *c, const char *role, const char *content, size_t n_images) {
+    if (!lmq_conv_add(c, role, content)) return false;
+    c->msgs[c->n - 1].n_images = n_images; return true;
+}
+
 const lmq_chat_msg *lmq_conv_messages(const lmq_conv *c, size_t *n) {
     /* tool_calls pointers live in c->calls; refresh them (the array may have moved) */
     lmq_conv *w = (lmq_conv *)c;
