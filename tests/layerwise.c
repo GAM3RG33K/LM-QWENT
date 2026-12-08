@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     snprintf(f, sizeof f, "%s/routes_ref.csv", argv[2]); FILE *fr = fopen(f, "r");
     if (fr) { if (!fgets(line, sizeof line, fr)) return 2; while (fgets(line, sizeof line, fr)) { int p, l, e[8]; if (sscanf(line, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &p, &l, &e[0], &e[1], &e[2], &e[3], &e[4], &e[5], &e[6], &e[7]) == 10 && l < LAYERS && p < MAXPOS) { memcpy(ref_routes[l][p], e, sizeof e); have_ref[l][p] = 1; } } fclose(fr); }
 
-    char msg[400]; lmq_model_options mo = { 0, 0, gpu != 0, compat != 0, 0 };
+    char msg[400]; lmq_model_options mo = { 0, 0, gpu != 0, compat != 0, 0, false };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg); if (!m) { fprintf(stderr, "open failed: %s\n", msg); return 2; }
     lmq_set_route_hook(route_hook, NULL);
     snprintf(f, sizeof f, "%s/layerwise%s.csv", argv[2], compat ? "_compat" : ""); FILE *out = fopen(f, "w");

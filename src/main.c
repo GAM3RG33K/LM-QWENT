@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
     if (np == 0) { fprintf(stderr, "no .gguf shards found in %s\n", dir); return 1; }
     char msg[512];
     double t0 = now();
-    lmq_model_options mopt = { 0, 0, false, false, 0 };
+    lmq_model_options mopt = { 0, 0, false, false, 0, false };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--gpu")) mopt.use_gpu = true;

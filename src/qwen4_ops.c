@@ -23,6 +23,8 @@ static void grouped_norm(const float *x, const float *gamma, uint32_t n_embd, ui
     }
 }
 
+void lmq_grouped_norm(const float *x, const float *gamma, uint32_t n_embd, uint32_t hc, float eps, float *out) { grouped_norm(x, gamma, n_embd, hc, eps, out); }
+
 bool lmq_hc_mix(const lmq_hc_mix_weights *w, const float *streams, float *mixed, float *inject) {
     const uint32_t E = w->n_embd, hc = w->hc, L = w->low_rank;
     const size_t hd = (size_t)hc * E;

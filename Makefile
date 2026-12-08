@@ -150,3 +150,6 @@ $(BUILD)/lmq-session: tests/session.c src/chat.c $(MODEL_SRC) src/model.h | $(BU
 
 $(BUILD)/lmq-layerwise: tests/layerwise.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/layerwise.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
+$(BUILD)/test-mtp: tests/mtp.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/mtp.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@

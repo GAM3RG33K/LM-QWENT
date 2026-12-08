@@ -10,6 +10,9 @@
 /* Residual state is hc parallel streams of n_embd floats, stream-major inside a
  * token: element (stream s, channel e) is at s * n_embd + e. */
 
+/* RMS norm per stream (over n_embd) then times gamma (hc*n_embd). */
+void lmq_grouped_norm(const float *x, const float *gamma, uint32_t n_embd, uint32_t hc, float eps, float *out);
+
 /* Start of a forward pass: every stream holds the token embedding. */
 void lmq_hc_init(const float *embedding, uint32_t n_embd, uint32_t hc, float *streams);
 

@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
     r_final = calloc((size_t)MAXPOS * EMB, 4); o_final = calloc((size_t)MAXPOS * EMB, 4);
 
     /* ---- render the prompt with this engine's chat renderer ---- */
-    lmq_model_options mo = { 0, 0, use_gpu != 0, use_compat != 0, ctx };
+    lmq_model_options mo = { 0, 0, use_gpu != 0, use_compat != 0, ctx, false };
     char msg[512];
     int32_t ids[MAXPOS]; int T;
     uint32_t V;

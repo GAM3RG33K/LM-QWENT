@@ -16,6 +16,7 @@ typedef struct {
     bool use_gpu;                 /* run large matrix-vector products on Metal when available (results match the CPU to float rounding) */
     bool ggml_compat;             /* llama.cpp-compatible rounding of activations and half-precision KV (see lmq_set_ggml_compat); off = full float */
     uint32_t max_context;         /* positions per session; 0 selects 2048. Attention caches grow with it (about 47 KB per position) */
+    bool use_mtp;                 /* bind the multi-token-prediction block (blk.40) and charge it to the ledger; enables lmq_mtp_step */
 } lmq_model_options;
 
 typedef struct {
@@ -78,5 +79,17 @@ void lmq_set_route_hook(lmq_route_hook fn, void *ctx);
 bool lmq_layerwise_begin(const lmq_model *m, lmq_session *s, uint32_t token, float *streams_out);
 bool lmq_layerwise_run(const lmq_model *m, lmq_session *s, uint32_t layer, float *streams);
 void lmq_layerwise_end(lmq_session *s);
+
+/* Hidden state of the last full-depth forward: hc*n_embd residual streams after the final
+ * layer, before the output head. This is the "h" the MTP block consumes. */
+const float *lmq_session_last_h(const lmq_session *s);
+
+/* One step of the multi-token-prediction block. `token` is the token at position `pos`
+ * (not yet processed by the main model or already processed), h_in the main model's hidden
+ * state for position pos-1 (or the previous draft step's h_out when chaining). Writes draft
+ * logits for the token at pos+1 and, if non-NULL, the hidden state to chain with. Uses its
+ * own attention cache inside the session, so draft steps never touch the main model's
+ * state; a step at an already-used position overwrites it. Requires use_mtp. */
+bool lmq_mtp_step(const lmq_model *m, lmq_session *s, uint32_t token, const float *h_in, uint32_t pos, float *logits, float *h_out);
 
 #endif
