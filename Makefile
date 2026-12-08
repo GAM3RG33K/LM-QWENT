@@ -22,7 +22,7 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-json $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
 	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
@@ -30,6 +30,7 @@ test: all $(BUILD)/test-json $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/te
 	$(BUILD)/test-moe
 	$(BUILD)/test-gdn
 	$(BUILD)/test-attn
+	$(BUILD)/test-kvpage
 	$(BUILD)/test-json tests/fixtures/json_cases.txt
 	$(BUILD)/test-agent
 	$(BUILD)/test-tools tests/fixtures/mock_server.py
@@ -71,7 +72,7 @@ $(BUILD)/test-qwen4-ops: tests/qwen4_ops.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-attn: tests/attn.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-gdn: tests/gdn.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
@@ -105,7 +106,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/json.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/json.c src/kv.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
@@ -178,3 +179,6 @@ test-mcp: $(BUILD)/test-mcp
 
 $(BUILD)/test-agent: tests/agent.c src/agent.c src/chat.c $(TOOLS_SRC) src/agent.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc tests/agent.c src/agent.c src/chat.c src/tokenizer.c src/gguf.c $(TOOLS_SRC) -framework Foundation -lm -o $@
+
+$(BUILD)/test-kvpage: tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c src/attn.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@

@@ -52,6 +52,7 @@ struct lmq_model {
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
     uint32_t ple_ngram_vocab, max_context;
     bool gpu, compat, mtp;
+    lmq_attn_cache_opts kvopt; char *kv_dir;
     lmq_weight mtp_eh; const float *mtp_enorm, *mtp_hnorm; lmq_hc_mix_weights mtp_head;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
@@ -124,7 +125,7 @@ static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
 
 void lmq_model_close(lmq_model *m) {
     if (!m) return;
-    lmq_ecache_free(m->ecache);
+    lmq_ecache_free(m->ecache); free(m->kv_dir);
     if (m->gpu) lmq_set_matvec_hook(NULL);
     lmq_tokenizer_free(m->tok);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
@@ -166,6 +167,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     }
     if (opts && opts->ggml_compat) m->compat = true;
     if (opts && opts->use_mtp) m->mtp = true;
+    if (opts && opts->kv_ssd_dir) { m->kv_dir = strdup(opts->kv_ssd_dir); m->kvopt.ssd_dir = m->kv_dir; m->kvopt.resident_pages = opts->kv_resident_pages ? opts->kv_resident_pages : 8; }
     lmq_set_ggml_compat(m->compat);
     if (opts && opts->use_gpu) {
         if (!lmq_gpu_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
@@ -260,7 +262,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
-        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false };
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false, NULL, 0 };
         m->max_context = o.max_context ? o.max_context : 2048;
         if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
@@ -275,7 +277,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->hot_bytes = hot;
         uint64_t sess = 0;
         for (uint32_t il = 0; il < bind_layers; il++)
-            sess += m->layer[il].recurrent ? (uint64_t)lmq_gdn_state_floats(&m->layer[il].gdn) * 4 : (uint64_t)lmq_attn_cache_bytes(&m->layer[il].attn, m->max_context);
+            sess += m->layer[il].recurrent ? (uint64_t)lmq_gdn_state_floats(&m->layer[il].gdn) * 4 : (uint64_t)lmq_attn_cache_bytes_ex(&m->layer[il].attn, m->max_context, &m->kvopt);
         sess += (uint64_t)lmq_ple_history_floats(&m->ple) * 4 + 65536;
         m->session_bytes = sess;
         uint64_t fixed = hot + lmq_tokenizer_bytes(m->tok) + sess;
@@ -314,8 +316,8 @@ lmq_session *lmq_session_new(const lmq_model *m) {
             s->bytes += lmq_gdn_state_floats(&m->layer[il].gdn) * sizeof(float);
             if (!s->gdn_state[il]) { lmq_session_free(s); return NULL; }
         } else {
-            if (!lmq_attn_cache_init(&m->layer[il].attn, &s->acache[il], m->max_context)) { lmq_session_free(s); return NULL; }
-            s->bytes += lmq_attn_cache_bytes(&m->layer[il].attn, m->max_context);
+            if (!lmq_attn_cache_init_ex(&m->layer[il].attn, &s->acache[il], m->max_context, &m->kvopt)) { lmq_session_free(s); return NULL; }
+            s->bytes += lmq_attn_cache_bytes_ex(&m->layer[il].attn, m->max_context, &m->kvopt);
         }
     }
     size_t hn = lmq_ple_history_floats(&m->ple);

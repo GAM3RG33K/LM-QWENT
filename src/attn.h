@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kv.h"
 #include "linear.h"
 
 /* Gated grouped-query attention layer of qwen4exp for text positions, one token at
@@ -34,16 +35,33 @@ typedef struct {
     bool kv_half;               /* round stored keys and values (and indexer keys) to half precision, as llama.cpp's default KV cache does */
 } lmq_attn;
 
-/* Per-sequence caches for one attention layer, sized for `capacity` positions. */
+/* Where a layer's keys and values live. Rows are grouped in pages of page_positions positions
+ * (keys then values). All pages stay in RAM by default. With ssd_dir set, a page that is full is
+ * also written to an unlinked temporary file there (F_NOCACHE, so nothing outlives the process or
+ * lands in the page cache) and at most resident_pages pages are kept in RAM; others are read back
+ * when attention needs them. The newest page is never evicted until it is full and written. */
 typedef struct {
-    uint32_t capacity;
-    float *k, *v;      /* capacity x n_head_kv*dim, rotated keys and values */
-    float *idx_raw;    /* capacity x idx_dim, raw indexer keys (kpool > 0) */
-    float *pooled;     /* capacity/kpool x idx_dim */
+    uint32_t page_positions;   /* 0 selects 128 */
+    uint32_t resident_pages;   /* 0 keeps every page resident (only meaningful with ssd_dir) */
+    const char *ssd_dir;       /* NULL: RAM only */
+} lmq_attn_cache_opts;
+
+typedef struct lmq_attn_cache {
+    uint32_t capacity, page_positions, n_pages, max_resident, resident;
+    bool half, paged;                   /* half: keys and values stored as 16-bit floats */
+    size_t esize, row, page_bytes;
+    uint8_t **pages; uint64_t *last_use; uint8_t *flushed; uint64_t tick;
+    lmq_kv kv;                          /* spill file (paged only) */
+    float *raw_ring;                    /* the last kpool raw indexer keys */
+    float *pooled;                      /* one pooled key per completed block */
+    uint64_t reads, writes;             /* pages read from and written to the spill file */
 } lmq_attn_cache;
 
+/* Bytes held in RAM at most (pages resident plus pooled keys), for the memory ledger. */
 size_t lmq_attn_cache_bytes(const lmq_attn *a, uint32_t capacity);
-bool lmq_attn_cache_init(const lmq_attn *a, lmq_attn_cache *c, uint32_t capacity);  /* zeroed allocation */
+size_t lmq_attn_cache_bytes_ex(const lmq_attn *a, uint32_t capacity, const lmq_attn_cache_opts *o);
+bool lmq_attn_cache_init(const lmq_attn *a, lmq_attn_cache *c, uint32_t capacity);  /* RAM only */
+bool lmq_attn_cache_init_ex(const lmq_attn *a, lmq_attn_cache *c, uint32_t capacity, const lmq_attn_cache_opts *o);
 void lmq_attn_cache_free(lmq_attn_cache *c);
 
 /* Processes the token at position pos (0-based, consecutive from 0). Fails when pos

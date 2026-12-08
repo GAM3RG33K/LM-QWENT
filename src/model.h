@@ -17,6 +17,8 @@ typedef struct {
     bool ggml_compat;             /* llama.cpp-compatible rounding of activations and half-precision KV (see lmq_set_ggml_compat); off = full float */
     uint32_t max_context;         /* positions per session; 0 selects 2048. Attention caches grow with it (about 47 KB per position) */
     bool use_mtp;                 /* bind the multi-token-prediction block (blk.40) and charge it to the ledger; enables lmq_mtp_step */
+    const char *kv_ssd_dir;       /* spill full attention pages to an unlinked temporary file in this directory (NULL: keep all in RAM) */
+    uint32_t kv_resident_pages;   /* with kv_ssd_dir: pages of 128 positions kept in RAM per attention layer (0: 8) */
 } lmq_model_options;
 
 typedef struct {
