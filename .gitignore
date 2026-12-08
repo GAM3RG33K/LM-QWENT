@@ -5,6 +5,7 @@
 /docs/*
 !/docs/PLAN.md
 !/docs/CHECKLIST.md
+!/docs/PERFORMANCE.md
 /AGENTS.md
 /.ai/
 /.agents/

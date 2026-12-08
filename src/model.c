@@ -111,7 +111,7 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
 
 static bool gpu_hook(const lmq_weight *w, const float *x, float *y) { return lmq_gpu_matvec(w->type, w->rows, w->cols, w->data, x, y); }
 
-static double g_t_pre, g_t_moe, g_t_fetch, g_t_head; static unsigned long g_n_layer;
+static double g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
 static void expert_prefetch(void *ctx, const uint32_t *experts, size_t n) {
@@ -389,12 +389,16 @@ static bool layer_pre(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t 
     lmq_debug_set_layer(il);
     STAGE("streams_in", streams, HD, il);
     if (il == c->ple_layer) { ok = lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, streams); STAGE("after_ple", streams, HD, il); }
+    double q0 = wall();
     if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
     STAGE("attn_mix", cur, E, il);
+    double q1 = wall(); g_t_mix1 += q1 - q0;
     if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
                               : (rp ? lmq_attn_forward_pos(&L->attn, &s->acache[il], pos, rp, cur, blk) : lmq_attn_forward(&L->attn, &s->acache[il], pos, cur, blk));
     STAGE("block_out", blk, E, il);
+    double q2 = wall(); if (L->recurrent) g_t_blk_gdn += q2 - q1; else g_t_blk_attn += q2 - q1;
     if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
+    g_t_mix2 += wall() - q2;
     STAGE("ffn_mix", cur, E, il);
     LMQ_DBG("ffn_in", cur, E);
     return ok;
@@ -411,7 +415,7 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
 }
 
 /* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
-void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head); }
+void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
 
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {

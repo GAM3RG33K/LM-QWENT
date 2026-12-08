@@ -1,0 +1,67 @@
+# Performance plan
+
+Measured on Apple M2 Pro (16 GB, about 200 GB/s memory bandwidth), macOS 26.6.2, Unsloth `252c8a4e` UD-IQ1_S, engine commit `8ef0c50` or later, 2026-12-08. Reproduce with `lmq chat ... --max-tokens 40` (`LMQ_PROF=1` prints per-phase times) and the tools named in [the checklist](CHECKLIST.md).
+
+## Where we are
+
+| | Engine (CPU, integer dots) | llama.cpp b12977 CPU |
+|---|---|---|
+| Decode | 8.7 to 10 tok/s | 7 to 10 tok/s |
+| Prefill, short text | about 7 tok/s | |
+| Prefill, 2300 tokens | 5.8 tok/s (400 s) | 48 tok/s (48 s) |
+| Peak footprint | 3.3 GB short, 5.0 GB at 2300 tokens | |
+
+Per generated token (about 96 ms): gated delta-net blocks 33 ms, expert fetch from SSD 28, hyper-connection mixes 11, MoE compute 12, attention blocks 9, output head 3.
+
+Bandwidth model: one token reads about 1.9 GB of weights (1.6 GB dense including the 286 MB output head, about 0.3 GB of expert slices). The CPU integer-dot kernels reach 85 to 110 GB/s on large matrices (21 ms per token at that rate); a well-tuned Metal kernel should reach 150 GB/s or more (13 ms). The ceilings are therefore about 45 tok/s on the CPU and about 75 tok/s on the GPU, against 10 today. The gap is structure, not arithmetic.
+
+## Why the Metal path is slower than the CPU path
+
+Micro-benchmark of `--gpu` against the CPU integer-dot path (weights registered, so no copies):
+
+| Matrix | CPU | Metal hook |
+|---|---|---|
+| Q4_K 12288x2048 (14 MB) | 0.17 ms, 84 GB/s | 1.43 ms, 9.9 GB/s |
+| Q5_K 512x2048 (0.7 MB) | 0.05 ms | 0.22 ms |
+| Q4_K output head 248320x2048 (286 MB) | 3.1 ms, 92 GB/s | 18.8 ms, 15 GB/s |
+| empty call | | 174 us per dispatch with a wait |
+
+1. Every matrix-vector product is its own command buffer with a CPU wait: about 1200 per token at roughly 170 us each.
+2. The kernels are naive (one simdgroup per row, scalar dequantization into float): 10 to 15 GB/s even on the 286 MB matrix, where dispatch cost does not matter.
+3. The CPU path has since become 3 to 4 times faster, so the old comparison understates the gap.
+
+Rule for the new GPU path: an operation moves to the GPU only after a micro-benchmark shows at least 120 GB/s on large matrices and under 10 us amortized dispatch cost; `--gpu` becomes the default only when a startup calibration shows it beating the CPU path.
+
+## What the research says
+
+- **Native Metal runtimes beat frameworks mostly through dispatch discipline.** BaseRT (arXiv 2607.00501, M4 Pro 273 GB/s) reports decode 84.1 tok/s on Qwen3-30B-A3B Q4 against 80.7 for llama.cpp and 83.1 for MLX, and prefill 738 against 407 and 415 at 128 tokens, from per-quantization GEMV and GEMM kernels with dequantization in the inner loop, fused operator sequences, a zero-allocation decode loop, per-chip threadgroup tuning, simdgroup-matrix tiled GEMM for prefill and a bounded prefill chunk. Gains are largest where per-token overhead dominates.
+- **flash-moe** (pure C and Metal, Qwen3.5-397B on a 48 GB M3 Max, 4.36 tok/s measured; forks on M5 Max and a 16 GB M4 Mac mini) is the closest design to ours. Per layer it uses three command buffers: attention projections and delta-net on the GPU (1.22 ms), routing on the GPU then top-K on the CPU, parallel `pread` of the active experts (2.41 ms), then the expert forward on the GPU. Measured wins: dropping its own expert cache for the OS page cache (+38%), an FMA form of dequantization `fma(nibble, scale*x, bias*x)` (+12%), BLAS for the delta-net (attention 0.78 to 0.28 ms). Measured losses: speculative or predicted expert loading (-18% to -38%), `dispatch_io` (-70%), mmap of expert files (-5x), LZ4 expert compression (-13%), spin-polling GPU completion (-23%), a tensor-matmul path at batch 1 (-8%), MTP speculation (break-even). It also notes that SSD DMA and GPU compute cannot be profitably overlapped on unified memory.
+- **llama.cpp's Metal backend** (MIT, in the reference tree under `ggml/src/ggml-metal/kernels`) already has the kernels we need: `mul_mv` for every codec we use, `mul_mv_id` for expert-indexed decode, `mul_mm` and `mul_mm_id` (with a `map0` kernel that groups tokens by expert so only real tiles launch) for prefill, `gated_delta_net.metal` and `ssm.metal` for the recurrent layers.
+- **MLX** is a framework on top of the same Metal kernels (its `qmv` and `gather_qmm` for 4/6/8-bit affine formats); it has no GGUF IQ or K-quant formats and its lazy graph adds the overhead BaseRT measures. It is useful as a reference for kernel structure and as a throughput sanity check, not as a dependency. A fused gate/up/SwiGLU gather kernel is reported to add 5 to 8% on a 128-expert MoE.
+- **Metal features:** residency sets (attach once to the queue instead of per command buffer), indirect command buffers (cut CPU encoding work), `bytesNoCopy` buffers over page-aligned memory (our mmap region and expert slab), `simdgroup_matrix` for prefill. The tensor-API and NAX paths target M5 and are not available on M2.
+
+Sources: [BaseRT](https://arxiv.org/pdf/2607.00501), [flash-moe (Anemll fork)](https://github.com/Anemll/flash-moe), [flash-moe (original)](https://github.com/danveloper/flash-moe), [ZMLX](https://pypi.org/project/zmlx/0.7.0/), [Metal residency sets](https://developer.apple.com/documentation/metal/mtlresidencyset), the llama.cpp reference tree. Numbers from READMEs are the projects' own measurements.
+
+## Plan
+
+Every phase ends with the regression gates: `make test`, `build/lmq-longctx` (RAM and SSD KV, top-1 10/10, mean KL below 0.05), `build/lmq-visionref`, and a benchmark row in this file. Numerical changes are compared with the CPU path per kernel before they are wired in.
+
+**Phase 0: remove CPU structure waste (target 96 to about 45 ms per token).**
+- Delta-net block (33 ms, about 2 ms per layer against 0.2 ms of weight traffic): the state update and gating run serially on one thread. Split across the 32 heads, vectorize the delta rule and fuse the convolution and norms.
+- Hyper-connection mixes and combines (11 ms): small matvecs each paying a dispatch; run them on one thread or fuse them into one pass.
+- Expert fetch (28 ms): start the resident experts immediately and read the misses concurrently, reuse slots of different sizes (a uniform slot wastes memory for the smaller codecs), re-measure whether page cache beats our own cache for the cold tail (flash-moe saw +38%).
+- Prefill block size from 64 to 256 or 512 so each expert is read once per block.
+
+**Phase 1: GPU decode path (target at least 35 tok/s).**
+- Persistent shared-memory buffers for activations and logits; hot weights registered once as no-copy buffers over the mmap region with a residency set; the expert cache slab allocated page-aligned and wrapped as one buffer so kernels index slots directly.
+- Port the llama.cpp `mul_mv`, `mul_mv_id` and `gated_delta_net` kernels for the codecs in this checkpoint; write fused kernels for the hyper-connection mix and combine, RMS norms and the router with top-8; attention decode over the paged half-precision KV.
+- One command buffer for the dense half of a layer, a single wait for the routed expert ids (or GPU-side routing with indirect dispatch), then the expert kernels; misses are read before they are encoded. About two waits per layer instead of about thirty.
+- Microbenchmark gate per kernel before wiring (above), CPU/GPU parity per kernel (relative error under 1e-3 against the float path), then end-to-end.
+
+**Phase 2: GPU prefill (target at least 100 tok/s).**
+- `simdgroup_matrix` GEMM for dense layers, expert-grouped GEMM with a token-to-expert map for the MoE layers, chunks of 512 to 2048 tokens so the experts of a layer are streamed once per chunk (a long prompt is then bounded by SSD bandwidth, about 70 tok/s at 512 tokens and 3 GB/s, and higher with larger chunks).
+- Attention over the sparse indexer on the GPU.
+
+**Phase 3: overlap and tuning.** CPU threads handle expert reads, sampling and tokenization while the GPU computes; per-chip threadgroup tables; calibration at startup chooses CPU or GPU per operation.
+
+Not planned: MTP speculation (a two-token verify costs about twice a single step here because dense and expert work is compute-bound; the head is 3 ms), Apple Neural Engine (no path for these quantization formats), MLX as a dependency.

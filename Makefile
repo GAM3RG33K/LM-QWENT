@@ -208,3 +208,9 @@ test-qdot: $(BUILD)/test-qdot
 $(BUILD)/lmq-longctx: tests/longctx.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/longctx.c $(MODEL_SRC) $(METAL_LIBS) -lm \
 		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+# Image prompt logits vs llama.cpp + libmtmd: build/lmq-visionref MODEL_DIR MMPROJ IMAGE [IMAGE_TOKENS] [TEXT]
+$(BUILD)/lmq-visionref: tests/visionref.c src/vision.c src/image.m $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/tools/mtmd \
+		tests/visionref.c src/vision.c src/image.m $(MODEL_SRC) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm \
+		-L$(LLAMA_LIB) -lllama -lmtmd -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
