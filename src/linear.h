@@ -19,6 +19,12 @@ typedef struct {
  * Fails on unsupported type or cols not a block multiple. */
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
 
+/* dot(a, b) over n floats with the same accumulation as the matvec paths (NEON float blocks folded into double,
+ * or all-double under lmq_set_exact_dot). */
+double lmq_dot_f32(const float *a, const float *b, size_t n);
+/* Number of worker threads the library uses (>= 1). */
+unsigned lmq_thread_count(void);
+
 /* Single-threaded matvec for callers that already run in parallel (never dispatches). */
 bool lmq_matvec_st(const lmq_weight *w, const float *x, float *y);
 bool lmq_matvec_hook_active(void);

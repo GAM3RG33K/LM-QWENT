@@ -261,3 +261,6 @@ bool lmq_matvec_st(const lmq_weight *w, const float *x, float *y) {
     free(R);
     return !j.failed;
 }
+
+double lmq_dot_f32(const float *a, const float *b, size_t n) { return dot_row(a, b, n); }
+unsigned lmq_thread_count(void) { return threads(); }
