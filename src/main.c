@@ -94,7 +94,7 @@ static void emit(utf8out *u, const char *p, size_t n) {
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -104,8 +104,11 @@ int main(int argc, char **argv) {
     if (np == 0) { fprintf(stderr, "no .gguf shards found in %s\n", dir); return 1; }
     char msg[512];
     double t0 = now();
-    lmq_model_options mopt = { 0, 0, 0 };
-    for (int i = 3; i + 1 < argc; i++) if (!strcmp(argv[i], "--context")) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
+    lmq_model_options mopt = { 0, 0, false, 0 };
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
+        if (!strcmp(argv[i], "--gpu")) mopt.use_gpu = true;
+    }
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
@@ -130,6 +133,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
         else if (!strcmp(argv[i], "--context") && i + 1 < argc) i++; /* read before the model opens */
+        else if (!strcmp(argv[i], "--gpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }

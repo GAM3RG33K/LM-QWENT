@@ -13,6 +13,7 @@ typedef struct lmq_session lmq_session;
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 1 GB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */
+    bool use_gpu;                 /* run large matrix-vector products on Metal when available (results match the CPU to float rounding) */
     uint32_t max_context;         /* positions per session; 0 selects 2048. Attention caches grow with it (about 47 KB per position) */
 } lmq_model_options;
 

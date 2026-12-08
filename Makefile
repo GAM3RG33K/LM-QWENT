@@ -1,5 +1,6 @@
 CC := xcrun clang
 WARN := -Wall -Wextra -Werror
+METAL_LIBS := -framework Foundation -framework Metal
 CFLAGS := -std=c11 -O2 $(WARN)
 BUILD := build
 
@@ -100,9 +101,9 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/model.c src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/model.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/model.c $(MODEL_SRC) -lm -o $@
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
 .PHONY: test-model
 test-model: $(BUILD)/test-model
@@ -119,11 +120,11 @@ test-chat: $(BUILD)/test-chat
 	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt
 
 $(BUILD)/lmq: src/main.c $(MODEL_SRC) src/chat.c src/model.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc src/main.c src/chat.c $(MODEL_SRC) -lm -o $@
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc src/main.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
-	$(CC) $(CFLAGS) -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/compare.c src/chat.c $(MODEL_SRC) -lm \
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/compare.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm \
 		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
 
 $(BUILD)/test-linear: tests/linear.c src/linear.c src/linear.h src/gguf.c src/iquant.c | $(BUILD)
@@ -135,3 +136,10 @@ test-linear: $(BUILD)/test-linear
 
 $(BUILD)/test-ecache: tests/ecache.c src/ecache.c src/ecache.h src/budget.c | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/ecache.c src/ecache.c src/budget.c -o $@
+
+$(BUILD)/test-gpu: tests/gpu.c src/gpu.m src/gpu.h src/linear.c src/gguf.c src/iquant.c | $(BUILD)
+	$(CC) -O2 $(WARN) -fobjc-arc -Isrc tests/gpu.c src/gpu.m src/linear.c src/gguf.c src/iquant.c -framework Foundation -framework Metal -lm -o $@
+
+.PHONY: test-gpu
+test-gpu: $(BUILD)/test-gpu
+	$(BUILD)/test-gpu $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)

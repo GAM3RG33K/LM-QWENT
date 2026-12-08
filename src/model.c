@@ -12,6 +12,7 @@
 #include "budget.h"
 #include "ecache.h"
 #include "gdn.h"
+#include "gpu.h"
 #include "gguf.h"
 #include "iquant.h"
 #include "linear.h"
@@ -48,6 +49,7 @@ struct lmq_model {
     lmq_ple_weights ple;
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
     uint32_t ple_ngram_vocab, max_context;
+    bool gpu;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
@@ -74,6 +76,12 @@ static bool wt(const lmq_model *m, const char *name, lmq_weight *w) {
     size_t s; const lmq_gguf_tensor *t = find(m, name, &s);
     if (!t || t->n_dims != 2 || !t->nbytes) return false;
     *w = (lmq_weight){ t->type, t->dims[1], t->dims[0], m->map[s] + t->abs_offset };
+    if (m->gpu) { /* register just this tensor's pages so a dispatch binds only what it reads */
+        size_t pg = (size_t)getpagesize();
+        uintptr_t lo = (uintptr_t)w->data & ~(uintptr_t)(pg - 1), hi = ((uintptr_t)w->data + t->nbytes + pg - 1) & ~(uintptr_t)(pg - 1);
+        if (hi > (uintptr_t)m->map[s] + m->maplen[s]) hi = (uintptr_t)m->map[s] + m->maplen[s];
+        if (lmq_gpu_supports(t->type) && hi > lo) lmq_gpu_register_region((void *)lo, hi - lo);
+    }
     return true;
 }
 
@@ -95,6 +103,8 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
     return f;
 }
 
+static bool gpu_hook(const lmq_weight *w, const float *x, float *y) { return lmq_gpu_matvec(w->type, w->rows, w->cols, w->data, x, y); }
+
 static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
     const expert_ctx *c = ctx;
     lmq_model *m = (lmq_model *)c->m;
@@ -112,6 +122,7 @@ static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
 void lmq_model_close(lmq_model *m) {
     if (!m) return;
     lmq_ecache_free(m->ecache);
+    if (m->gpu) lmq_set_matvec_hook(NULL);
     lmq_tokenizer_free(m->tok);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
     for (size_t i = 0; i < m->n; i++) {
@@ -149,6 +160,10 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->maplen[i] = (size_t)m->g[i]->file_size;
         m->map[i] = mmap(NULL, m->maplen[i], PROT_READ, MAP_PRIVATE, m->fd[i], 0);
         if (m->map[i] == MAP_FAILED) FAIL("cannot map %s", paths[i]);
+    }
+    if (opts && opts->use_gpu) {
+        if (!lmq_gpu_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
+        m->gpu = true;
     }
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
     { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
@@ -226,7 +241,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
-        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, 0 };
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, 0 };
         m->max_context = o.max_context ? o.max_context : 2048;
         if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
@@ -259,6 +274,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->ecache = lmq_ecache_new(&m->ledger, want, slot, m->cfg.n_expert * 3u * m->run_layers);
         if (!m->ecache) FAIL("capacity error: expert cache could not be reserved");
     }
+    if (m->gpu) lmq_set_matvec_hook(gpu_hook); else lmq_set_matvec_hook(NULL);
     return m;
 fail:
     lmq_model_close(m);

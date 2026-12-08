@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         CHECK(st.cache_misses > 0 && st.cache_bytes_read > 0, "no expert reads recorded");
         CHECK(st.cache_hits > 0, "second session and repeated experts should have hit the cache");
 
-        lmq_model_options tiny = { 0, 4u << 20, 0 };            /* a few slots: forces constant eviction */
+        lmq_model_options tiny = { 0, 4u << 20, false, 0 };            /* a few slots: forces constant eviction */
         lmq_model *m2 = lmq_model_open_ex(paths, 2, &tiny, msg, sizeof msg);
         CHECK(m2 != NULL, "small-cache open failed: %s", m2 ? "" : msg);
         if (m2) {
@@ -76,12 +76,26 @@ int main(int argc, char **argv) {
             printf("tiny cache (%u slots): identical streams, %llu evictions, ledger %.2f GB\n", s2.cache_slots, (unsigned long long)s2.cache_evictions, (double)s2.ledger_reserved / 1e9);
             free(c3); lmq_session_free(s3); lmq_model_close(m2);
         }
-        lmq_model_options longer = { 0, 4u << 20, 8192 };     /* larger context: window and session state grow */
+        lmq_model_options longer = { 0, 4u << 20, false, 8192 };     /* larger context: window and session state grow */
         lmq_model *m4 = lmq_model_open_ex(paths, 2, &longer, msg, sizeof msg);
         CHECK(m4 && lmq_model_window(m4) == 8192, "max_context option not honoured");
         if (m4) { lmq_session *s4 = lmq_session_new(m4); printf("max_context 8192: session state %.0f MB (vs %.0f MB at 2048)\n", (double)lmq_session_bytes(s4) / 1e6, (double)lmq_session_bytes(s1) / 1e6);
                   CHECK(lmq_session_bytes(s4) > lmq_session_bytes(s1), "longer context did not grow the session"); lmq_session_free(s4); lmq_model_close(m4); }
-        lmq_model_options huge = { 7900000000ull, 0, 0 };       /* headroom leaves nothing for working weights */
+        {   /* Metal path: same tokens, streams agree with the CPU path to float rounding */
+            lmq_model_options go = { 0, 64u << 20, true, 0 };
+            char mg[300]; lmq_model *mgpu = lmq_model_open_ex(paths, 2, &go, mg, sizeof mg);
+            if (!mgpu) printf("GPU model unavailable (%s): skipped\n", mg);
+            else {
+                lmq_session *sg = lmq_session_new(mgpu); float *cg = malloc(HD * 4 * 4);
+                for (int t = 0; t < 4; t++) CHECK(lmq_forward(mgpu, sg, seq[t], 1, cg + t * HD), "GPU forward failed at %d", t);
+                double mx = 1e-12, worst = 0; for (size_t i = 0; i < 4 * HD; i++) if (fabs(a[i]) > mx) mx = fabs(a[i]);
+                for (size_t i = 0; i < 4 * HD; i++) { double d = fabs((double)a[i] - cg[i]) / mx; if (d > worst) worst = d; }
+                CHECK(worst < 1e-4, "GPU streams differ from CPU (%g)", worst);
+                printf("Metal path: layer-0 streams over 4 tokens agree with the CPU path, worst %.2g relative to max magnitude\n", worst);
+                free(cg); lmq_session_free(sg); lmq_model_close(mgpu);
+            }
+        }
+        lmq_model_options huge = { 7900000000ull, 0, false, 0 };       /* headroom leaves nothing for working weights */
         char m3[400]; lmq_model *none = lmq_model_open_ex(paths, 2, &huge, m3, sizeof m3);
         CHECK(!none && strstr(m3, "capacity error"), "impossible budget accepted or unnamed: %s", m3);
         lmq_model_close(none);

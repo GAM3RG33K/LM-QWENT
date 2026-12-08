@@ -19,6 +19,12 @@ typedef struct {
  * Fails on unsupported type or cols not a block multiple. */
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
 
+/* Optional accelerator: when set, matvec offers every large product to it first and
+ * falls back to the CPU path if it returns false. The engine installs the Metal
+ * path here; tests that only link the CPU code leave it unset. */
+typedef bool (*lmq_matvec_hook)(const lmq_weight *w, const float *x, float *y);
+void lmq_set_matvec_hook(lmq_matvec_hook fn);
+
 /* Worker threads for matvec; 0 (default) uses every online core, 1 forces the serial path. */
 void lmq_set_threads(unsigned n);
 

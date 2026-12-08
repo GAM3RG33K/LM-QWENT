@@ -30,6 +30,9 @@ static void run_chunk(void *ctx, size_t i) {
     free(row);
 }
 
+static lmq_matvec_hook g_hook;
+void lmq_set_matvec_hook(lmq_matvec_hook fn) { g_hook = fn; }
+
 static unsigned g_threads;
 void lmq_set_threads(unsigned n) { g_threads = n; }
 
@@ -42,6 +45,7 @@ static unsigned threads(void) {
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y) {
     size_t rb = lmq_gguf_row_bytes(w->type, w->cols);
     if (!rb || !w->data) return false;
+    if (g_hook && w->rows * w->cols >= (1u << 16) && g_hook(w, x, y)) return true;
     unsigned nt = threads();
     /* small matrices are not worth the dispatch cost */
     if (nt <= 1 || w->rows * w->cols < (1u << 18)) {
