@@ -489,13 +489,13 @@ static bool fpush(fvec *f, frag x) {
     return true;
 }
 
-static int64_t encode_all(const lmq_tokenizer *t, const char *text, size_t len, bool parse_special, sink *k) {
+static int64_t encode_all(const lmq_tokenizer *t, const char *text, size_t len, int mode, sink *k) {
     fvec cur = { NULL, 0, 0 }, nxt = { NULL, 0, 0 };
     int64_t rc = 0;
     if (!fpush(&cur, (frag){ 0, len, -1 })) return LMQ_TOK_ERR_NOMEM;
     for (uint32_t si = 0; si < t->n_special; si++) {
         int32_t id = t->special[si];
-        if (!parse_special && t->type[id] != LMQ_TOK_USER) continue;
+        if (mode == 0 || (mode == 1 && t->type[id] != LMQ_TOK_USER)) continue;
         const char *tx = t->text[id]; size_t tl = t->len[id];
         if (!tl) continue;
         bool any = false;
@@ -527,16 +527,25 @@ done:
 
 int64_t lmq_tokenizer_encode_count(const lmq_tokenizer *t, const char *text, size_t len, bool parse_special) {
     sink k = { NULL, 0, 0, false };
-    int64_t rc = encode_all(t, text, len, parse_special, &k);
+    int64_t rc = encode_all(t, text, len, parse_special ? 2 : 1, &k);
     return rc < 0 ? rc : (int64_t)k.n;
 }
 
 int64_t lmq_tokenizer_encode(const lmq_tokenizer *t, const char *text, size_t len, bool parse_special, int32_t *out, size_t cap) {
     sink k = { out, cap, 0, false };
-    int64_t rc = encode_all(t, text, len, parse_special, &k);
+    int64_t rc = encode_all(t, text, len, parse_special ? 2 : 1, &k);
     if (rc < 0) return rc;
     return k.overflow ? LMQ_TOK_ERR_SMALL : (int64_t)k.n;
 }
+
+int64_t lmq_tokenizer_encode_plain(const lmq_tokenizer *t, const char *text, size_t len, int32_t *out, size_t cap) {
+    sink k = { out, cap, 0, false };
+    int64_t rc = encode_all(t, text, len, 0, &k);
+    if (rc < 0) return rc;
+    return k.overflow ? LMQ_TOK_ERR_SMALL : (int64_t)k.n;
+}
+
+int32_t lmq_tokenizer_find(const lmq_tokenizer *t, const char *text, size_t len) { return tok_lookup(t, text, len); }
 
 int64_t lmq_tokenizer_piece(const lmq_tokenizer *t, int32_t id, bool special, char *buf, size_t cap) {
     if (id < 0 || (uint32_t)id >= t->n) return LMQ_TOK_ERR_ID;

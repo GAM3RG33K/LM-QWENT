@@ -105,3 +105,13 @@ $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 .PHONY: test-model
 test-model: $(BUILD)/test-model
 	$(BUILD)/test-model $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
+
+# Chat template renderer vs fixtures rendered by the checkpoint's own Jinja template, and
+# token ids vs the llama.cpp tokenizer. Same variables as test-tokenizer.
+$(BUILD)/test-chat: tests/chat.c src/chat.c src/chat.h src/tokenizer.c src/gguf.c tests/fixtures/chat_cases.txt | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-visibility -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/chat.c src/chat.c src/gguf.c src/tokenizer.c \
+		-L$(LLAMA_LIB) -lllama -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+.PHONY: test-chat
+test-chat: $(BUILD)/test-chat
+	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt

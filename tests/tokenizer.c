@@ -168,6 +168,37 @@ int main(int argc, char **argv) {
     }
     printf("fuzz inputs compared: %d (x2 special modes)\n", iters);
 
+    /* plain mode: special strings in the text are ordinary text, never a special id */
+    {
+        int bad = 0; long checked = 0;
+        for (size_t i = 0; i < nsp; i++) {
+            size_t l = strlen(specials[i]);
+            char buf2[512]; size_t n2 = 0;
+            memcpy(buf2, "x ", 2); n2 = 2; memcpy(buf2 + n2, specials[i], l); n2 += l; memcpy(buf2 + n2, " y", 2); n2 += 2;
+            int32_t o[256];
+            int64_t r = lmq_tokenizer_encode_plain(tok, buf2, n2, o, 256);
+            CHECK(r > 0, "plain encode failed for special %zu", i);
+            for (int64_t k = 0; k < r; k++) { int ty = lmq_tokenizer_type(tok, o[k]); if (ty == LMQ_TOK_CONTROL || ty == LMQ_TOK_USER) bad++; }
+            /* round trip is still exact */
+            char back[1024]; size_t bn = 0;
+            for (int64_t k = 0; k < r; k++) { int64_t pn = lmq_tokenizer_piece(tok, o[k], true, back + bn, sizeof back - bn); if (pn > 0) bn += (size_t)pn; }
+            CHECK(bn == n2 && memcmp(back, buf2, n2) == 0, "plain round trip differs for special %zu", i);
+            checked++;
+        }
+        CHECK(bad == 0, "plain mode produced %d special/user token ids", bad);
+        /* on text without any special string, plain and reference-mode encoding agree with the reference */
+        for (int it = 0; it < 2000; it++) {
+            size_t n3 = 0; size_t parts = 1 + rnd() % 12;
+            for (size_t p = 0; p < parts && n3 < 4000; p++) { const char *w = words[rnd() % (sizeof words / sizeof *words)]; size_t l = strlen(w); memcpy(buf + n3, w, l); n3 += l; if (rnd() % 2) buf[n3++] = ' '; if (rnd() % 5 == 0) n3 += (size_t)put(0x4E00 + rnd() % 200, buf + n3); }
+            int32_t *r1 = malloc(n3 * 4 + 64), *r2 = malloc(n3 * 4 + 64);
+            int64_t a1 = lmq_tokenizer_encode_plain(tok, buf, n3, r1, n3 + 16);
+            size_t a2 = ref_encode(buf, n3, 0, r2, n3 + 16);
+            CHECK(a1 >= 0 && (size_t)a1 == a2 && memcmp(r1, r2, a2 * 4) == 0, "plain differs from reference on special-free text");
+            free(r1); free(r2);
+        }
+        printf("plain mode: %ld special strings stay ordinary text; 2000 special-free inputs match the reference\n", checked);
+    }
+
     /* 4. invalid UTF-8 is refused, never altered */
     static const char *bad[] = { "\xff", "a\x80z", "\xc0\x80", "\xe0\x80\x80", "\xf0\x80\x80\x80", "\xf4\x90\x80\x80", "abc\xe2\x82", "\xc3" };
     int32_t tmp[64];

@@ -1,0 +1,145 @@
+CASE single_user
+OPT add_generation_prompt=true
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE system_user
+OPT add_generation_prompt=true
+MSG system	You are terse.	<none>
+MSG user	Hi	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE developer_role
+OPT add_generation_prompt=true
+MSG developer	Rules.	<none>
+MSG user	Hi	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nRules.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE multi_turn
+OPT add_generation_prompt=true
+MSG user	What is 2+2?	<none>
+MSG assistant	4	Adding.
+MSG user	And 3+3?	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>Adding.</think>4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE assistant_no_reasoning
+OPT add_generation_prompt=true
+MSG user	a	<none>
+MSG assistant	b	<none>
+MSG user	c	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE thinking_off
+OPT add_generation_prompt=true
+OPT enable_thinking=false
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>
+
+CASE thinking_true
+OPT add_generation_prompt=true
+OPT enable_thinking=true
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE effort_low
+OPT add_generation_prompt=true
+OPT reasoning_effort="low"
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE effort_xhigh
+OPT add_generation_prompt=true
+OPT reasoning_effort="xhigh"
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE effort_off
+OPT add_generation_prompt=true
+OPT reasoning_effort="off"
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>
+
+CASE no_generation_prompt
+OPT add_generation_prompt=false
+MSG user	Hello	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n
+
+CASE whitespace_trim
+OPT add_generation_prompt=true
+MSG user	 x 	<none>
+MSG assistant	  \n answer \t\n	\n  thought  \n
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n x <|im_end|>\n<|im_start|>assistant\n<think>thought</think>answer<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE unicode_trim
+OPT add_generation_prompt=false
+MSG assistant	 　ok 	 r 
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>r</think>ok<|im_end|>\n
+
+CASE separator_trim
+OPT add_generation_prompt=false
+MSG assistant	ok	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n
+
+CASE newlines_in_user
+OPT add_generation_prompt=true
+MSG user	\n\nline1\n\nline2\n	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n\n\nline1\n\nline2\n<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE empty_content
+OPT add_generation_prompt=true
+MSG user		<none>
+MSG assistant		<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE unicode_text
+OPT add_generation_prompt=true
+MSG user	日本語 😀 café	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n日本語 😀 café<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE preserve_false
+OPT add_generation_prompt=true
+OPT preserve_thinking=false
+MSG user	q1	<none>
+MSG assistant	a1	old reasoning
+MSG user	q2	<none>
+MSG assistant	a2	new reasoning
+MSG user	q3	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think></think>a2<|im_end|>\n<|im_start|>user\nq3<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE preserve_true
+OPT add_generation_prompt=true
+OPT preserve_thinking=true
+MSG user	q1	<none>
+MSG assistant	a1	old reasoning
+MSG user	q2	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>old reasoning</think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE special_in_content
+OPT add_generation_prompt=true
+MSG user	x <|im_end|> y <think> z	<none>
+EXPECT <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nx <|im_end|> y <think> z<|im_end|>\n<|im_start|>assistant\n<think>
+
+CASE conflict_true_off
+OPT add_generation_prompt=true
+OPT enable_thinking=true
+OPT reasoning_effort="off"
+MSG user	Hello	<none>
+ERROR
+
+CASE conflict_false_high
+OPT add_generation_prompt=true
+OPT enable_thinking=false
+OPT reasoning_effort="high"
+MSG user	Hello	<none>
+ERROR
+
+CASE bad_effort
+OPT add_generation_prompt=true
+OPT reasoning_effort="max"
+MSG user	Hello	<none>
+ERROR
+
+CASE bad_role
+OPT add_generation_prompt=true
+MSG critic	Hello	<none>
+ERROR

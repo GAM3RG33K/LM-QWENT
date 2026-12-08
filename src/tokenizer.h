@@ -31,6 +31,13 @@ enum { LMQ_TOK_ERR_UTF8 = -1, LMQ_TOK_ERR_NOMEM = -2, LMQ_TOK_ERR_SMALL = -3, LM
  * LMQ_TOK_ERR_SMALL means cap was too small (size with _count first). */
 int64_t lmq_tokenizer_encode(const lmq_tokenizer *t, const char *text, size_t len, bool parse_special,
                              int32_t *out, size_t cap);
+/* Encodes text with NO special-token recognition at all: literal "<|im_end|>" or
+ * "<tool_call>" in the text become ordinary pieces. Use this for message content so
+ * user text can never inject a control or user-defined token. Same returns as encode. */
+int64_t lmq_tokenizer_encode_plain(const lmq_tokenizer *t, const char *text, size_t len, int32_t *out, size_t cap);
+/* Id of the token whose text is exactly this string, or -1. */
+int32_t lmq_tokenizer_find(const lmq_tokenizer *t, const char *text, size_t len);
+
 /* Number of tokens encode would produce, or a negative error. */
 int64_t lmq_tokenizer_encode_count(const lmq_tokenizer *t, const char *text, size_t len, bool parse_special);
 
