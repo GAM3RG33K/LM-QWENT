@@ -2,6 +2,7 @@
 #define LMQ_MTL_OPS_H
 
 #include "attn.h"
+#include "moe.h"
 #include "gdn.h"
 #include "mtl.h"
 #include "qwen4_ops.h"
@@ -24,5 +25,19 @@ bool lmq_mtl_enc_gdn(lmq_mtl_cmd *c, const lmq_gdn *g, float *state, const float
  * The cache must have been created with lmq_attn_cache_opts.gpu. Indexer keys are kept up to date. */
 size_t lmq_mtl_attn_scratch_floats(const lmq_attn *a);
 bool lmq_mtl_enc_attn(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const uint32_t rp[3], const float *x, float *out, float *scratch);
+
+/* MoE in two steps. The router runs with the dense half of the layer; the host reads the logits, selects the experts
+ * (lmq_qwen4_route) and makes their slices resident. The expert step then runs gate/up/down of the selected experts
+ * from the cache slab (one expert slice per slot) plus the shared expert, and adds the combined output into the
+ * streams with the hyper-connection weights. */
+typedef struct {
+    uint32_t type_gate, type_up, type_down;   /* codecs of the three expert stacks of this layer */
+    const void *slab;                         /* GPU memory holding the slots */
+    uint64_t slot_bytes;
+} lmq_mtl_moe_slab;
+size_t lmq_mtl_moe_scratch_floats(const lmq_moe *m);
+bool lmq_mtl_enc_moe_router(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *logits);
+/* ids: int32 [3][n_used] slot indices (gate, up, down), wts: n_used routing weights (both GPU memory). */
+bool lmq_mtl_enc_moe_experts(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *slab, const int32_t *ids, const float *wts, const float *x, float *streams, const float *inject, uint32_t hc, float *scratch);
 
 #endif

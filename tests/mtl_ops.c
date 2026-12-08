@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "gdn.h"
+#include "moe.h"
+#include "routing.h"
 #include "linear.h"
 #include "mtl.h"
 #include "mtl_ops.h"
@@ -88,11 +90,55 @@ static void test_attn(void) {
     }
 }
 
+static void test_moe(void) {
+    const uint32_t E = 128, NE = 24, U = 4, FF = 64, SFF = 48, HC = 4, SLOTS = 40; const size_t slot_floats = (size_t)FF * E;     /* gate/up/down slices all hold FF*E floats */
+    float *router = galloc((size_t)NE * E, 1.0), *sgi = galloc(E, 1.0);
+    float *experts[3]; for (int k = 0; k < 3; k++) experts[k] = galloc((size_t)NE * slot_floats, 0.4);
+    lmq_weight shg = W(SFF, E, 0.4), shu = W(SFF, E, 0.4), shd = W(E, SFF, 0.4);
+    float *slab = lmq_mtl_alloc((size_t)SLOTS * slot_floats * 4);
+    /* CPU side fetch: straight from the stacks */
+    typedef struct { float *e[3]; } cpuctx; cpuctx cx = { { experts[0], experts[1], experts[2] } };
+    lmq_moe m = { E, NE, U, FF, SFF, { 0, NE, E, (const uint8_t *)router }, { 0, 1, E, (const uint8_t *)sgi }, shg, shu, shd, NULL, NULL, NULL, NULL, NULL, NULL };
+    /* CPU fetch callback */
+    extern bool lmq_test_fetch(void *ctx, int which, uint32_t e, lmq_weight *o);
+    m.fetch = lmq_test_fetch; m.fetch_ctx = &cx;
+    float *x = lmq_mtl_alloc(E * 4), *logits = lmq_mtl_alloc(NE * 4), *streams = galloc((size_t)E * HC, 1.5), *inject = galloc(HC, 1.0), *wts = lmq_mtl_alloc(U * 4); int32_t *ids = lmq_mtl_alloc(3 * U * 4);
+    float *scratch = lmq_mtl_alloc(lmq_mtl_moe_scratch_floats(&m) * 4); float cs[512];
+    double worst = 0;
+    for (int tok = 0; tok < 6; tok++) {
+        for (uint32_t i = 0; i < E; i++) x[i] = (float)(urand() * 1.2);
+        float cout[128]; uint32_t sel[8]; float swt[8];
+        CHECK(lmq_moe_forward(&m, x, cout, sel, swt), "cpu moe failed");
+        memcpy(cs, streams, sizeof cs); lmq_hc_combine(cs, cout, inject, E, HC);
+        lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_moe_router(c, &m, x, logits), "router encode"); CHECK(lmq_mtl_commit(c, true), "router run");
+        size_t rid[8]; float rw[8]; CHECK(lmq_qwen4_route(logits, NE, U, 1.0f, rid, rw), "route");
+        for (uint32_t i = 0; i < U; i++) CHECK(rid[i] == sel[i], "router picked a different expert (%zu vs %u)", rid[i], sel[i]);
+        for (uint32_t i = 0; i < U; i++) for (int k = 0; k < 3; k++) {       /* load expert slices into slots (shuffled) */
+            const uint32_t slot = (uint32_t)((i * 3 + k) * 7 + tok) % SLOTS; ids[k * U + i] = (int32_t)slot;
+            memcpy(slab + (size_t)slot * slot_floats, experts[k] + (size_t)rid[i] * slot_floats, slot_floats * 4); }
+        for (uint32_t i = 0; i < U; i++) wts[i] = rw[i];
+        /* slots must be distinct per call */
+        lmq_mtl_moe_slab sl = { 0, 0, 0, slab, slot_floats * 4 };
+        c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_moe_experts(c, &m, &sl, ids, wts, x, streams, inject, HC, scratch), "experts encode"); CHECK(lmq_mtl_commit(c, true), "experts run");
+        double e = normwise(streams, cs, (size_t)E * HC); if (e > worst) worst = e;
+        memcpy(streams, cs, sizeof cs);                                      /* continue from the CPU streams so errors do not compound */
+    }
+    printf("moe layer: 6 tokens, 4 of 24 experts + shared expert, streams after combine worst %.1e\n", worst);
+    CHECK(worst < 1e-4, "moe differs");
+}
+
+static bool test_fetch_impl(void *ctx, int which, uint32_t e, lmq_weight *o) {
+    float **ex = ((float **)ctx); const size_t slot = (size_t)64 * 128;
+    *o = which == LMQ_EXPERT_DOWN ? (lmq_weight){ 0, 128, 64, (const uint8_t *)(ex[which] + (size_t)e * slot) } : (lmq_weight){ 0, 64, 128, (const uint8_t *)(ex[which] + (size_t)e * slot) };
+    return true;
+}
+bool lmq_test_fetch(void *ctx, int which, uint32_t e, lmq_weight *o) { return test_fetch_impl(ctx, which, e, o); }
+
 int main(void) {
     if (!lmq_mtl_available()) { printf("no Metal\n"); return 1; }
     lmq_set_exact_dot(true); lmq_set_qdot(false);
     lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
-    test_hc(); test_gdn(); test_attn();
+    test_hc(); test_gdn(); test_attn(); test_moe();
     printf(fails ? "FAILED\n" : "passed\n");
     return fails != 0;
 }

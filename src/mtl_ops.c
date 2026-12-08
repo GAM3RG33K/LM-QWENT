@@ -85,3 +85,34 @@ bool lmq_mtl_enc_attn(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, 
       if (!lmq_mtl_enc(c, "lmq_attn_decode", &p, sizeof p, b, 5, H, 1, 1, 256, 1, 1)) return false; }
     return lmq_mtl_enc_mv(c, a->wo.type, a->wo.data, a->wo.rows, a->wo.cols, att, out);
 }
+
+size_t lmq_mtl_moe_scratch_floats(const lmq_moe *m) {
+    const size_t ff = m->ff > m->shared_ff ? m->ff : m->shared_ff;
+    return (size_t)m->n_used * ff * 3 + (size_t)m->n_used * m->n_embd + 2 * ff + m->n_embd + 16;
+}
+
+bool lmq_mtl_enc_moe_router(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *logits) {
+    return lmq_mtl_enc_mv(c, m->router.type, m->router.data, m->router.rows, m->router.cols, x, logits);
+}
+
+bool lmq_mtl_enc_moe_experts(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *sl, const int32_t *ids, const float *wts, const float *x, float *streams, const float *inject, uint32_t hc, float *scratch) {
+    const uint32_t E = m->n_embd, U = m->n_used, ff = m->ff, sff = m->shared_ff;
+    const size_t big = ff > sff ? ff : sff;
+    float *G = scratch, *Up = G + (size_t)U * ff, *Hh = Up + (size_t)U * ff, *Y = Hh + (size_t)U * ff, *sg = Y + (size_t)U * E, *su = sg + big, *ysh = su + big, *gate = ysh + E;
+    if (!lmq_mtl_enc_mv_id(c, sl->type_gate, sl->slab, sl->slot_bytes, ff, E, ids, U, x, 0, G) || !lmq_mtl_enc_mv_id(c, sl->type_up, sl->slab, sl->slot_bytes, ff, E, ids + U, U, x, 0, Up)) return false;
+    { uint32_t n = U * ff; lmq_mtl_arg b[3] = { ARG(G, n), ARG(Up, n), ARG(Hh, n) };
+      if (!lmq_mtl_enc(c, "lmq_swiglu", &n, sizeof n, b, 3, (n + 127) / 128, 1, 1, 128, 1, 1)) return false; }
+    if (!lmq_mtl_enc_mv_id(c, sl->type_down, sl->slab, sl->slot_bytes, E, ff, ids + 2 * U, U, Hh, ff, Y)) return false;
+    const int shared = m->shared_gate_in.data != NULL;
+    if (shared) {
+        if (!lmq_mtl_enc_mv(c, m->shared_gate.type, m->shared_gate.data, m->shared_gate.rows, m->shared_gate.cols, x, sg) ||
+            !lmq_mtl_enc_mv(c, m->shared_up.type, m->shared_up.data, m->shared_up.rows, m->shared_up.cols, x, su) ||
+            !lmq_mtl_enc_mv(c, m->shared_gate_in.type, m->shared_gate_in.data, m->shared_gate_in.rows, m->shared_gate_in.cols, x, gate)) return false;
+        { uint32_t n = sff; lmq_mtl_arg b[3] = { ARG(sg, n), ARG(su, n), ARG(sg, n) };
+          if (!lmq_mtl_enc(c, "lmq_swiglu", &n, sizeof n, b, 3, (n + 127) / 128, 1, 1, 128, 1, 1)) return false; }
+        if (!lmq_mtl_enc_mv(c, m->shared_down.type, m->shared_down.data, m->shared_down.rows, m->shared_down.cols, sg, ysh)) return false;
+    }
+    struct { uint32_t E, hc, U, has_shared; } p = { E, hc, U, (uint32_t)shared };
+    lmq_mtl_arg b[7] = { ARG(Y, (size_t)U * E), ARG(wts, U), ARG(ysh, E), ARG(gate, 1), ARG(streams, (size_t)E * hc), ARG(inject, hc) };
+    return lmq_mtl_enc(c, "lmq_moe_combine", &p, sizeof p, b, 6, (E + 127) / 128, 1, 1, 128, 1, 1);
+}

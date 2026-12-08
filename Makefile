@@ -224,8 +224,8 @@ $(BUILD)/test-mtl: tests/mtl.c src/mtl.m src/mtl.h src/metal_src.h src/gguf.c sr
 test-mtl: $(BUILD)/test-mtl
 	$(BUILD)/test-mtl $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 
-$(BUILD)/test-mtl-ops: tests/mtl_ops.c src/mtl_ops.c src/mtl_ops.h src/mtl.m src/mtl.h src/metal_src.h src/qwen4_ops.c src/gdn.c src/attn.c src/kv.c src/budget.c src/debug.c src/gguf.c src/iquant.c src/linear.c src/qdot.c | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/mtl_ops.c src/mtl_ops.c src/mtl.m src/attn.c src/kv.c src/budget.c src/qwen4_ops.c src/gdn.c src/debug.c src/gguf.c src/iquant.c src/linear.c src/qdot.c -framework Foundation -framework Metal -lm -o $@
+$(BUILD)/test-mtl-ops: tests/mtl_ops.c src/mtl_ops.c src/mtl_ops.h src/mtl.m src/mtl.h src/metal_src.h src/qwen4_ops.c src/gdn.c src/moe.c src/routing.c src/attn.c src/kv.c src/budget.c src/debug.c src/gguf.c src/iquant.c src/linear.c src/qdot.c | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/mtl_ops.c src/mtl_ops.c src/mtl.m src/moe.c src/routing.c src/attn.c src/kv.c src/budget.c src/qwen4_ops.c src/gdn.c src/debug.c src/gguf.c src/iquant.c src/linear.c src/qdot.c -framework Foundation -framework Metal -lm -o $@
 
 .PHONY: test-mtl-ops
 test-mtl-ops: $(BUILD)/test-mtl-ops
