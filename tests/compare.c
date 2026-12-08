@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
     lmq_model_options mo = { 0, 0, use_gpu != 0, false, 0, false };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open failed: %s\n", msg); return 2; }
-    lmq_chat_msg um = { "user", prompt, NULL }; lmq_chat_opts o = lmq_chat_default_opts(); if (no_think) o.enable_thinking = 0;
+    lmq_chat_msg um = LMQ_MSG("user", prompt); lmq_chat_opts o = lmq_chat_default_opts(); if (no_think) o.enable_thinking = 0;
     int32_t ids[MAXT]; int64_t T = lmq_chat_render(lmq_model_tokenizer(m), &um, 1, &o, ids, MAXT);
     if (T < 1) { fprintf(stderr, "prompt does not fit %d tokens (error %lld)\n", MAXT, (long long)T); return 2; }
     const uint32_t V = lmq_model_vocab(m);

@@ -141,8 +141,8 @@ int main(int argc, char **argv) {
     if (!prompt || max_tokens < 1) { usage(); return 2; }
 
     lmq_chat_msg msgs[2]; size_t nm = 0;
-    if (system) msgs[nm++] = (lmq_chat_msg){ "system", system, NULL };
-    msgs[nm++] = (lmq_chat_msg){ "user", prompt, NULL };
+    if (system) msgs[nm++] = LMQ_MSG("system", system);
+    msgs[nm++] = LMQ_MSG("user", prompt);
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; if (no_think) opts.enable_thinking = 0;
     const lmq_tokenizer *tok = lmq_model_tokenizer(m);

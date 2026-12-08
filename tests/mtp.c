@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     char msg[400]; lmq_model_options mo = { 0, 0, gpu != 0, compat != 0, 0, true };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg); if (!m) { fprintf(stderr, "open: %s\n", msg); return 1; }
     const uint32_t V = lmq_model_vocab(m), full = lmq_model_layers(m), HD = 8192;
-    int32_t ids[256]; lmq_chat_msg um = { "user", prompt, NULL }; lmq_chat_opts co = lmq_chat_default_opts(); co.enable_thinking = 0;
+    int32_t ids[256]; lmq_chat_msg um = LMQ_MSG("user", prompt); lmq_chat_opts co = lmq_chat_default_opts(); co.enable_thinking = 0;
     int64_t T = lmq_chat_render(lmq_model_tokenizer(m), &um, 1, &co, ids, 256); if (T < 1) return 2;
     float *logits = malloc((size_t)V * 4), *dl = malloc((size_t)V * 4), *h = malloc(HD * 4), *h2 = malloc(HD * 4);
     lmq_session *s = lmq_session_new(m);

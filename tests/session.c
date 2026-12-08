@@ -207,7 +207,7 @@ int main(int argc, char **argv) {
     {   /* the tokenizer only needs the metadata; open the model once here to render and read V */
         lmq_model *m0 = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
         if (!m0) { fprintf(stderr, "open failed: %s\n", msg); return 2; }
-        lmq_chat_msg um = { "user", prompt, NULL }; lmq_chat_opts co = lmq_chat_default_opts(); if (no_think) co.enable_thinking = 0;
+        lmq_chat_msg um = LMQ_MSG("user", prompt); lmq_chat_opts co = lmq_chat_default_opts(); if (no_think) co.enable_thinking = 0;
         int64_t r = lmq_chat_render(lmq_model_tokenizer(m0), &um, 1, &co, ids, 150);
         if (r < 1) { fprintf(stderr, "prompt does not fit 150 tokens (error %lld)\n", (long long)r); return 2; }
         T = (int)r; V = lmq_model_vocab(m0);

@@ -102,7 +102,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/json.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
@@ -113,7 +113,7 @@ test-model: $(BUILD)/test-model
 # Chat template renderer vs fixtures rendered by the checkpoint's own Jinja template, and
 # token ids vs the llama.cpp tokenizer. Same variables as test-tokenizer.
 $(BUILD)/test-chat: tests/chat.c src/chat.c src/chat.h src/tokenizer.c src/gguf.c tests/fixtures/chat_cases.txt | $(BUILD)
-	$(CC) $(CFLAGS) -Wno-visibility -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/chat.c src/chat.c src/gguf.c src/tokenizer.c \
+	$(CC) $(CFLAGS) -Wno-visibility -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/chat.c src/chat.c src/json.c src/gguf.c src/tokenizer.c \
 		-L$(LLAMA_LIB) -lllama -Wl,-rpath,$(LLAMA_LIB) -o $@
 
 .PHONY: test-chat

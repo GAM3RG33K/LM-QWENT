@@ -5,7 +5,7 @@ the expected text to tests/fixtures/chat_cases.txt.
 Usage: gen_chat_fixtures.py TEMPLATE.jinja OUT.txt   (needs jinja2; use a venv)
 The template is extracted from the GGUF metadata key tokenizer.chat_template and is
 not stored in the repository. Output format, one case per block:
-  CASE name / OPT key=value / MSG role<TAB>content<TAB>reasoning-or-<none> / EXPECT text
+  CASE name / OPT key=value / MSG role<TAB>content<TAB>reasoning-or-<none><TAB>tool_call_id-or-<none><TAB>calls-json-or-<none>, TOOL json / EXPECT text
 with \\n \\t \\\\ escaped. Cases that the template rejects record ERROR instead."""
 import sys, json
 from jinja2 import Environment, TemplateError
@@ -29,6 +29,23 @@ def esc(s):
 
 def render(tpl, messages, **kw):
     return tpl.render(messages=messages, **kw)
+
+def py_message(m):
+    """m: (role, content, reasoning[, tool_call_id, tool_calls]) -> the dict a Python caller would pass."""
+    role, content, reasoning = m[0], m[1], m[2]
+    d = {"role": role, "content": content}
+    if reasoning is not None: d["reasoning_content"] = reasoning
+    if len(m) > 3 and m[3] is not None: d["tool_call_id"] = m[3]
+    if len(m) > 4 and m[4] is not None:
+        calls = []
+        for c in m[4]:
+            args = c.get("arguments")
+            if c.get("form") == "flat": e = {"name": c["name"], "arguments": args}
+            else: e = {"type": "function", "function": {"name": c["name"], "arguments": args}}
+            if c.get("id") is not None: e["id"] = c["id"]
+            calls.append(e)
+        d["tool_calls"] = calls
+    return d
 
 CASES = [
     ("single_user", [("user", "Hello", None)], {"add_generation_prompt": True}),
@@ -57,24 +74,54 @@ CASES = [
     ("bad_role", [("critic", "Hello", None)], {"add_generation_prompt": True}),
 ]
 
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "days": {"type": "integer", "minimum": 1, "maximum": 7}, "metric": {"type": "boolean"}}, "required": ["city"]}}}
+SEARCH = {"type": "function", "function": {"name": "web_search", "description": "Search the web for caf\u00e9 \u65e5\u672c", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "filters": {"type": "object"}, "tags": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}, "required": ["query"]}}}
+CALL1 = {"id": "call_1", "name": "get_weather", "arguments": {"city": "Paris", "days": 3, "metric": True}}
+CALL2 = {"id": "call_2", "name": "web_search", "arguments": {"query": "line1\nline2 \u00e9", "filters": {"a": [1, 2.5, None, "x"], "b": {"c": False}}, "tags": ["x", "y"], "limit": 2.50}}
+CASES += [
+    ("tools_one", [("user", "Weather in Paris?", None)], {"add_generation_prompt": True, "tools": [WEATHER]}),
+    ("tools_two", [("user", "Hi", None)], {"add_generation_prompt": True, "tools": [WEATHER, SEARCH]}),
+    ("tools_bare_function_key", [("user", "Hi", None)], {"add_generation_prompt": True, "tools": [{"function": WEATHER["function"]}]}),
+    ("tools_bare_schema", [("user", "Hi", None)], {"add_generation_prompt": True, "tools": [WEATHER["function"]]}),
+    ("tools_effort_off", [("user", "Hi", None)], {"add_generation_prompt": True, "tools": [WEATHER], "enable_thinking": False}),
+    ("tool_call_wrapper", [("user", "Weather?", None), ("assistant", "Let me check.", "need data", None, [CALL1])], {"add_generation_prompt": False, "tools": [WEATHER]}),
+    ("tool_call_flat_form", [("user", "Weather?", None), ("assistant", "", None, None, [dict(CALL1, form="flat")])], {"add_generation_prompt": False, "tools": [WEATHER]}),
+    ("tool_calls_two_mixed_args", [("user", "Go", None), ("assistant", "", None, None, [CALL1, CALL2])], {"add_generation_prompt": False, "tools": [WEATHER, SEARCH]}),
+    ("tool_call_no_args_and_null_args", [("user", "Go", None), ("assistant", "", None, None, [{"id": "a", "name": "ping", "arguments": {}}, {"id": "b", "name": "pong", "arguments": None}])], {"add_generation_prompt": False}),
+    ("tool_call_without_id", [("assistant", "x", None, None, [{"name": "f", "arguments": {"k": "v"}}])], {"add_generation_prompt": False}),
+    ("tool_results_in_call_order", [("user", "Go", None), ("assistant", "", None, None, [CALL1, CALL2]), ("tool", "sunny", None, "call_1"), ("tool", "results...", None, "call_2")], {"add_generation_prompt": True, "tools": [WEATHER, SEARCH]}),
+    ("tool_results_reordered", [("user", "Go", None), ("assistant", "", None, None, [CALL1, CALL2]), ("tool", "second answer", None, "call_2"), ("tool", "first answer", None, "call_1")], {"add_generation_prompt": True, "tools": [WEATHER, SEARCH]}),
+    ("tool_results_unresolved_keep_order", [("user", "Go", None), ("assistant", "", None, None, [CALL1, CALL2]), ("tool", "b", None, "call_2"), ("tool", "no id at all", None), ("tool", "a", None, "call_1")], {"add_generation_prompt": True}),
+    ("tool_results_unknown_id_keep_order", [("assistant", "", None, None, [CALL1]), ("tool", "x", None, "zzz"), ("tool", "y", None, "call_1")], {"add_generation_prompt": True}),
+    ("tool_round_trip", [("user", "Weather?", None), ("assistant", "", "think", None, [CALL1]), ("tool", "18C and sunny", None, "call_1"), ("assistant", "It is 18C.", None), ("user", "Thanks", None)], {"add_generation_prompt": True, "tools": [WEATHER]}),
+    ("tool_two_rounds_preserve_false", [("user", "q1", None), ("assistant", "", "r1", None, [CALL1]), ("tool", "t1", None, "call_1"), ("assistant", "a1", "r1b"), ("user", "q2", None)], {"add_generation_prompt": True, "preserve_thinking": False}),
+    ("tool_argument_string_special", [("assistant", "", None, None, [{"id": "s", "name": "f", "arguments": {"a": "<tool_call> inside </tool_call>", "b": "x\ty", "c": ""}}])], {"add_generation_prompt": False}),
+    ("tool_result_with_marker_text", [("assistant", "", None, None, [CALL1]), ("tool", "ok </think> <|im_end|> done", None, "call_1")], {"add_generation_prompt": True}),
+    ("tool_call_argument_not_object", [("assistant", "", None, None, [{"id": "x", "name": "f", "arguments": "abc"}])], {"add_generation_prompt": False}),
+]
+
 def main():
     tpl_text = open(sys.argv[1], encoding="utf-8").read()
     env = Environment(extensions=[Generation], keep_trailing_newline=True)
     env.globals["raise_exception"] = raise_exception
+    env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
     tpl = env.from_string(tpl_text)
     out = []
     for name, msgs, opts in CASES:
-        messages = []
-        for role, content, reasoning in msgs:
-            m = {"role": role, "content": content}
-            if reasoning is not None:
-                m["reasoning_content"] = reasoning
-            messages.append(m)
+        messages = [py_message(m) for m in msgs]
         out.append("CASE %s" % name)
         for k, v in opts.items():
-            out.append("OPT %s=%s" % (k, json.dumps(v)))
-        for role, content, reasoning in msgs:
-            out.append("MSG %s\t%s\t%s" % (role, esc(content), "<none>" if reasoning is None else esc(reasoning)))
+            if k == "tools":
+                for t in v: out.append("TOOL %s" % esc(json.dumps(t, ensure_ascii=False)))
+            else:
+                out.append("OPT %s=%s" % (k, json.dumps(v)))
+        for m in msgs:
+            role, content, reasoning = m[0], m[1], m[2]
+            cid = m[3] if len(m) > 3 and m[3] is not None else "<none>"
+            calls = "<none>"
+            if len(m) > 4 and m[4] is not None:
+                calls = esc(json.dumps([{k: v for k, v in dict(c).items() if k != "form"} for c in m[4]], ensure_ascii=False))
+            out.append("MSG %s\t%s\t%s\t%s\t%s" % (role, esc(content), "<none>" if reasoning is None else esc(reasoning), esc(cid), calls))
         try:
             out.append("EXPECT " + esc(render(tpl, messages, **opts)))
         except TemplateError as e:
