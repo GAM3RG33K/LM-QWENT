@@ -46,6 +46,27 @@ int main(void) {
     CHECK(lmq_ecache_get(c, 7, fd, 512, 100) != NULL, "cache unusable after a failed read");
     { const uint8_t *p = lmq_ecache_get(c, 6, fd, 4000, 96); CHECK(p && memcmp(p, data + 4000, 96) == 0, "tail read wrong"); }
 
+    /* parallel prefetch: contents right, hits afterwards, failures leave the key unmapped */
+    {
+        lmq_budget pl; lmq_budget_init(&pl, 0); lmq_ecache *pc = lmq_ecache_new(&pl, 8 * SLOT, SLOT, 100);
+        uint32_t keys[5] = { 10, 11, 12, 13, 14 }; int fds[5]; uint64_t offs[5]; uint32_t nb[5];
+        for (int i = 0; i < 5; i++) { fds[i] = fd; offs[i] = (uint64_t)i * 256 + 17; nb[i] = 200; }
+        CHECK(lmq_ecache_prefetch(pc, 5, keys, fds, offs, nb), "prefetch failed");
+        lmq_ecache_stats ps = lmq_ecache_stats_get(pc);
+        CHECK(ps.misses == 5 && ps.used == 5 && ps.hits == 0, "prefetch stats: %llu misses %u used", (unsigned long long)ps.misses, ps.used);
+        for (int i = 0; i < 5; i++) { const uint8_t *p = lmq_ecache_get(pc, keys[i], fd, offs[i], 200); CHECK(p && memcmp(p, data + offs[i], 200) == 0, "prefetched bytes wrong for %d", i); }
+        ps = lmq_ecache_stats_get(pc);
+        CHECK(ps.hits == 5 && ps.misses == 5, "gets after prefetch were not hits (%llu hits)", (unsigned long long)ps.hits);
+        offs[2] = 4090;                                   /* short read: this key must end up unmapped, the others stay */
+        uint32_t k2[3] = { 20, 21, 22 }; int f2[3] = { fd, fd, fd }; uint64_t o2[3] = { 0, 4090, 256 }; uint32_t n2[3] = { 100, 200, 100 };
+        CHECK(!lmq_ecache_prefetch(pc, 3, k2, f2, o2, n2), "short read accepted by prefetch");
+        ps = lmq_ecache_stats_get(pc);
+        CHECK(ps.used <= ps.slots, "used exceeds slots after failed prefetch");
+        { uint64_t m0 = ps.misses; const uint8_t *p = lmq_ecache_get(pc, 20, fd, 0, 100); CHECK(p && memcmp(p, data, 100) == 0 && lmq_ecache_stats_get(pc).misses == m0, "good key from a failed batch not cached"); }
+        { uint64_t m0 = lmq_ecache_stats_get(pc).misses; lmq_ecache_get(pc, 21, fd, 4090, 6); CHECK(lmq_ecache_stats_get(pc).misses == m0 + 1, "failed key was left mapped"); }
+        lmq_ecache_free(pc);
+    }
+
     /* ledger limits */
     lmq_budget small; lmq_budget_init(&small, 7999999000ull);  /* only 1000 usable bytes */
     CHECK(lmq_ecache_new(&small, 5 * SLOT, SLOT, 10) == NULL && small.reserved_bytes == 0, "cache created beyond the ledger");

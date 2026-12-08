@@ -8,12 +8,15 @@
 
 #include "gguf.h"
 #include "iquant.h"
+#include "qdot.h"
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
-static bool g_exact_dot;
+static bool g_exact_dot, g_qdot;
+void lmq_set_qdot(bool on) { g_qdot = on; }
+bool lmq_qdot_enabled(void) { return g_qdot; }
 void lmq_set_exact_dot(bool on) { g_exact_dot = on; }
 
 /* dot(row, x): by default float32 NEON accumulation in blocks of 256 (4 vector accumulators), each block
@@ -43,6 +46,43 @@ static inline double dot_row(const float *a, const float *b, uint64_t n) {
     return acc;
 }
 
+/* Direct dots for float-format rows (no dequantization buffer). Same block-of-256 float32 accumulation as dot_row. */
+static inline double dot_direct(uint32_t type, const uint8_t *row, const float *x, uint64_t n) {
+#if defined(__ARM_NEON)
+    double total = 0; uint64_t i = 0;
+    while (i + 8 <= n) {
+        float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
+        uint64_t end = i + 256 < n ? i + 256 : n; end = i + ((end - i) & ~7ull);
+        for (; i < end; i += 8) {
+            float32x4_t a0, a1;
+            if (type == 0) { a0 = vld1q_f32((const float *)row + i); a1 = vld1q_f32((const float *)row + i + 4); }
+            else if (type == 1) { float16x8_t h = vld1q_f16((const __fp16 *)row + i); a0 = vcvt_f32_f16(vget_low_f16(h)); a1 = vcvt_high_f32_f16(h); }
+            else { uint16x8_t b = vld1q_u16((const uint16_t *)row + i); a0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16)); a1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b), 16)); }
+            s0 = vfmaq_f32(s0, a0, vld1q_f32(x + i));
+            s1 = vfmaq_f32(s1, a1, vld1q_f32(x + i + 4));
+        }
+        total += (double)vaddvq_f32(vaddq_f32(s0, s1));
+    }
+    for (; i < n; i++) {
+        float a;
+        if (type == 0) memcpy(&a, row + 4 * i, 4);
+        else if (type == 1) { _Float16 h; memcpy(&h, row + 2 * i, 2); a = (float)h; }
+        else { uint32_t u = (uint32_t)((const uint16_t *)row)[i] << 16; memcpy(&a, &u, 4); }
+        total += (double)a * (double)x[i];
+    }
+    return total;
+#else
+    (void)type; (void)row; (void)x; (void)n; return 0;
+#endif
+}
+static inline bool direct_ok(uint32_t type) {
+#if defined(__ARM_NEON)
+    return !g_exact_dot && (type == 0 || type == 1 || type == 30);
+#else
+    (void)type; return false;
+#endif
+}
+
 /* Rows are independent: each is dequantized and dotted on its own, so splitting
  * them across threads gives bit-identical results to the serial loop. */
 typedef struct {
@@ -57,7 +97,9 @@ static void run_chunk(void *ctx, size_t i) {
     uint64_t r0 = (uint64_t)i * j->chunk, r1 = r0 + j->chunk < w->rows ? r0 + j->chunk : w->rows;
     float *row = malloc(w->cols * sizeof *row);
     if (!row) { j->failed = 1; return; }
+    const bool direct = direct_ok(w->type);
     for (uint64_t r = r0; r < r1; r++) {
+        if (direct) { j->y[r] = (float)dot_direct(w->type, w->data + r * j->rb, j->x, w->cols); continue; }
         if (!lmq_dequant_row(w->type, w->data + r * j->rb, j->rb, row, w->cols)) { j->failed = 1; break; }
         j->y[r] = (float)dot_row(row, j->x, w->cols);
     }
@@ -70,7 +112,9 @@ static void run_mchunk(void *ctx, size_t i) {
     uint64_t r0 = (uint64_t)i * j->chunk, r1 = r0 + j->chunk < w->rows ? r0 + j->chunk : w->rows;
     float *row = malloc(w->cols * sizeof *row);
     if (!row) { j->failed = 1; return; }
+    const bool direct = direct_ok(w->type);
     for (uint64_t r = r0; r < r1; r++) {
+        if (direct) { for (size_t t = 0; t < j->n; t++) j->y[t * w->rows + r] = (float)dot_direct(w->type, w->data + r * j->rb, j->x + t * w->cols, w->cols); continue; }
         if (!lmq_dequant_row(w->type, w->data + r * j->rb, j->rb, row, w->cols)) { j->failed = 1; break; }
         for (size_t t = 0; t < j->n; t++) {
             j->y[t * w->rows + r] = (float)dot_row(row, j->x + t * w->cols, w->cols);
@@ -133,6 +177,7 @@ static bool matvec_exact(const lmq_weight *w, const float *x, float *y) {
     size_t rb = lmq_gguf_row_bytes(w->type, w->cols);
     if (!rb || !w->data) return false;
     if (g_hook && w->rows * w->cols >= (1u << 16) && g_hook(w, x, y)) return true;
+    if (g_qdot && lmq_qdot_supports(w->type) && lmq_qdot_matmat(w, x, 1, y, threads())) return true;
     unsigned nt = threads();
     /* small matrices are not worth the dispatch cost */
     if (nt <= 1 || w->rows * w->cols < (1u << 18)) {
@@ -170,6 +215,7 @@ bool lmq_gather_rows(int fd, const lmq_gguf_tensor *t, const uint32_t *rows, siz
 }
 
 bool lmq_matmat(const lmq_weight *w, const float *X, size_t n, float *Y) {
+    if (g_qdot && lmq_qdot_supports(w->type) && lmq_qdot_matmat(w, X, n, Y, threads())) return true;
     size_t rb = lmq_gguf_row_bytes(w->type, w->cols);
     if (!rb || !w->data || !n) return false;
     float *R = NULL;
@@ -193,10 +239,25 @@ bool lmq_matmat(const lmq_weight *w, const float *X, size_t n, float *Y) {
 }
 
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y) {
+    if (g_qdot && lmq_qdot_supports(w->type) && !g_hook && lmq_qdot_matmat(w, x, 1, y, threads())) return true;   /* quantizes the activation itself */
     if (!g_compat) return matvec_exact(w, x, y);
     bool ok; float *r = ggml_round_activations(w->type, x, (size_t)w->cols, &ok);
     if (!ok) return false;
     bool res = matvec_exact(w, r ? r : x, y);
     free(r);
     return res;
+}
+
+bool lmq_matvec_hook_active(void) { return g_hook != NULL; }
+
+bool lmq_matvec_st(const lmq_weight *w, const float *x, float *y) {
+    if (g_qdot && lmq_qdot_supports(w->type) && lmq_qdot_matmat(w, x, 1, y, 1)) return true;
+    size_t rb = lmq_gguf_row_bytes(w->type, w->cols);
+    if (!rb || !w->data) return false;
+    float *R = NULL;
+    if (g_compat) { bool ok; R = ggml_round_activations(w->type, x, (size_t)w->cols, &ok); if (!ok) return false; if (R) x = R; }
+    job j = { w, x, y, rb, w->rows ? w->rows : 1, 0 };
+    run_chunk(&j, 0);
+    free(R);
+    return !j.failed;
 }

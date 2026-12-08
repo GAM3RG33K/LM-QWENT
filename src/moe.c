@@ -5,9 +5,57 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dispatch/dispatch.h>
+
 #include "routing.h"
 
 static float silu(float v) { return v / (1.0f + expf(-v)); }
+
+/* One task per expert (routed ones and the shared one): fetch pointers are all valid together because the
+ * prefetch made them hits, and each task runs its three matvecs single-threaded. Per-expert results are
+ * identical to the sequential path; they are summed in routing order afterwards. */
+typedef struct {
+    const lmq_moe *m; const float *x; const lmq_weight *w[3 * 64 + 3]; float *ys; float gate; volatile int failed; uint32_t n_tasks;
+} ptask;
+
+static void run_expert(void *ctx, size_t i) {
+    ptask *t = ctx; const lmq_moe *m = t->m;
+    const bool shared = i == m->n_used;
+    const uint32_t ff = shared ? m->shared_ff : m->ff, E = m->n_embd;
+    const lmq_weight *wg = t->w[3 * i], *wu = t->w[3 * i + 1], *wd = t->w[3 * i + 2];
+    float *g = malloc((size_t)ff * 2 * sizeof(float)); float *u = g + ff;
+    if (!g) { t->failed = 1; return; }
+    bool ok = wg->rows == ff && wg->cols == E && wu->rows == ff && wd->rows == E && wd->cols == ff &&
+              lmq_matvec_st(wg, t->x, g) && lmq_matvec_st(wu, t->x, u);
+    if (ok) { for (uint32_t k = 0; k < ff; k++) g[k] = silu(g[k]) * u[k]; ok = lmq_matvec_st(wd, g, t->ys + i * E); }
+    if (ok && shared) ok = lmq_matvec_st(&m->shared_gate_in, t->x, &t->gate);
+    if (!ok) t->failed = 1;
+    free(g);
+}
+
+static bool moe_parallel(const lmq_moe *m, const float *x, float *out, const size_t *ids, const float *wts) {
+    const uint32_t E = m->n_embd, U = m->n_used, T = U + (m->shared_gate_in.data ? 1 : 0);
+    ptask *t = calloc(1, sizeof *t); float *ys = malloc((size_t)T * E * sizeof(float));
+    lmq_weight *ws = malloc((size_t)T * 3 * sizeof(lmq_weight));
+    bool ok = t && ys && ws;
+    for (uint32_t i = 0; ok && i < U; i++)
+        for (int k = 0; k < 3 && ok; k++) { ok = m->fetch(m->fetch_ctx, k, (uint32_t)ids[i], &ws[3 * i + k]); t->w[3 * i + k] = &ws[3 * i + k]; }
+    if (ok && T > U) { ws[3 * U] = m->shared_gate; ws[3 * U + 1] = m->shared_up; ws[3 * U + 2] = m->shared_down; for (int k = 0; k < 3; k++) t->w[3 * U + k] = &ws[3 * U + k];
+        ok = m->shared_gate_in.rows == 1 && m->shared_gate_in.cols == E; }
+    if (ok) {
+        t->m = m; t->x = x; t->ys = ys; t->n_tasks = T;
+        dispatch_apply_f(T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), t, run_expert);
+        ok = !t->failed;
+    }
+    if (ok) {
+        memset(out, 0, E * sizeof *out);
+        for (uint32_t i = 0; i < U; i++) for (uint32_t e = 0; e < E; e++) out[e] += wts[i] * ys[(size_t)i * E + e];
+        LMQ_DBG("ffn_moe_out", out, E);
+        if (T > U) { const float sg = 1.0f / (1.0f + expf(-t->gate)); LMQ_DBG("ffn_shexp", ys + (size_t)U * E, E); for (uint32_t e = 0; e < E; e++) out[e] += ys[(size_t)U * E + e] * sg; }
+    }
+    free(t); free(ys); free(ws);
+    return ok;
+}
 
 bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out, float *weights_out) {
     if (m->n_used == 0 || m->n_used > m->n_expert || m->n_expert > 4096 || m->n_used > 64) return false;
@@ -19,8 +67,17 @@ bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *sel
     if (ok) ok = lmq_matvec(&m->router, x, logits);
     if (ok) LMQ_DBG("ffn_moe_logits", logits, m->n_expert);
     if (ok) ok = lmq_qwen4_route(logits, m->n_expert, m->n_used, 1.0f, ids, wts);
+    if (ok && m->prefetch && !lmq_matvec_hook_active() && m->n_used <= 64 && m->shared_ff && m->ff) {
+        uint32_t pe[64]; for (uint32_t i = 0; i < m->n_used; i++) pe[i] = (uint32_t)ids[i];
+        m->prefetch(m->fetch_ctx, pe, m->n_used);
+        ok = moe_parallel(m, x, out, ids, wts);
+        if (ok) for (uint32_t i = 0; i < m->n_used; i++) { if (selected_out) selected_out[i] = (uint32_t)ids[i]; if (weights_out) weights_out[i] = wts[i]; }
+        free(logits); free(g); free(u); free(y);
+        return ok;
+    }
     if (ok) {
         memset(out, 0, m->n_embd * sizeof *out);
+        if (m->prefetch) { uint32_t pe[64]; for (uint32_t i = 0; i < m->n_used; i++) pe[i] = (uint32_t)ids[i]; m->prefetch(m->fetch_ctx, pe, m->n_used); }
         for (uint32_t i = 0; i < m->n_used && ok; i++) {
             /* each fetched weight is used before the next fetch: the cache may reuse its buffer */
             lmq_weight w;
@@ -77,9 +134,16 @@ bool lmq_moe_forward_batch(const lmq_moe *m, const float *X, size_t n, float *OU
         for (size_t t = 0; ok && t < n; t++) for (size_t k = 0; k < U; k++) { uint32_t e = ids[t * U + k]; list[start[e] + fill[e]++] = (uint32_t)(t * U + k); }
         free(fill);
     }
+    uint32_t next_pf = 0;
     for (uint32_t e = 0; ok && e < m->n_expert; e++) {
         const size_t c = cnt[e];
         if (!c) continue;
+        if (m->prefetch && e >= next_pf) {                   /* load the next group of chosen experts concurrently */
+            uint32_t grp[12]; size_t ng = 0; uint32_t e2 = e;
+            for (; e2 < m->n_expert && ng < 12; e2++) if (cnt[e2]) grp[ng++] = e2;
+            next_pf = e2;
+            m->prefetch(m->fetch_ctx, grp, ng);
+        }
         for (size_t i = 0; i < c; i++) memcpy(xg + i * E, X + (size_t)(list[start[e] + i] / U) * E, E * sizeof(float));
         lmq_weight w;
         ok = m->fetch(m->fetch_ctx, LMQ_EXPERT_GATE, e, &w) && w.rows == m->ff && w.cols == m->n_embd && lmq_matmat(&w, xg, c, g) &&

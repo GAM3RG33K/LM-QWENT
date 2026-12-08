@@ -14,6 +14,9 @@ enum { LMQ_EXPERT_GATE = 0, LMQ_EXPERT_UP = 1, LMQ_EXPERT_DOWN = 2 };
  * the returned bytes only need to stay valid until the next call. */
 typedef bool (*lmq_expert_fetch_fn)(void *ctx, int which, uint32_t expert, lmq_weight *out);
 
+/* Optional: told which experts are about to be fetched (all three matrices of each) so the backing store can load them concurrently. */
+typedef void (*lmq_expert_prefetch_fn)(void *ctx, const uint32_t *experts, size_t n);
+
 typedef struct {
     uint32_t n_embd, n_expert, n_used, ff, shared_ff;
     lmq_weight router;                 /* n_expert rows x n_embd cols */
@@ -22,6 +25,7 @@ typedef struct {
     lmq_weight shared_down;            /* n_embd rows x shared_ff cols */
     lmq_expert_fetch_fn fetch;
     void *fetch_ctx;
+    lmq_expert_prefetch_fn prefetch;   /* may be NULL */
 } lmq_moe;
 
 /* Routed experts (softmax over the selected logits, weights sum to 1) plus the

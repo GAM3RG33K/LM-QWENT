@@ -1,5 +1,6 @@
 #include "ecache.h"
 
+#include <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -82,4 +83,46 @@ const uint8_t *lmq_ecache_get(lmq_ecache *c, uint32_t key, int fd, uint64_t offs
 
 lmq_ecache_stats lmq_ecache_stats_get(const lmq_ecache *c) {
     lmq_ecache_stats s = c->st; s.used = c->used; return s;
+}
+
+typedef struct { uint8_t *dst; int fd; uint64_t off; uint32_t n; volatile int failed; } pjob;
+static void run_p(void *ctx, size_t i) {
+    pjob *j = (pjob *)ctx + i;
+    uint32_t got = 0;
+    while (got < j->n) {
+        ssize_t k = pread(j->fd, j->dst + got, j->n - got, (off_t)(j->off + got));
+        if (k <= 0) { j->failed = 1; return; }
+        got += (uint32_t)k;
+    }
+}
+
+bool lmq_ecache_prefetch(lmq_ecache *c, size_t n, const uint32_t *keys, const int *fds, const uint64_t *offsets, const uint32_t *nbytes) {
+    if (n > c->n_slots) n = c->n_slots;
+    pjob *jobs = malloc((n ? n : 1) * sizeof *jobs); uint32_t *jkey = malloc((n ? n : 1) * sizeof *jkey);
+    if (!jobs || !jkey) { free(jobs); free(jkey); return false; }
+    size_t nj = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t key = keys[i];
+        if (key >= c->n_keys || nbytes[i] > c->slot_bytes || nbytes[i] == 0) continue;
+        int32_t s = c->slot_of_key[key];
+        if (s >= 0) { if (c->head != s) { unlink_slot(c, s); push_front(c, s); } continue; }
+        s = c->tail;
+        int32_t old = c->key_of_slot[s];
+        if (old >= 0) { c->slot_of_key[old] = -1; c->key_of_slot[s] = -1; c->used--; c->st.evictions++; }
+        c->slot_of_key[key] = s; c->key_of_slot[s] = (int32_t)key; c->used++;
+        unlink_slot(c, s); push_front(c, s);
+        c->st.misses++; c->st.bytes_read += nbytes[i];
+        jobs[nj] = (pjob){ c->mem + (size_t)s * c->slot_bytes, fds[i], offsets[i], nbytes[i], 0 };
+        jkey[nj++] = key;
+    }
+    bool ok = true;
+    if (nj == 1) run_p(jobs, 0);
+    else if (nj > 1) dispatch_apply_f(nj, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), jobs, run_p);
+    for (size_t j = 0; j < nj; j++) if (jobs[j].failed) {
+        int32_t s = c->slot_of_key[jkey[j]];
+        if (s >= 0) { c->slot_of_key[jkey[j]] = -1; c->key_of_slot[s] = -1; c->used--; }
+        ok = false;
+    }
+    free(jobs); free(jkey);
+    return ok;
 }

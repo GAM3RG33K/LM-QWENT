@@ -131,6 +131,7 @@ int main(int argc, char **argv) {
     if (np == 0) { fprintf(stderr, "no .gguf shards found in %s\n", dir); return 1; }
     char msg[512];
     double t0 = now();
+    bool exact = false;
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
@@ -139,8 +140,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) mopt.kv_ssd_dir = argv[i + 1];
         if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) mopt.kv_resident_pages = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
-        if (!strcmp(argv[i], "--exact-dot")) lmq_set_exact_dot(true);
+        if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
+    lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
@@ -324,6 +326,7 @@ int main(int argc, char **argv) {
             fed[nfed++] = (int32_t)next;
         }
         reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
+        if (getenv("LMQ_PROF")) lmq_prof_report();
         fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6);
         if (exit_code) break;
         if (!use_tools) break;

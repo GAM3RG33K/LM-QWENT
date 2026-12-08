@@ -83,7 +83,7 @@ static void synthetic(void) {
     fill(sgi, E, 1.0); fill(sg, SFF * E, 0.5); fill(su, SFF * E, 0.5); fill(sd, E * SFF, 0.5);
     synth sc = { gate, up, down, E, FF, malloc((size_t)E * FF * 4) };
     lmq_moe m = { E, NE, K, FF, SFF, { LMQ_TYPE_F32, NE, E, (const uint8_t *)router }, { LMQ_TYPE_F32, 1, E, (const uint8_t *)sgi },
-        { LMQ_TYPE_F32, SFF, E, (const uint8_t *)sg }, { LMQ_TYPE_F32, SFF, E, (const uint8_t *)su }, { LMQ_TYPE_F32, E, SFF, (const uint8_t *)sd }, synth_fetch, &sc };
+        { LMQ_TYPE_F32, SFF, E, (const uint8_t *)sg }, { LMQ_TYPE_F32, SFF, E, (const uint8_t *)su }, { LMQ_TYPE_F32, E, SFF, (const uint8_t *)sd }, synth_fetch, &sc, NULL };
     double worst = 0;
     for (int t = 0; t < TOKENS; t++) {
         float x[E], out[E]; double xd[E], ref[E]; uint32_t sel[K]; size_t rsel[K];
@@ -150,7 +150,7 @@ static void real(const char *path) {
     void *dr = load(fd, tr), *ds = load(fd, ts), *dsg = load(fd, tsg), *dsu = load(fd, tsu), *dsd = load(fd, tsd);
     size_t cap = 0; { uint64_t o, n; const lmq_gguf_tensor *ts_[3] = { tg, tu, td }; for (int i = 0; i < 3; i++) { lmq_gguf_expert_slice(ts_[i], 0, &o, &n); if (n > cap) cap = n; } }
     filesrc fs = { fd, tg, tu, td, malloc(cap), cap, 0 };
-    lmq_moe m = { E, NE, K, FF, FF, { tr->type, NE, E, dr }, { ts->type, 1, E, ds }, { tsg->type, FF, E, dsg }, { tsu->type, FF, E, dsu }, { tsd->type, E, FF, dsd }, file_fetch, &fs };
+    lmq_moe m = { E, NE, K, FF, FF, { tr->type, NE, E, dr }, { ts->type, 1, E, ds }, { tsg->type, FF, E, dsg }, { tsu->type, FF, E, dsu }, { tsd->type, E, FF, dsd }, file_fetch, &fs, NULL };
     float *router = dq(tr, dr, 0, NE), *sgi = dq(ts, ds, 0, 1), *sg = dq(tsg, dsg, 0, FF), *su = dq(tsu, dsu, 0, FF), *sd = dq(tsd, dsd, 0, E);
     double worst = 0;
     for (int t = 0; t < 3; t++) {

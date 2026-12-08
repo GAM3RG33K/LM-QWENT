@@ -119,4 +119,7 @@ const float *lmq_session_last_h(const lmq_session *s);
  * state; a step at an already-used position overwrites it. Requires use_mtp. */
 bool lmq_mtp_step(const lmq_model *m, lmq_session *s, uint32_t token, const float *h_in, uint32_t pos, float *logits, float *h_out);
 
+/* Prints accumulated per-phase timings of layer_body to stderr (single-token path only). */
+void lmq_prof_report(void);
+
 #endif

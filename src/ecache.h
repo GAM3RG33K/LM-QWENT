@@ -2,6 +2,7 @@
 #define LMQ_ECACHE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "budget.h"
@@ -23,6 +24,12 @@ void lmq_ecache_free(lmq_ecache *c);
  * miss. The pointer stays valid until the next call. NULL on a bad key, a slice
  * larger than a slot, or a failed or short read (the cache is left consistent). */
 const uint8_t *lmq_ecache_get(lmq_ecache *c, uint32_t key, int fd, uint64_t offset, uint32_t nbytes);
+
+/* Loads n slices at once: hits are refreshed, misses are read in parallel (several outstanding SSD reads)
+ * into distinct least-recently-used slots, which are then the most recent. A later lmq_ecache_get for the
+ * same key is a hit. n must not exceed the slot count (extra requests are ignored). Returns false when
+ * any read failed; the failed keys are left unmapped and the cache stays consistent. */
+bool lmq_ecache_prefetch(lmq_ecache *c, size_t n, const uint32_t *keys, const int *fds, const uint64_t *offsets, const uint32_t *nbytes);
 
 lmq_ecache_stats lmq_ecache_stats_get(const lmq_ecache *c);
 

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "attn.h"
@@ -110,7 +111,28 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
 
 static bool gpu_hook(const lmq_weight *w, const float *x, float *y) { return lmq_gpu_matvec(w->type, w->rows, w->cols, w->data, x, y); }
 
+static double g_t_pre, g_t_moe, g_t_fetch; static unsigned long g_n_layer;
+static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+
+static void expert_prefetch(void *ctx, const uint32_t *experts, size_t n) {
+    const expert_ctx *c = ctx;
+    lmq_model *m = (lmq_model *)c->m;
+    const layer_t *L = &m->layer[c->layer];
+    uint32_t keys[96], nb[96]; int fds[96]; uint64_t offs[96]; size_t k = 0;
+    if (n > 32) n = 32;
+    double tf = wall();
+    for (size_t i = 0; i < n; i++) for (int w = 0; w < 3; w++) {
+        const lmq_gguf_tensor *t = w == LMQ_EXPERT_GATE ? L->gate_exps : w == LMQ_EXPERT_UP ? L->up_exps : L->down_exps;
+        uint64_t off, nn;
+        if (!lmq_gguf_expert_slice(t, experts[i], &off, &nn) || nn > UINT32_MAX) continue;
+        keys[k] = ((uint32_t)c->layer * 3u + (uint32_t)w) * m->cfg.n_expert + experts[i]; fds[k] = m->nfd[L->exp_shard[w]]; offs[k] = off; nb[k] = (uint32_t)nn; k++;
+    }
+    lmq_ecache_prefetch(m->ecache, k, keys, fds, offs, nb);
+    g_t_fetch += wall() - tf;
+}
+
 static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
+    double tf = wall();
     const expert_ctx *c = ctx;
     lmq_model *m = (lmq_model *)c->m;
     const layer_t *L = &m->layer[c->layer];
@@ -119,6 +141,7 @@ static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
     if (!lmq_gguf_expert_slice(t, e, &off, &n) || n > UINT32_MAX) return false;
     uint32_t key = ((uint32_t)c->layer * 3u + (uint32_t)which) * m->cfg.n_expert + e;
     const uint8_t *p = lmq_ecache_get(m->ecache, key, m->nfd[L->exp_shard[which]], off, (uint32_t)n);
+    g_t_fetch += wall() - tf;
     if (!p) return false;
     *out = (lmq_weight){ t->type, t->dims[1], t->dims[0], p };
     return true;
@@ -217,7 +240,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
         }
         lmq_moe *mo = &L->moe;
-        *mo = (lmq_moe){ E, c->n_expert, c->n_expert_used, c->expert_ff, c->shared_ff, {0}, {0}, {0}, {0}, {0}, expert_fetch, &L->ectx };
+        *mo = (lmq_moe){ E, c->n_expert, c->n_expert_used, c->expert_ff, c->shared_ff, {0}, {0}, {0}, {0}, {0}, expert_fetch, &L->ectx, expert_prefetch };
         WT("ffn_gate_inp.weight", mo->router);
         { size_t sh; const lmq_gguf_tensor *gt = find(m, N("ffn_gate_inp_shexp.weight"), &sh);   /* stored as a 1-D F32 vector of n_embd */
           if (!gt || gt->n_dims != 1 || gt->type != LMQ_TYPE_F32 || gt->dims[0] != E) FAIL("cannot bind %s", nm);
@@ -387,13 +410,19 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
     if (g_hook) g_hook(g_hook_ctx, il, streams, HD);
 }
 
+/* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
+void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s)\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch); }
+
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
     const layer_t *L = &m->layer[il];
+    double t0 = wall();
     bool ok = layer_pre(m, s, il, pos, rp, ple_emb, streams, cur, blk, inject);
+    double t1 = wall(); g_t_pre += t1 - t0; g_n_layer++;
     if (ok) {
         uint32_t sel[64]; float swt[64];
         ok = lmq_moe_forward(&L->moe, cur, ffn, sel, swt);
+        g_t_moe += wall() - t1;
         if (ok && g_rhook) g_rhook(g_rhook_ctx, il, pos, sel, swt, L->moe.n_used);
     }
     if (ok) layer_post(m, il, streams, ffn, inject);

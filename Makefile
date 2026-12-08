@@ -60,7 +60,7 @@ $(BUILD)/test-routing: tests/routing.c src/routing.c src/routing.h | $(BUILD)
 
 # Parser/codec checks against local checkpoint files and the pinned llama.cpp
 # ggml library. Usage: make test-gguf GGML_LIB=/path/libggml-base.dylib MODEL_DIR=/path
-GGUF_SRC := src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/qwen4.c src/gguf.h src/iquant.h src/qwen4.h src/iq1_grid.h
+GGUF_SRC := src/gguf.c src/iquant.c src/linear.c src/qdot.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/qwen4.c src/gguf.h src/iquant.h src/qwen4.h src/iq1_grid.h
 
 $(BUILD)/test-iquant: tests/iquant.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/iquant.c src/gguf.c src/iquant.c -o $@
@@ -69,16 +69,16 @@ $(BUILD)/lmq-iq1-gpu: src/iq1_kernel.m $(GGUF_SRC) | $(BUILD)
 	$(CC) -O2 $(WARN) -fobjc-arc -Isrc src/iq1_kernel.m src/gguf.c src/iquant.c -framework Foundation -framework Metal -o $@
 
 $(BUILD)/test-qwen4-ops: tests/qwen4_ops.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/debug.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-attn: tests/attn.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-gdn: tests/gdn.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/debug.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-moe: tests/moe.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/moe.c src/moe.c src/debug.c src/routing.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/moe.c src/moe.c src/debug.c src/routing.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-qwen4-config: tests/qwen4_config.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_config.c src/gguf.c src/qwen4.c -o $@
@@ -106,7 +106,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/json.c src/kv.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/json.c src/kv.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qdot.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
@@ -132,8 +132,8 @@ $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BU
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/compare.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm \
 		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
 
-$(BUILD)/test-linear: tests/linear.c src/linear.c src/linear.h src/gguf.c src/iquant.c | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/linear.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+$(BUILD)/test-linear: tests/linear.c src/linear.c src/qdot.c src/linear.h src/gguf.c src/iquant.c | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/linear.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 .PHONY: test-linear
 test-linear: $(BUILD)/test-linear
@@ -142,8 +142,8 @@ test-linear: $(BUILD)/test-linear
 $(BUILD)/test-ecache: tests/ecache.c src/ecache.c src/ecache.h src/budget.c | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/ecache.c src/ecache.c src/budget.c -o $@
 
-$(BUILD)/test-gpu: tests/gpu.c src/gpu.m src/gpu.h src/linear.c src/gguf.c src/iquant.c | $(BUILD)
-	$(CC) -O2 $(WARN) -fobjc-arc -Isrc tests/gpu.c src/gpu.m src/linear.c src/gguf.c src/iquant.c -framework Foundation -framework Metal -lm -o $@
+$(BUILD)/test-gpu: tests/gpu.c src/gpu.m src/gpu.h src/linear.c src/qdot.c src/gguf.c src/iquant.c | $(BUILD)
+	$(CC) -O2 $(WARN) -fobjc-arc -Isrc tests/gpu.c src/gpu.m src/linear.c src/qdot.c src/gguf.c src/iquant.c -framework Foundation -framework Metal -lm -o $@
 
 .PHONY: test-gpu
 test-gpu: $(BUILD)/test-gpu
@@ -180,12 +180,12 @@ test-mcp: $(BUILD)/test-mcp
 $(BUILD)/test-agent: tests/agent.c src/agent.c src/chat.c $(TOOLS_SRC) src/agent.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc tests/agent.c src/agent.c src/chat.c src/tokenizer.c src/gguf.c $(TOOLS_SRC) -framework Foundation -lm -o $@
 
-$(BUILD)/test-kvpage: tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c src/attn.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+$(BUILD)/test-kvpage: tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/qdot.c src/gguf.c src/iquant.c src/attn.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/kvpage.c src/attn.c src/kv.c src/budget.c src/debug.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
 
 # Vision encoder vs libmtmd. Usage: make test-vision LLAMA_SRC=<checkout> LLAMA_LIB=<dir with libllama/libmtmd>
 # MODEL_DIR=<dir> MMPROJ=<mmproj.gguf> (synthetic image, no weights in the repo)
-VISION_SRC := src/vision.c src/image.m src/gguf.c src/iquant.c src/linear.c
+VISION_SRC := src/vision.c src/image.m src/gguf.c src/iquant.c src/linear.c src/qdot.c
 $(BUILD)/test-vision: tests/vision.c $(VISION_SRC) src/vision.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/tools/mtmd \
 		tests/vision.c $(VISION_SRC) -framework Accelerate -framework Foundation -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm \
@@ -194,3 +194,11 @@ $(BUILD)/test-vision: tests/vision.c $(VISION_SRC) src/vision.h | $(BUILD)
 .PHONY: test-vision
 test-vision: $(BUILD)/test-vision
 	$(BUILD)/test-vision $(MMPROJ) $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
+
+# Integer-dot kernels against the rounded-activation path on real tensors: make test-qdot MODEL_DIR=<dir>
+$(BUILD)/test-qdot: tests/qdot.c src/linear.c src/qdot.c src/gguf.c src/iquant.c | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/qdot.c src/linear.c src/qdot.c src/gguf.c src/iquant.c -lm -o $@
+
+.PHONY: test-qdot
+test-qdot: $(BUILD)/test-qdot
+	$(BUILD)/test-qdot $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
