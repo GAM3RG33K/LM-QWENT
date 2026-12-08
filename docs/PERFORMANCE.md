@@ -25,6 +25,23 @@ Bandwidth model: one token reads about 1.9 GB of weights (1.6 GB dense including
 
 Prefill of a 430-token prompt: 32 s (13.3 tok/s). Per-layer time at steady state: dense half about 1.0 ms, MoE 0.7 ms, attention block 1.5 ms. The expert cache is not the limit once warm (96.8% hits); what remains is dispatch and single-thread serial work that the GPU path removes.
 
+### GPU path results (2026-12-08, same machine; `lmq` now defaults to Metal, `--cpu` returns to the CPU engine)
+
+| | Start of this document | CPU after Phase 0 | Metal |
+|---|---|---|---|
+| Decode, 200 tokens | 1.3 tok/s (original), 8.7 to 10 (integer dots) | 13.3 tok/s | 25.6 tok/s (21.8 before overlapping expert reads) |
+| Image prompt (35 ids + 54 image tokens): prefill | 63.8 s | 18.3 s | 3.7 s |
+| Video prompt (66 ids + 240 image slots): prefill | 204.6 s | not measured | 8.5 s |
+| Generation during those runs | 1.3 tok/s | 3.2 | 26.5 to 26.7 tok/s |
+| 2300-token prompt through the engine | 400 s | 264 s (integer dots, batched) | 76 s (GPU prefill below 2048 positions, CPU after) |
+| Agreement with llama.cpp at 10 positions (top-1 / mean KL) | 10/10, 0.0026 | | 10/10, 0.0080 |
+
+How it works: the weights and vectors are copied once into shared Metal buffers, the expert cache slab is a shared buffer, and the attention and delta-net state live in shared memory, so the CPU and GPU paths can alternate on the same state (positions beyond 2048 fall back to the CPU path). A token runs per layer as one command buffer for the dense half and the router, a host step that selects experts and starts parallel slice reads, and a second command buffer for the experts that starts with the resident ones while the missing slices load. Kernels are llama.cpp's matrix-vector, expert-indexed and matrix-matrix kernels (run-time compiled from flattened sources) plus the engine's own kernels for the hyper-connection mix, delta-net, attention and the combine steps.
+
+What the profile says now (decode, per token): GPU busy about 26 ms of 39 ms, the rest is the host round trip per layer (route, slice reads, encoding) and command-buffer latency. Measured and rejected: busy-polling the command buffer (21.8 instead of 25.5 tok/s), encoding the next layer before committing the expert step (no gain). Remaining levers: routing on the GPU to remove the per-layer wait, concurrent dispatches with explicit barriers inside a command buffer, GPU attention beyond 2048 positions (the sparse indexer), larger prefill blocks with expert reads overlapped with compute.
+
+Memory: the GPU engine keeps the working weights (1.9 GB) and the whole expert cache slab (about 5 GB) in shared buffers from the start, so the footprint reads 7.0 to 7.2 GB immediately (the CPU engine grows to 3.3 to 4.4 GB). Use `--expert-cache-mb` to trade hit rate for memory.
+
 ## Why the Metal path is slower than the CPU path
 
 Micro-benchmark of `--gpu` against the CPU integer-dot path (weights registered, so no copies):

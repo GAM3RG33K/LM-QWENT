@@ -121,7 +121,7 @@ static void status(const lmq_model *m, const char *phase, long done, long total,
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -131,11 +131,13 @@ int main(int argc, char **argv) {
     if (np == 0) { fprintf(stderr, "no .gguf shards found in %s\n", dir); return 1; }
     char msg[512];
     double t0 = now();
-    bool exact = false;
+    bool exact = false, cpu_only = false;
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--gpu")) mopt.use_gpu = true;
+        if (!strcmp(argv[i], "--cpu")) cpu_only = true;
+        if (!strcmp(argv[i], "--expert-cache-mb") && i + 1 < argc) mopt.expert_cache_bytes = strtoull(argv[i + 1], NULL, 10) << 20;
         if (!strcmp(argv[i], "--ggml-compat")) mopt.ggml_compat = true;
         if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) mopt.kv_ssd_dir = argv[i + 1];
         if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) mopt.kv_resident_pages = (uint32_t)strtoul(argv[i + 1], NULL, 10);
@@ -143,6 +145,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
     lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
+    if (!cpu_only && !mopt.kv_ssd_dir && !exact && !mopt.ggml_compat && !mopt.use_mtp) mopt.use_gpu = true;      /* Metal is the default engine; --cpu, --kv-dir, --mtp and --exact-dot use the CPU path */
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
@@ -177,8 +180,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--video-frames") && i + 1 < argc) video_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
-        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident")) && i + 1 < argc) i++; /* read before the model opens */
-        else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot")) { /* read before the model opens */ }
+        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++; /* read before the model opens */
+        else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot") || !strcmp(argv[i], "--cpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }
