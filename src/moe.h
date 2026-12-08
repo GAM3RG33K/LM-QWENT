@@ -1,0 +1,32 @@
+#ifndef LMQ_MOE_H
+#define LMQ_MOE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "linear.h"
+
+enum { LMQ_EXPERT_GATE = 0, LMQ_EXPERT_UP = 1, LMQ_EXPERT_DOWN = 2 };
+
+/* Supplies one expert's weight matrix: gate/up are ff rows x n_embd cols, down
+ * is n_embd rows x ff cols. The engine backs this with the SSD expert cache;
+ * the returned bytes only need to stay valid until the next call. */
+typedef bool (*lmq_expert_fetch_fn)(void *ctx, int which, uint32_t expert, lmq_weight *out);
+
+typedef struct {
+    uint32_t n_embd, n_expert, n_used, ff, shared_ff;
+    lmq_weight router;                 /* n_expert rows x n_embd cols */
+    lmq_weight shared_gate_in;         /* 1 row x n_embd cols; data NULL disables the shared expert */
+    lmq_weight shared_gate, shared_up; /* shared_ff rows x n_embd cols */
+    lmq_weight shared_down;            /* n_embd rows x shared_ff cols */
+    lmq_expert_fetch_fn fetch;
+    void *fetch_ctx;
+} lmq_moe;
+
+/* Routed experts (softmax over the selected logits, weights sum to 1) plus the
+ * sigmoid-gated shared expert. out receives n_embd floats. When selected_out is
+ * non-NULL it receives the n_used chosen expert ids (for route capture). */
+bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out);
+
+#endif
