@@ -10,10 +10,29 @@
 typedef struct lmq_model lmq_model;
 typedef struct lmq_session lmq_session;
 
+typedef struct {
+    uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 1 GB */
+    uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */
+} lmq_model_options;
+
+typedef struct {
+    uint64_t ledger_reserved, ledger_high_water, ledger_usable;
+    uint64_t hot_weight_bytes;    /* memory-mapped weights read every token, charged to the ledger */
+    uint64_t cache_hits, cache_misses, cache_evictions, cache_bytes_read;
+    uint32_t cache_slots, cache_used;
+} lmq_model_stats;
+
 /* Opens the shards read-only (memory-mapped, nothing is read up front), reads
  * the hyperparameters, binds and shape-checks every tensor, refuses unsupported
  * codecs, and loads the tokenizer. On failure returns NULL and fills msg. */
 lmq_model *lmq_model_open(const char *const *shard_paths, size_t n_shards, char *msg, size_t msg_size);
+/* Same with explicit limits. Refuses with a capacity message when the hot weights,
+ * tokenizer and one session do not fit under the cap minus headroom. Per-token
+ * working weights are memory-mapped and charged by size; expert slices, the PLE
+ * table and embedding rows are read with F_NOCACHE preads, experts through a
+ * bounded LRU cache whose whole size is reserved up front. */
+lmq_model *lmq_model_open_ex(const char *const *shard_paths, size_t n_shards, const lmq_model_options *opts, char *msg, size_t msg_size);
+lmq_model_stats lmq_model_get_stats(const lmq_model *m);
 void lmq_model_close(lmq_model *m);
 
 const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m);

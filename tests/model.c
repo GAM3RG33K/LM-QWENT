@@ -54,6 +54,34 @@ int main(int argc, char **argv) {
     CHECK(!lmq_forward(m, s1, 5, 99, tmp), "layer count past the model accepted");
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
     printf("4 tokens through layer 0 on two sessions: finite=%d identical=%d; peak RSS %.0f MB\n", finite, same, (double)ru.ru_maxrss / 1e6);
+    {   /* ledger and bounded expert cache */
+        lmq_model_stats st = lmq_model_get_stats(m);
+        printf("ledger: %.2f GB reserved of %.2f GB usable (hot weights %.2f GB); expert cache %u slots, %llu hits, %llu misses, %.1f MB read\n",
+               (double)st.ledger_reserved / 1e9, (double)st.ledger_usable / 1e9, (double)st.hot_weight_bytes / 1e9, st.cache_slots,
+               (unsigned long long)st.cache_hits, (unsigned long long)st.cache_misses, (double)st.cache_bytes_read / 1e6);
+        CHECK(st.ledger_reserved <= st.ledger_usable, "ledger reserved more than usable");
+        CHECK(st.cache_misses > 0 && st.cache_bytes_read > 0, "no expert reads recorded");
+        CHECK(st.cache_hits > 0, "second session and repeated experts should have hit the cache");
+
+        lmq_model_options tiny = { 0, 4u << 20 };            /* a few slots: forces constant eviction */
+        lmq_model *m2 = lmq_model_open_ex(paths, 2, &tiny, msg, sizeof msg);
+        CHECK(m2 != NULL, "small-cache open failed: %s", m2 ? "" : msg);
+        if (m2) {
+            lmq_session *s3 = lmq_session_new(m2); float *c3 = malloc(HD * 4 * 4);
+            for (int t = 0; t < 4; t++) CHECK(lmq_forward(m2, s3, seq[t], 1, c3 + t * HD), "small-cache forward failed at %d", t);
+            CHECK(memcmp(a, c3, 4 * HD * 4) == 0, "tiny expert cache changed the result");
+            lmq_model_stats s2 = lmq_model_get_stats(m2);
+            CHECK(s2.cache_evictions > 0, "tiny cache never evicted");
+            CHECK(s2.ledger_reserved < st.ledger_reserved, "smaller cache did not reserve less");
+            printf("tiny cache (%u slots): identical streams, %llu evictions, ledger %.2f GB\n", s2.cache_slots, (unsigned long long)s2.cache_evictions, (double)s2.ledger_reserved / 1e9);
+            free(c3); lmq_session_free(s3); lmq_model_close(m2);
+        }
+        lmq_model_options huge = { 7900000000ull, 0 };       /* headroom leaves nothing for working weights */
+        char m3[400]; lmq_model *none = lmq_model_open_ex(paths, 2, &huge, m3, sizeof m3);
+        CHECK(!none && strstr(m3, "capacity error"), "impossible budget accepted or unnamed: %s", m3);
+        lmq_model_close(none);
+        printf("impossible budget refused: %s\n", m3);
+    }
     lmq_session_free(s1); lmq_session_free(s2); free(a); free(b); lmq_model_close(m);
     printf("%s\n", fails ? "FAILED" : "passed");
     return fails != 0;

@@ -9,9 +9,12 @@
 #include <unistd.h>
 
 #include "attn.h"
+#include "budget.h"
+#include "ecache.h"
 #include "gdn.h"
 #include "gguf.h"
 #include "iquant.h"
+#include "linear.h"
 #include "moe.h"
 #include "ngram.h"
 #include "qwen4.h"
@@ -31,12 +34,12 @@ typedef struct {
     lmq_moe moe;
     expert_ctx ectx;
     const lmq_gguf_tensor *gate_exps, *up_exps, *down_exps;
-    const uint8_t *gate_base, *up_base, *down_base;
+    size_t exp_shard[3];
 } layer_t;
 
 struct lmq_model {
     lmq_qwen4_config cfg;
-    lmq_gguf *g[MAXSHARDS]; int fd[MAXSHARDS]; uint8_t *map[MAXSHARDS]; size_t maplen[MAXSHARDS]; size_t n;
+    lmq_gguf *g[MAXSHARDS]; int fd[MAXSHARDS], nfd[MAXSHARDS]; /* nfd: F_NOCACHE descriptors for explicit reads */ uint8_t *map[MAXSHARDS]; size_t maplen[MAXSHARDS]; size_t n;
     lmq_tokenizer *tok;
     layer_t layer[MAXL];
     uint32_t run_layers;
@@ -45,6 +48,8 @@ struct lmq_model {
     lmq_ple_weights ple;
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
     uint32_t ple_ngram_vocab;
+    lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
+    const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
 };
 
@@ -92,22 +97,27 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
 
 static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
     const expert_ctx *c = ctx;
-    const layer_t *L = &c->m->layer[c->layer];
+    lmq_model *m = (lmq_model *)c->m;
+    const layer_t *L = &m->layer[c->layer];
     const lmq_gguf_tensor *t = which == LMQ_EXPERT_GATE ? L->gate_exps : which == LMQ_EXPERT_UP ? L->up_exps : L->down_exps;
-    const uint8_t *base = which == LMQ_EXPERT_GATE ? L->gate_base : which == LMQ_EXPERT_UP ? L->up_base : L->down_base;
     uint64_t off, n;
-    if (!lmq_gguf_expert_slice(t, e, &off, &n)) return false;
-    *out = (lmq_weight){ t->type, t->dims[1], t->dims[0], base + off }; /* off is absolute in the file */
+    if (!lmq_gguf_expert_slice(t, e, &off, &n) || n > UINT32_MAX) return false;
+    uint32_t key = ((uint32_t)c->layer * 3u + (uint32_t)which) * m->cfg.n_expert + e;
+    const uint8_t *p = lmq_ecache_get(m->ecache, key, m->nfd[L->exp_shard[which]], off, (uint32_t)n);
+    if (!p) return false;
+    *out = (lmq_weight){ t->type, t->dims[1], t->dims[0], p };
     return true;
 }
 
 void lmq_model_close(lmq_model *m) {
     if (!m) return;
+    lmq_ecache_free(m->ecache);
     lmq_tokenizer_free(m->tok);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
     for (size_t i = 0; i < m->n; i++) {
         if (m->map[i] && m->map[i] != MAP_FAILED) munmap(m->map[i], m->maplen[i]);
         if (m->fd[i] >= 0) close(m->fd[i]);
+        if (m->nfd[i] >= 0) close(m->nfd[i]);
         lmq_gguf_free(m->g[i]);
     }
     free(m);
@@ -118,15 +128,19 @@ uint32_t lmq_model_vocab(const lmq_model *m) { return m->cfg.vocab; }
 uint32_t lmq_model_layers(const lmq_model *m) { return m->run_layers; }
 uint32_t lmq_model_window(const lmq_model *m) { return m->cfg.idx_top_k; }
 
-lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, size_t msg_size) {
+lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, size_t msg_size) { return lmq_model_open_ex(paths, n_shards, NULL, msg, msg_size); }
+
+lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lmq_model_options *opts, char *msg, size_t msg_size) {
     if (n_shards == 0 || n_shards > MAXSHARDS) { if (msg && msg_size) snprintf(msg, msg_size, "shard count out of range"); return NULL; }
     lmq_model *m = calloc(1, sizeof *m);
     if (!m) return NULL;
-    for (size_t i = 0; i < MAXSHARDS; i++) m->fd[i] = -1;
+    for (size_t i = 0; i < MAXSHARDS; i++) m->fd[i] = m->nfd[i] = -1;
     for (size_t i = 0; i < n_shards; i++) {
         const char *err = NULL;
         m->fd[i] = open(paths[i], O_RDONLY);
         if (m->fd[i] < 0) FAIL("cannot open %s", paths[i]);
+        m->nfd[i] = open(paths[i], O_RDONLY);
+        if (m->nfd[i] < 0 || fcntl(m->nfd[i], F_NOCACHE, 1) != 0) FAIL("cannot open %s uncached", paths[i]);
         m->n = i + 1;
         m->g[i] = lmq_gguf_open_fd(m->fd[i], &err);
         if (!m->g[i]) FAIL("%s: %s", paths[i], err ? err : "parse error");
@@ -180,15 +194,16 @@ lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, 
           mo->shared_gate_in = (lmq_weight){ LMQ_TYPE_F32, 1, E, m->map[sh] + gt->abs_offset }; }
         WT("ffn_gate_shexp.weight", mo->shared_gate); WT("ffn_up_shexp.weight", mo->shared_up); WT("ffn_down_shexp.weight", mo->shared_down);
         { size_t s;
-          L->gate_exps = find(m, N("ffn_gate_exps.weight"), &s); L->gate_base = m->map[s];
-          L->up_exps = find(m, N("ffn_up_exps.weight"), &s);     L->up_base = m->map[s];
-          L->down_exps = find(m, N("ffn_down_exps.weight"), &s); L->down_base = m->map[s]; }
+          L->gate_exps = find(m, N("ffn_gate_exps.weight"), &s); L->exp_shard[0] = s;
+          L->up_exps = find(m, N("ffn_up_exps.weight"), &s);     L->exp_shard[1] = s;
+          L->down_exps = find(m, N("ffn_down_exps.weight"), &s); L->exp_shard[2] = s; }
         L->ectx = (expert_ctx){ m, il };
         #undef WT
         #undef VEC
         #undef N
     }
     if (!wt(m, "token_embd.weight", &m->token_embd) || !wt(m, "output.weight", &m->output) || !wt(m, "per_layer_token_embd.weight", &m->ple_table)) FAIL("cannot bind embeddings");
+    m->tok_t = find(m, "token_embd.weight", &m->tok_shard); m->ple_t = find(m, "per_layer_token_embd.weight", &m->ple_shard);
     m->head_mix = (lmq_hc_mix_weights){ E, HC, c->hc_low_rank, c->rms_eps, vec(m, "output_hc_norm.weight", HD), {0}, {0}, {0} };
     if (!m->head_mix.w_norm || !wt(m, "output_hc_down.weight", &m->head_mix.down) || !wt(m, "output_hc_up.weight", &m->head_mix.up)) FAIL("cannot bind output head");
     {   /* PLE block (one layer) */
@@ -206,6 +221,40 @@ lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, 
     m->ngram.vocab_size = c->vocab; m->ngram.eos = c->ple_eos;
     for (int i = 0; i < 3; i++) m->ngram.multipliers[i] = (uint64_t)c->ple_multipliers[i];
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
+    /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
+    {
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0 };
+        if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
+        if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
+        uint64_t hot = 0, expert_total = 0; uint32_t slot = 0;
+        for (size_t i = 0; i < m->n; i++) for (uint64_t k = 0; k < m->g[i]->tensor_count; k++) {
+            const lmq_gguf_tensor *t = &m->g[i]->tensors[k];
+            bool mtp = !strncmp(t->name, "blk.", 4) && (uint32_t)atoi(t->name + 4) >= m->run_layers;
+            if (mtp || !strcmp(t->name, "per_layer_token_embd.weight") || !strcmp(t->name, "token_embd.weight")) continue;
+            if (strstr(t->name, "_exps.weight")) { expert_total += t->nbytes; uint64_t off, n; if (lmq_gguf_expert_slice(t, 0, &off, &n) && n > slot) slot = (uint32_t)n; }
+            else hot += t->nbytes;
+        }
+        m->hot_bytes = hot;
+        uint64_t sess = 0;
+        for (uint32_t il = 0; il < m->run_layers; il++)
+            sess += m->layer[il].recurrent ? (uint64_t)lmq_gdn_state_floats(&m->layer[il].gdn) * 4 : 2ull * c->idx_top_k * c->n_head_kv * c->key_len * 4;
+        sess += (uint64_t)lmq_ple_history_floats(&m->ple) * 4 + 65536;
+        m->session_bytes = sess;
+        uint64_t fixed = hot + lmq_tokenizer_bytes(m->tok) + sess;
+        for (size_t i = 0; i < m->n_owned; i++) fixed += 0; /* converted vectors are tiny (F16 conv weights); counted in the slack below */
+        fixed += 64ull << 20; /* scratch buffers, converted vectors and allocator slack */
+        if (!lmq_budget_reserve(&m->ledger, fixed)) {
+            if (msg && msg_size) snprintf(msg, msg_size, "capacity error: working weights %.2f GB + tokenizer + one session %.2f GB exceed the %.2f GB usable under the engine cap (headroom %.2f GB)",
+                (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(LMQ_ENGINE_BYTE_CAP - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
+            goto fail;
+        }
+        uint64_t avail = (LMQ_ENGINE_BYTE_CAP - o.headroom_bytes) - m->ledger.reserved_bytes;
+        uint64_t want = o.expert_cache_bytes ? o.expert_cache_bytes : avail;
+        if (want > expert_total) want = expert_total;
+        if (want > avail) FAIL("capacity error: expert cache of %.2f GB does not fit (%.2f GB left)", (double)want / 1e9, (double)avail / 1e9);
+        m->ecache = lmq_ecache_new(&m->ledger, want, slot, m->cfg.n_expert * 3u * m->run_layers);
+        if (!m->ecache) FAIL("capacity error: expert cache could not be reserved");
+    }
     return m;
 fail:
     lmq_model_close(m);
@@ -215,6 +264,7 @@ fail:
 /* ---- session ---- */
 
 lmq_session *lmq_session_new(const lmq_model *m) {
+    /* the model reserved one session's worth at open; further sessions would need their own reservation */
     lmq_session *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->m = m;
@@ -271,8 +321,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
     float inject[16];
     bool ok = emb && streams && cur && blk && ffn && ple_emb && HC <= 16;
     if (ok) {
-        size_t rb = lmq_gguf_row_bytes(m->token_embd.type, m->token_embd.cols);
-        ok = lmq_dequant_row(m->token_embd.type, m->token_embd.data + (size_t)token * rb, rb, emb, E);
+        ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &token, 1, emb);
     }
     if (ok) {
         STAGE("embedding", emb, E, 0);
@@ -281,12 +330,11 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
         lmq_ngram_history h = s->hist;
         ok = lmq_ngram_step(&m->ngram, &h, token, rows64);
         if (ok) {
-            size_t rbp = lmq_gguf_row_bytes(m->ple_table.type, m->ple_table.cols);
             for (int i = 0; i < LMQ_NGRAM_HEADS && ok; i++) {
                 if (rows64[i] >= m->ple_table.rows) { ok = false; break; }
                 rows[i] = (uint32_t)rows64[i];
-                ok = lmq_dequant_row(m->ple_table.type, m->ple_table.data + (size_t)rows[i] * rbp, rbp, ple_emb + (size_t)i * c->ple_layer_dim, (size_t)c->ple_layer_dim);
             }
+            if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple_emb);
         }
         if (ok) s->hist = h;
     }
@@ -314,4 +362,12 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
     if (ok) s->pos++;
     free(emb); free(streams); free(cur); free(blk); free(ffn); free(ple_emb);
     return ok;
+}
+
+lmq_model_stats lmq_model_get_stats(const lmq_model *m) {
+    lmq_model_stats st; memset(&st, 0, sizeof st);
+    st.ledger_reserved = m->ledger.reserved_bytes; st.ledger_high_water = m->ledger.high_water_bytes;
+    st.ledger_usable = m->ledger.capacity_bytes - m->ledger.headroom_bytes; st.hot_weight_bytes = m->hot_bytes;
+    if (m->ecache) { lmq_ecache_stats e = lmq_ecache_stats_get(m->ecache); st.cache_hits = e.hits; st.cache_misses = e.misses; st.cache_evictions = e.evictions; st.cache_bytes_read = e.bytes_read; st.cache_slots = e.slots; st.cache_used = e.used; }
+    return st;
 }

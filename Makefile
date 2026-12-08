@@ -21,7 +21,8 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear
+test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
 	$(BUILD)/test-qwen4-ops
@@ -99,7 +100,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/model.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/model.c src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/model.c $(MODEL_SRC) -lm -o $@
 
@@ -131,3 +132,6 @@ $(BUILD)/test-linear: tests/linear.c src/linear.c src/linear.h src/gguf.c src/iq
 .PHONY: test-linear
 test-linear: $(BUILD)/test-linear
 	$(BUILD)/test-linear $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
+
+$(BUILD)/test-ecache: tests/ecache.c src/ecache.c src/ecache.h src/budget.c | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/ecache.c src/ecache.c src/budget.c -o $@
