@@ -1,0 +1,27 @@
+#ifndef LMQ_LINEAR_H
+#define LMQ_LINEAR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gguf.h"
+
+/* A row-major packed weight matrix: rows of `cols` inputs each, so that
+ * y[r] = dot(row r, x). `data` points at the packed bytes (not owned). */
+typedef struct {
+    uint32_t type;      /* GGUF type id */
+    uint64_t rows, cols;
+    const uint8_t *data;
+} lmq_weight;
+
+/* y = W x, dequantizing one row at a time (no full-matrix copy).
+ * Fails on unsupported type or cols not a block multiple. */
+bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
+
+/* Dequantizes n selected rows of a 2D tensor straight from the file with one
+ * bounded read per row (no resident copy). out receives n * dims[0] floats.
+ * Fails for a bad row index, unsupported codec or short read. */
+bool lmq_gather_rows(int fd, const lmq_gguf_tensor *t, const uint32_t *rows, size_t n, float *out);
+
+#endif
