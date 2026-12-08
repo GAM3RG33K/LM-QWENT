@@ -12,6 +12,7 @@
 #include <time.h>
 #include <mach/mach.h>
 
+#include "agent.h"
 #include "chat.h"
 #include "model.h"
 
@@ -91,10 +92,21 @@ static void emit(utf8out *u, const char *p, size_t n) {
     memmove(u->pend, u->pend + cut, u->n - cut); u->n -= cut;
 }
 
+static bool approve_tool(void *ctx, const char *tool, const char *args) {
+    (void)ctx;
+    fprintf(stderr, "\nThe model wants to run %s %s\nAllow? [y/N] ", tool, args); fflush(stderr);
+    char line[16]; if (!fgets(line, sizeof line, stdin)) return false;
+    return line[0] == 'y' || line[0] == 'Y';
+}
+static void show_tool(void *ctx, const char *tool, const char *args, const char *result, bool bad) {
+    (void)ctx; char shown[301]; snprintf(shown, sizeof shown, "%s", result);
+    fprintf(stderr, "[tool %s%s] %s -> %s%s\n", tool, bad ? " failed" : "", args, shown, strlen(result) > 300 ? "..." : "");
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -123,7 +135,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL; int max_tokens = 256; int no_think = 0; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -133,50 +145,83 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) rng_state ^= strtoull(argv[++i], NULL, 10) * 0x9E3779B97F4A7C15ull;
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
+        else if (!strcmp(argv[i], "--tools")) use_tools = 1;
+        else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
+        else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
+        else if (!strcmp(argv[i], "--max-rounds") && i + 1 < argc) max_rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--context") && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }
-    if (!prompt || max_tokens < 1) { usage(); return 2; }
+    if (!prompt || max_tokens < 1 || max_rounds < 1) { usage(); return 2; }
 
-    lmq_chat_msg msgs[2]; size_t nm = 0;
-    if (system) msgs[nm++] = LMQ_MSG("system", system);
-    msgs[nm++] = LMQ_MSG("user", prompt);
+    lmq_toolset *ts = NULL; char **schemas = NULL; size_t ns = 0;
+    if (use_tools) {
+        char terr[300], *warn = NULL;
+        if (tools_config) ts = lmq_toolset_from_config_file(tools_config, &warn, terr, sizeof terr);
+        else { lmq_tools_config tc; memset(&tc, 0, sizeof tc); ts = lmq_toolset_new(&tc); if (ts && !lmq_toolset_add_builtins(ts)) { lmq_toolset_free(ts); ts = NULL; snprintf(terr, sizeof terr, "cannot set up the built-in tools"); } }
+        if (!ts) { fprintf(stderr, "tools: %s\n", terr); return 1; }
+        if (warn) { fprintf(stderr, "tools: warning: %s", warn); free(warn); }
+        schemas = lmq_toolset_schemas(ts, &ns);
+        fprintf(stderr, "tools: %zu available", lmq_toolset_count(ts)); for (size_t i = 0; i < lmq_toolset_count(ts); i++) fprintf(stderr, "%s%s", i ? ", " : " (", lmq_toolset_name(ts, i)); fprintf(stderr, ")\n");
+    }
+
+    lmq_conv *conv = lmq_conv_new();
+    if (system) lmq_conv_add(conv, "system", system);
+    lmq_conv_add(conv, "user", prompt);
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; if (no_think) opts.enable_thinking = 0;
+    opts.tools = (const char *const *)schemas; opts.n_tools = ns;
+    lmq_agent agent = { ts, yes_tools ? NULL : approve_tool, NULL, show_tool, NULL, schemas, ns, 0 };
     const lmq_tokenizer *tok = lmq_model_tokenizer(m);
-    uint32_t window = lmq_model_window(m);
-    int32_t *ids = malloc(window * sizeof *ids);
-    int64_t np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window);
-    if (np_ < 0) { fprintf(stderr, "cannot render the prompt (error %lld; prompt too long for a %u-token window?)\n", (long long)np_, window); return 1; }
-    if ((uint32_t)np_ + (uint32_t)max_tokens > window) { max_tokens = (int)(window - (uint32_t)np_); fprintf(stderr, "note: generation limited to %d tokens by the %u-token window\n", max_tokens, window); }
-    if (max_tokens < 1) { fprintf(stderr, "prompt fills the context window\n"); return 1; }
+    const uint32_t window = lmq_model_window(m), full = lmq_model_layers(m), V = lmq_model_vocab(m);
+    int32_t *ids = malloc(window * sizeof *ids), *fed = malloc(window * sizeof *fed); size_t nfed = 0;
+    float *logits = malloc((size_t)V * sizeof *logits), *scratch = malloc(4096 * sizeof *scratch); uint32_t *idx = malloc(4096 * sizeof *idx);
+    char *reply = malloc(1 << 20);
+    lmq_session *s = NULL;
+    if (!ids || !fed || !logits || !scratch || !idx || !reply) { fprintf(stderr, "out of memory\n"); return 1; }
+    const int32_t stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
+    int exit_code = 0;
 
-    lmq_session *s = lmq_session_new(m);
-    float *logits = malloc((size_t)lmq_model_vocab(m) * sizeof *logits), *scratch = malloc(4096 * sizeof *scratch);
-    uint32_t *idx = malloc(4096 * sizeof *idx);
-    if (!s || !logits || !scratch || !idx) { fprintf(stderr, "out of memory\n"); return 1; }
-    uint32_t full = lmq_model_layers(m);
-    double tp = now();
-    for (int64_t i = 0; i < np_; i++) {
-        if (!lmq_forward(m, s, (uint32_t)ids[i], full, i + 1 == np_ ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %lld\n", (long long)i); return 1; }
-        if (i == 0 || (i + 1) % 8 == 0 || i + 1 == np_) fprintf(stderr, "\rprompt %lld/%lld", (long long)i + 1, (long long)np_);
-    }
-    fprintf(stderr, "\rprompt %lld tokens in %.1f s (%.2f tok/s)\n", (long long)np_, now() - tp, (double)np_ / (now() - tp));
+    for (int round = 0; round < max_rounds; round++) {
+        size_t nm; const lmq_chat_msg *msgs = lmq_conv_messages(conv, &nm);
+        int64_t np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window);
+        if (np_ < 0) { fprintf(stderr, "cannot render the conversation (error %lld; too long for the %u-token window?)\n", (long long)np_, window); exit_code = 1; break; }
+        int budget = max_tokens; if ((uint32_t)np_ + (uint32_t)budget > window) budget = (int)(window - (uint32_t)np_);
+        if (budget < 1) { fprintf(stderr, "the conversation fills the context window\n"); exit_code = 1; break; }
+        /* continue the session when what it already processed is a prefix of the new prompt, otherwise start over */
+        size_t cp = 0; while (cp < nfed && cp < (size_t)np_ && fed[cp] == ids[cp]) cp++;
+        if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
+        double tp = now(); int64_t todo = np_ - (int64_t)nfed;
+        for (int64_t i = 0; i < todo; i++) {
+            if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+            fed[nfed] = ids[nfed]; nfed++;
+            if (i == 0 || (i + 1) % 8 == 0 || i + 1 == todo) fprintf(stderr, "\rprompt %lld/%lld", (long long)i + 1, (long long)todo);
+        }
+        if (exit_code) break;
+        if (todo > 0) fprintf(stderr, "\rprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
+        else { fprintf(stderr, "no new prompt tokens\n"); exit_code = 1; break; }
 
-    int32_t stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
-    utf8out u = { {0}, 0 }; double tg = now(); int gen = 0;
-    for (; gen < max_tokens; gen++) {
-        uint32_t next = sample(&sm, logits, lmq_model_vocab(m), scratch, idx);
-        if ((int32_t)next == stop || (int32_t)next == eos) break;
-        char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
-        if (pn > 0) emit(&u, piece, (size_t)pn);
-        fflush(stdout);
-        if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); break; }
+        utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
+        for (; gen < budget; gen++) {
+            uint32_t next = sample(&sm, logits, V, scratch, idx);
+            if ((int32_t)next == stop || (int32_t)next == eos) break;
+            char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
+            if (pn > 0) { emit(&u, piece, (size_t)pn); if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
+            fflush(stdout);
+            if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); exit_code = 1; break; }
+            fed[nfed++] = (int32_t)next;
+        }
+        reply[rl] = 0; printf("\n");
+        fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6);
+        if (exit_code) break;
+        if (!use_tools) break;
+        char perr[300] = ""; int k = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr);
+        if (k < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); stopping\n", perr); break; }
+        if (k == 0) break;
+        if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds);
     }
-    printf("\n");
-    fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6);
-    lmq_session_free(s); lmq_model_close(m);
-    return 0;
+    lmq_session_free(s); lmq_conv_free(conv); lmq_toolset_free_schemas(schemas, ns); lmq_toolset_free(ts); lmq_model_close(m);
+    return exit_code;
 }
