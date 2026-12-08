@@ -77,13 +77,13 @@ int main(int argc, char **argv) {
         if (cs[i].image) {
             if ((size_t)img.n_tokens != cs[i].n) { printf("FAIL image tokens: reference %zu, ours %d\n", cs[i].n, img.n_tokens); return 1; }
             const uint32_t base = lmq_session_next_position(s);
-            for (int k = 0; k < img.n_tokens; k += 64) { const int B = img.n_tokens - k < 64 ? img.n_tokens - k : 64; lmq_prefill_item items[64];
+            for (int k = 0; k < img.n_tokens; k += LMQ_PREFILL_BLOCK) { const int B = img.n_tokens - k < LMQ_PREFILL_BLOCK ? img.n_tokens - k : LMQ_PREFILL_BLOCK; lmq_prefill_item items[LMQ_PREFILL_BLOCK];
                 for (int b = 0; b < B; b++) { const int r = (k + b) / img.grid_w, c = (k + b) % img.grid_w; items[b] = (lmq_prefill_item){ 0, img.embd + (size_t)(k + b) * D, true, { base, base + (uint32_t)r, base + (uint32_t)c } }; }
                 if (!lmq_prefill(m, s, items, (size_t)B)) { fprintf(stderr, "image prefill failed\n"); return 1; } }
             lmq_session_skip_positions(s, (uint32_t)(img.grid_w > img.grid_h ? img.grid_w : img.grid_h));
         } else {
             const size_t last = i + 1 == nc ? cs[i].n - 1 : cs[i].n;
-            for (size_t k = 0; k < last; k += 64) { const size_t B = last - k < 64 ? last - k : 64; lmq_prefill_item items[64]; for (size_t b = 0; b < B; b++) items[b] = (lmq_prefill_item){ (uint32_t)cs[i].tok[k + b], NULL, false, { 0, 0, 0 } };
+            for (size_t k = 0; k < last; k += LMQ_PREFILL_BLOCK) { const size_t B = last - k < LMQ_PREFILL_BLOCK ? last - k : LMQ_PREFILL_BLOCK; lmq_prefill_item items[LMQ_PREFILL_BLOCK]; for (size_t b = 0; b < B; b++) items[b] = (lmq_prefill_item){ (uint32_t)cs[i].tok[k + b], NULL, false, { 0, 0, 0 } };
                 if (!lmq_prefill(m, s, items, B)) { fprintf(stderr, "text prefill failed\n"); return 1; } }
             if (i + 1 == nc && !lmq_forward(m, s, (uint32_t)cs[i].tok[cs[i].n - 1], full, our)) { fprintf(stderr, "forward failed\n"); return 1; }
         }

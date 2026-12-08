@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     while (done < N) {
         const int target = ci < np_ ? pos[ci] : N;
         const int run = target - done;                       /* tokens before the next logits position, via batched prefill */
-        for (int i = 0; i < run;) { const int B = run - i < 64 ? run - i : 64; lmq_prefill_item it[64]; for (int b = 0; b < B; b++) it[b] = (lmq_prefill_item){ (uint32_t)ids[done + i + b], NULL, false, { 0, 0, 0 } };
+        for (int i = 0; i < run;) { const int B = run - i < LMQ_PREFILL_BLOCK ? run - i : LMQ_PREFILL_BLOCK; lmq_prefill_item it[LMQ_PREFILL_BLOCK]; for (int b = 0; b < B; b++) it[b] = (lmq_prefill_item){ (uint32_t)ids[done + i + b], NULL, false, { 0, 0, 0 } };
             if (!lmq_prefill(m, s, it, (size_t)B)) { fprintf(stderr, "prefill failed at %d\n", done + i); return 1; } i += B;
             double fp = footprint(); if (fp > peak) peak = fp;
             if (((done + i) & 127) < 64) { fprintf(stderr, "\rours: %d/%d  %.0f s  %.1f tok/s  footprint %.0f MB", done + i, N, now() - t0, (double)(done + i) / (now() - t0), fp); } }

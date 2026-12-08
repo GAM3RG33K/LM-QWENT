@@ -493,7 +493,7 @@ bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uin
 
 /* Batched prefill: layer-major over a block of tokens so each expert is fetched once per block and applied
  * to every token that chose it. Results are bit-identical to feeding the tokens one by one (CPU path). */
-#define PREFILL_BLOCK 64
+#define PREFILL_BLOCK LMQ_PREFILL_BLOCK
 bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it, size_t n) {
     const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count;

@@ -283,8 +283,8 @@ int main(int argc, char **argv) {
                 if ((int)which >= n_imgs) { fprintf(stderr, "image placeholder without an image\n"); exit_code = 1; break; }
                 const lmq_vision_image *im = &imgs[which]; const uint32_t base = lmq_session_next_position(s);
                 for (int k = 0; k < im->n_tokens && !exit_code;) {
-                    const int B = no_batch ? 1 : (im->n_tokens - k < 64 ? im->n_tokens - k : 64);
-                    lmq_prefill_item items[64];
+                    const int B = no_batch ? 1 : (im->n_tokens - k < LMQ_PREFILL_BLOCK ? im->n_tokens - k : LMQ_PREFILL_BLOCK);
+                    lmq_prefill_item items[LMQ_PREFILL_BLOCK];
                     for (int b = 0; b < B; b++) { const int r = (k + b) / im->grid_w, c = (k + b) % im->grid_w; items[b] = (lmq_prefill_item){ 0, im->embd + (size_t)(k + b) * D, true, { base, base + (uint32_t)r, base + (uint32_t)c } }; }
                     if (!lmq_prefill(m, s, items, (size_t)B)) { fprintf(stderr, "\nforward failed in image %zu\n", which); exit_code = 1; break; }
                     k += B; done_slots += B;
@@ -297,9 +297,9 @@ int main(int argc, char **argv) {
             }
             /* a run of plain tokens; the last prompt token goes alone through lmq_forward for its logits */
             int64_t run = 0;
-            while (!no_batch && run < 64 && i + run < todo - 1 && !(pad >= 0 && ids[nfed + (size_t)run] == pad)) run++;
+            while (!no_batch && run < LMQ_PREFILL_BLOCK && i + run < todo - 1 && !(pad >= 0 && ids[nfed + (size_t)run] == pad)) run++;
             if (run > 0) {
-                lmq_prefill_item items[64];
+                lmq_prefill_item items[LMQ_PREFILL_BLOCK];
                 for (int64_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[nfed + (size_t)b], NULL, false, { 0, 0, 0 } };
                 if (!lmq_prefill(m, s, items, (size_t)run)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
             } else {

@@ -82,6 +82,8 @@ typedef struct { uint32_t token; const float *embd; bool has_rp; uint32_t rp[3];
  * exactly that). The caller feeds the last prompt token with lmq_forward when it needs logits. The caller
  * advances positions after an image (lmq_session_skip_positions) between items as usual: a block may not
  * contain an image's trailing skip, so call lmq_prefill separately around images. */
+/* Tokens handled per block by lmq_prefill; longer inputs are split internally. */
+#define LMQ_PREFILL_BLOCK 256
 bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *items, size_t n);
 
 /* Debug hook: called after each layer of every lmq_forward with the layer index
