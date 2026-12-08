@@ -11,7 +11,7 @@ See [the plan](PLAN.md) for scope. Feasibility tools are under development. Full
 ## 2. Checkpoint loading
 
 - [ ] Verify revisions, hashes, tensor layout, precision and derivative capabilities.
-- [ ] Round-trip packed tensor values and reject unsupported codecs or incomplete required tensors.
+- [x] Round-trip packed tensor values and reject unsupported codecs or incomplete required tensors. Evidence 2026-12-08, Apple M2 Pro, macOS 26.6.2, Unsloth `252c8a4e` UD-IQ1_S: `make test-gguf GGML_LIB=<llama.cpp b12977 libggml-base.dylib> MODEL_DIR=<dir>` dequantizes 23 codecs bit-for-bit against ggml (random blocks plus 1,735 real rows), refuses unsupported codecs and missing, unknown, duplicate or mis-shaped tensors by name. Packed values are read and decoded, not re-encoded.
 
 ## 3. Single-token inference
 
