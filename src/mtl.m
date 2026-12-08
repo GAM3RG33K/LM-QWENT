@@ -119,7 +119,10 @@ static id<MTLComputePipelineState> pipeline(const char *prefix, const kinfo *k, 
     return ps;
 }
 
-struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; };
+struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; int tag; };
+static double g_gpu_sec[8]; static NSObject *g_lock;
+void lmq_mtl_set_tag(lmq_mtl_cmd *c, int tag) { if (c) c->tag = tag & 7; }
+double lmq_mtl_gpu_seconds(int tag) { @synchronized (g_lock) { return g_gpu_sec[tag & 7]; } }
 
 lmq_mtl_cmd *lmq_mtl_begin(void) {
     if (!lmq_mtl_available()) return NULL;
@@ -202,6 +205,9 @@ bool lmq_mtl_commit(lmq_mtl_cmd *c, bool wait) {
     bool ok = !c->failed;
     [c->enc endEncoding];
     if (ok) {
+        const int tag = c->tag;
+        if (!g_lock) g_lock = [NSObject new];
+        [c->cb addCompletedHandler:^(id<MTLCommandBuffer> cb) { @synchronized (g_lock) { g_gpu_sec[tag] += cb.GPUEndTime - cb.GPUStartTime; } }];
         [c->cb commit];
         g_last = c->cb;
         if (wait) { [c->cb waitUntilCompleted]; ok = c->cb.status == MTLCommandBufferStatusCompleted; }

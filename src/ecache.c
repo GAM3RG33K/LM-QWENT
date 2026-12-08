@@ -10,6 +10,7 @@ struct lmq_ecache {
     uint64_t reserved;
     uint32_t slot_bytes, n_slots, n_keys;
     uint8_t *mem;
+    void (*release)(void *);  /* NULL: free() */
     int32_t *slot_of_key;     /* key -> slot or -1 */
     int32_t *key_of_slot;     /* slot -> key or -1 */
     uint8_t *fresh;           /* slot was filled by a prefetch and not yet looked up (that lookup is not a hit) */
@@ -29,7 +30,9 @@ static void push_front(lmq_ecache *c, int32_t s) {
     c->head = s;
 }
 
-lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys) {
+lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys) { return lmq_ecache_new_with(ledger, capacity_bytes, slot_bytes, n_keys, NULL, NULL); }
+
+lmq_ecache *lmq_ecache_new_with(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys, void *(*alloc)(size_t), void (*release)(void *)) {
     if (!ledger || !slot_bytes || !n_keys) return NULL;
     uint64_t n = capacity_bytes / slot_bytes;
     if (n < 1) n = 1;
@@ -39,7 +42,8 @@ lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t
     lmq_ecache *c = calloc(1, sizeof *c);
     if (!c) { lmq_budget_release(ledger, total); return NULL; }
     c->ledger = ledger; c->reserved = total; c->slot_bytes = slot_bytes; c->n_slots = (uint32_t)n; c->n_keys = n_keys;
-    c->mem = malloc((size_t)total);
+    c->release = alloc ? release : NULL;
+    c->mem = alloc ? alloc((size_t)total) : malloc((size_t)total);
     c->slot_of_key = malloc(sizeof(int32_t) * n_keys);
     c->key_of_slot = malloc(sizeof(int32_t) * (size_t)n);
     c->prev = malloc(sizeof(int32_t) * (size_t)n); c->next = malloc(sizeof(int32_t) * (size_t)n); c->fresh = calloc((size_t)n, 1);
@@ -54,7 +58,8 @@ lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t
 void lmq_ecache_free(lmq_ecache *c) {
     if (!c) return;
     if (c->ledger) lmq_budget_release(c->ledger, c->reserved);
-    free(c->mem); free(c->slot_of_key); free(c->key_of_slot); free(c->prev); free(c->next); free(c->fresh);
+    if (c->release) c->release(c->mem); else free(c->mem);
+    free(c->slot_of_key); free(c->key_of_slot); free(c->prev); free(c->next); free(c->fresh);
     free(c);
 }
 
@@ -156,3 +161,5 @@ bool lmq_ecache_prefetch(lmq_ecache *c, size_t n, const uint32_t *keys, const in
     lmq_prefetch *h = lmq_ecache_prefetch_begin(c, n, keys, fds, offsets, nbytes, NULL);
     return h ? lmq_prefetch_end(h) : false;
 }
+
+const uint8_t *lmq_ecache_slab(const lmq_ecache *c, uint32_t *slot_bytes) { if (slot_bytes) *slot_bytes = c->slot_bytes; return c->mem; }

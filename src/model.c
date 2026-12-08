@@ -15,7 +15,8 @@
 #include "budget.h"
 #include "ecache.h"
 #include "gdn.h"
-#include "gpu.h"
+#include "mtl.h"
+#include "mtl_ops.h"
 #include "gguf.h"
 #include "iquant.h"
 #include "linear.h"
@@ -23,12 +24,21 @@
 #include "ngram.h"
 #include "qwen4.h"
 #include "qwen4_ops.h"
+#include "routing.h"
 
 #define MAXL LMQ_QWEN4_MAX_LAYERS
 #define MAXSHARDS 8
 #define FAIL(...) do { if (msg && msg_size) snprintf(msg, msg_size, __VA_ARGS__); goto fail; } while (0)
 
 typedef struct { const lmq_model *m; uint32_t layer; } expert_ctx;
+
+/* GPU decode state: activations and scratch in shared memory (one token at a time). */
+typedef struct {
+    float *streams, *cur, *cur2, *blk, *inj1, *inj2, *mixed, *logits_r, *logits;
+    float *s_hc, *s_gdn, *s_attn, *s_moe;
+    int32_t *ids; float *wts;
+    const uint8_t *slab; uint32_t slot_bytes;
+} gpu_ctx;
 
 typedef struct {
     bool recurrent;
@@ -53,6 +63,8 @@ struct lmq_model {
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
     uint32_t ple_ngram_vocab, max_context;
     bool gpu, compat, mtp;
+    uint8_t *arena; size_t arena_used, arena_cap;   /* GPU mode: all hot weights and vectors live here */
+    gpu_ctx *gx;                                    /* non-NULL in GPU mode */
     lmq_attn_cache_opts kvopt; char *kv_dir;
     lmq_weight mtp_eh; const float *mtp_enorm, *mtp_hnorm; lmq_hc_mix_weights mtp_head;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
@@ -78,26 +90,33 @@ static const lmq_gguf_tensor *find(const lmq_model *m, const char *name, size_t 
     return NULL;
 }
 
-static bool wt(const lmq_model *m, const char *name, lmq_weight *w) {
+static void *arena_put(lmq_model *m, const void *src, size_t n) {
+    const size_t off = (m->arena_used + 63) & ~(size_t)63;
+    if (!m->arena || off + n > m->arena_cap) return NULL;
+    memcpy(m->arena + off, src, n);
+    m->arena_used = off + n;
+    return m->arena + off;
+}
+
+static bool wt(lmq_model *m, const char *name, lmq_weight *w) {
     size_t s; const lmq_gguf_tensor *t = find(m, name, &s);
     if (!t || t->n_dims != 2 || !t->nbytes) return false;
     *w = (lmq_weight){ t->type, t->dims[1], t->dims[0], m->map[s] + t->abs_offset };
-    if (m->gpu) { /* register just this tensor's pages so a dispatch binds only what it reads */
-        size_t pg = (size_t)getpagesize();
-        uintptr_t lo = (uintptr_t)w->data & ~(uintptr_t)(pg - 1), hi = ((uintptr_t)w->data + t->nbytes + pg - 1) & ~(uintptr_t)(pg - 1);
-        if (hi > (uintptr_t)m->map[s] + m->maplen[s]) hi = (uintptr_t)m->map[s] + m->maplen[s];
-        if (lmq_gpu_supports(t->type) && hi > lo) lmq_gpu_register_region((void *)lo, hi - lo);
+    if (m->arena && strcmp(name, "token_embd.weight") && strcmp(name, "per_layer_token_embd.weight")) {   /* the two big tables stay on disk */
+        void *p = arena_put(m, w->data, t->nbytes);
+        if (!p) return false;
+        w->data = p;
     }
     return true;
 }
 
-/* float vector: zero-copy for F32 (offsets are 32-byte aligned), converted copy otherwise */
+/* float vector: zero-copy for F32 (offsets are 32-byte aligned), converted copy otherwise; GPU mode copies into the arena */
 static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
     size_t s; const lmq_gguf_tensor *t = find(m, name, &s);
     if (!t || !t->nbytes) return NULL;
     uint64_t n = 1; for (uint32_t d = 0; d < t->n_dims; d++) n *= t->dims[d];
     if (n != expect_n) return NULL;
-    if (t->type == LMQ_TYPE_F32) return (const float *)(const void *)(m->map[s] + t->abs_offset);
+    if (t->type == LMQ_TYPE_F32) return m->arena ? (const float *)arena_put(m, m->map[s] + t->abs_offset, n * sizeof(float)) : (const float *)(const void *)(m->map[s] + t->abs_offset);
     if (m->n_owned >= 256) return NULL;
     float *f = malloc(n * sizeof *f);
     size_t rb = lmq_gguf_row_bytes(t->type, t->dims[0]);
@@ -105,12 +124,12 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
     uint64_t rows = n / t->dims[0];
     for (uint64_t r = 0; r < rows; r++)
         if (!lmq_dequant_row(t->type, m->map[s] + t->abs_offset + r * rb, rb, f + r * t->dims[0], t->dims[0])) { free(f); return NULL; }
+    if (m->arena) { const float *r = (const float *)arena_put(m, f, n * sizeof *f); free(f); return r; }
     m->owned[m->n_owned++] = f;
     return f;
 }
 
-static bool gpu_hook(const lmq_weight *w, const float *x, float *y) { return lmq_gpu_matvec(w->type, w->rows, w->cols, w->data, x, y); }
-
+static double g_t_gwait, g_t_ghost, g_t_gcpu_total; static unsigned long g_n_gpu_tokens;
 static double g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -169,7 +188,8 @@ static bool expert_fetch(void *ctx, int which, uint32_t e, lmq_weight *out) {
 void lmq_model_close(lmq_model *m) {
     if (!m) return;
     lmq_ecache_free(m->ecache); free(m->kv_dir);
-    if (m->gpu) lmq_set_matvec_hook(NULL);
+    if (m->gx) { gpu_ctx *g = m->gx; float *fl[] = { g->streams, g->cur, g->cur2, g->blk, g->inj1, g->inj2, g->mixed, g->logits_r, g->logits, g->s_hc, g->s_gdn, g->s_attn, g->s_moe, g->wts }; for (size_t i = 0; i < sizeof fl / sizeof *fl; i++) lmq_mtl_free(fl[i]); lmq_mtl_free(g->ids); free(g); }
+    if (m->arena) lmq_mtl_free(m->arena);
     lmq_tokenizer_free(m->tok);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
     for (size_t i = 0; i < m->n; i++) {
@@ -214,8 +234,10 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (opts && opts->kv_ssd_dir) { m->kv_dir = strdup(opts->kv_ssd_dir); m->kvopt.ssd_dir = m->kv_dir; m->kvopt.resident_pages = opts->kv_resident_pages ? opts->kv_resident_pages : 8; }
     lmq_set_ggml_compat(m->compat);
     if (opts && opts->use_gpu) {
-        if (!lmq_gpu_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
+        if (!lmq_mtl_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
+        if (opts->kv_ssd_dir) FAIL("the GPU path keeps the attention cache in memory: do not combine --gpu with --kv-dir");
         m->gpu = true;
+        lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
     }
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
     { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
@@ -231,6 +253,18 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (m->mtp && c->mtp_layers != 1) FAIL("MTP requested but the checkpoint has %u MTP layers (expected 1)", c->mtp_layers);
     const uint32_t bind_layers = m->run_layers + (m->mtp ? 1u : 0u);
     char nm[128];
+    if (m->gpu) {      /* every hot weight and vector is copied once into shared memory the GPU reads in place */
+        uint64_t need = 0;
+        for (size_t i = 0; i < m->n; i++) for (uint64_t k = 0; k < m->g[i]->tensor_count; k++) {
+            const lmq_gguf_tensor *t = &m->g[i]->tensors[k];
+            bool mtp = !strncmp(t->name, "blk.", 4) && (uint32_t)atoi(t->name + 4) >= bind_layers;
+            if (mtp || strstr(t->name, "_exps.weight") || !strcmp(t->name, "per_layer_token_embd.weight") || !strcmp(t->name, "token_embd.weight")) continue;
+            need += t->nbytes + 64;
+        }
+        m->arena_cap = (size_t)need + (160u << 20);
+        m->arena = lmq_mtl_alloc(m->arena_cap);
+        if (!m->arena) FAIL("cannot allocate %.2f GB of GPU memory for the weights", (double)m->arena_cap / 1e9);
+    }
     for (uint32_t il = 0; il < bind_layers; il++) {
         layer_t *L = &m->layer[il];
         L->recurrent = c->recurrent[il];
@@ -263,7 +297,8 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         WT("ffn_gate_inp.weight", mo->router);
         { size_t sh; const lmq_gguf_tensor *gt = find(m, N("ffn_gate_inp_shexp.weight"), &sh);   /* stored as a 1-D F32 vector of n_embd */
           if (!gt || gt->n_dims != 1 || gt->type != LMQ_TYPE_F32 || gt->dims[0] != E) FAIL("cannot bind %s", nm);
-          mo->shared_gate_in = (lmq_weight){ LMQ_TYPE_F32, 1, E, m->map[sh] + gt->abs_offset }; }
+          mo->shared_gate_in = (lmq_weight){ LMQ_TYPE_F32, 1, E, m->map[sh] + gt->abs_offset };
+          if (m->arena) { mo->shared_gate_in.data = arena_put(m, mo->shared_gate_in.data, E * sizeof(float)); if (!mo->shared_gate_in.data) FAIL("GPU memory exhausted"); } }
         WT("ffn_gate_shexp.weight", mo->shared_gate); WT("ffn_up_shexp.weight", mo->shared_up); WT("ffn_down_shexp.weight", mo->shared_down);
         { size_t s;
           L->gate_exps = find(m, N("ffn_gate_exps.weight"), &s); L->exp_shard[0] = s;
@@ -336,10 +371,28 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         uint64_t want = o.expert_cache_bytes ? o.expert_cache_bytes : avail;
         if (want > expert_total) want = expert_total;
         if (want > avail) FAIL("capacity error: expert cache of %.2f GB does not fit (%.2f GB left)", (double)want / 1e9, (double)avail / 1e9);
-        m->ecache = lmq_ecache_new(&m->ledger, want, slot, m->cfg.n_expert * 3u * bind_layers);
-        if (!m->ecache) FAIL("capacity error: expert cache could not be reserved");
+        m->ecache = m->gpu ? lmq_ecache_new_with(&m->ledger, want, slot, m->cfg.n_expert * 3u * bind_layers, lmq_mtl_alloc, lmq_mtl_free) : lmq_ecache_new(&m->ledger, want, slot, m->cfg.n_expert * 3u * bind_layers);
+        if (!m->ecache) FAIL("capacity error: expert cache could not be reserved%s", m->gpu ? " in GPU-visible memory" : "");
     }
-    if (m->gpu) lmq_set_matvec_hook(gpu_hook); else lmq_set_matvec_hook(NULL);
+    lmq_set_matvec_hook(NULL);
+    if (m->gpu) {
+        gpu_ctx *g = calloc(1, sizeof *g); m->gx = g;
+        if (!g) FAIL("out of memory");
+        size_t hcs = lmq_mtl_hc_scratch_floats(&m->head_mix), gdns = 0, attns = 0, moes = 0;
+        for (uint32_t il = 0; il < bind_layers; il++) {
+            size_t t = lmq_mtl_hc_scratch_floats(&m->layer[il].attn_mix); if (t > hcs) hcs = t;
+            if (m->layer[il].recurrent) { t = lmq_mtl_gdn_scratch_floats(&m->layer[il].gdn); if (t > gdns) gdns = t; }
+            else { t = lmq_mtl_attn_scratch_floats(&m->layer[il].attn); if (t > attns) attns = t; }
+            t = lmq_mtl_moe_scratch_floats(&m->layer[il].moe); if (t > moes) moes = t;
+        }
+        const uint32_t U = c->n_expert_used;
+        g->streams = lmq_mtl_alloc(HD * 4); g->cur = lmq_mtl_alloc(E * 4); g->cur2 = lmq_mtl_alloc(E * 4); g->blk = lmq_mtl_alloc(E * 4); g->inj1 = lmq_mtl_alloc(64); g->inj2 = lmq_mtl_alloc(64);
+        g->mixed = lmq_mtl_alloc(E * 4); g->logits_r = lmq_mtl_alloc((size_t)c->n_expert * 4); g->logits = lmq_mtl_alloc((size_t)c->vocab * 4);
+        g->s_hc = lmq_mtl_alloc(hcs * 4); g->s_gdn = lmq_mtl_alloc((gdns + 16) * 4); g->s_attn = lmq_mtl_alloc((attns + 16) * 4); g->s_moe = lmq_mtl_alloc(moes * 4);
+        g->ids = lmq_mtl_alloc(3 * U * 4); g->wts = lmq_mtl_alloc(U * 4);
+        g->slab = lmq_ecache_slab(m->ecache, &g->slot_bytes);
+        if (!g->streams || !g->cur || !g->cur2 || !g->blk || !g->inj1 || !g->inj2 || !g->mixed || !g->logits_r || !g->logits || !g->s_hc || !g->s_gdn || !g->s_attn || !g->s_moe || !g->ids || !g->wts) FAIL("cannot allocate GPU scratch memory");
+    }
     return m;
 fail:
     lmq_model_close(m);
@@ -356,11 +409,12 @@ lmq_session *lmq_session_new(const lmq_model *m) {
     s->hist = (lmq_ngram_history){ m->cfg.ple_eos, m->cfg.ple_eos };
     for (uint32_t il = 0; il < m->run_layers + (m->mtp ? 1u : 0u); il++) {
         if (m->layer[il].recurrent) {
-            s->gdn_state[il] = calloc(lmq_gdn_state_floats(&m->layer[il].gdn), sizeof(float));
+            s->gdn_state[il] = m->gx ? lmq_mtl_alloc(lmq_gdn_state_floats(&m->layer[il].gdn) * sizeof(float)) : calloc(lmq_gdn_state_floats(&m->layer[il].gdn), sizeof(float));
             s->bytes += lmq_gdn_state_floats(&m->layer[il].gdn) * sizeof(float);
             if (!s->gdn_state[il]) { lmq_session_free(s); return NULL; }
         } else {
-            if (!lmq_attn_cache_init_ex(&m->layer[il].attn, &s->acache[il], m->max_context, &m->kvopt)) { lmq_session_free(s); return NULL; }
+            lmq_attn_cache_opts ko = m->kvopt; ko.gpu = m->gx != NULL;
+            if (!lmq_attn_cache_init_ex(&m->layer[il].attn, &s->acache[il], m->max_context, &ko)) { lmq_session_free(s); return NULL; }
             s->bytes += lmq_attn_cache_bytes_ex(&m->layer[il].attn, m->max_context, &m->kvopt);
         }
     }
@@ -374,7 +428,7 @@ lmq_session *lmq_session_new(const lmq_model *m) {
 
 void lmq_session_free(lmq_session *s) {
     if (!s) return;
-    for (uint32_t i = 0; i < MAXL; i++) { free(s->gdn_state[i]); lmq_attn_cache_free(&s->acache[i]); }
+    for (uint32_t i = 0; i < MAXL; i++) { if (s->m && s->m->gx) lmq_mtl_free(s->gdn_state[i]); else free(s->gdn_state[i]); lmq_attn_cache_free(&s->acache[i]); }
     free(s->ple_hist); free(s->ple_emb); free(s->h_last);
     free(s);
 }
@@ -434,7 +488,7 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
 }
 
 /* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
-void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
+void lmq_prof_report(void) { if (g_n_gpu_tokens) fprintf(stderr, "prof gpu: %lu tokens: encode dense half %.2f s, wait for dense half + router %.2f s, host routing + expert reads %.2f s; GPU busy: gdn layers %.2f s, attention layers %.2f s, expert step %.2f s, head %.2f s\n", g_n_gpu_tokens, g_t_ghost, g_t_gwait, g_t_gcpu_total, lmq_mtl_gpu_seconds(0), lmq_mtl_gpu_seconds(1), lmq_mtl_gpu_seconds(2), lmq_mtl_gpu_seconds(3)); if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
 
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
@@ -452,6 +506,57 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
     return ok;
 }
 
+/* ---- GPU token: dense half and router in one command buffer, host expert selection, expert step in a second ---- */
+
+static bool gpu_layers(const lmq_model *m, lmq_session *s, const float *ple_emb, const uint32_t *rp, bool want_logits, float *logits_out) {
+    gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t E = c->n_embd, HC = c->hc_count, U = c->n_expert_used; const size_t HD = (size_t)E * HC;
+    for (uint32_t il = 0; il < m->run_layers; il++) {
+        const layer_t *L = &m->layer[il];
+        if (il == c->ple_layer) { lmq_mtl_sync(); if (!lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, g->streams)) return false; }
+        double t0 = wall();
+        lmq_mtl_cmd *cb = lmq_mtl_begin(); lmq_mtl_set_tag(cb, L->recurrent ? 0 : 1);
+        bool ok = cb && lmq_mtl_enc_hc_mix(cb, &L->attn_mix, g->streams, g->cur, g->inj1, g->s_hc);
+        if (ok) ok = L->recurrent ? lmq_mtl_enc_gdn(cb, &L->gdn, s->gdn_state[il], g->cur, g->blk, g->s_gdn)
+                                  : lmq_mtl_enc_attn(cb, &L->attn, &s->acache[il], s->pos, rp, g->cur, g->blk, g->s_attn);
+        if (ok) ok = lmq_mtl_enc_hc_combine(cb, g->streams, g->blk, g->inj1, E, HC) &&
+                     lmq_mtl_enc_hc_mix(cb, &L->ffn_mix, g->streams, g->cur2, g->inj2, g->s_hc) &&
+                     lmq_mtl_enc_moe_router(cb, &L->moe, g->cur2, g->logits_r);
+        double t1 = wall();
+        if (!lmq_mtl_commit(cb, true) || !ok) return false;
+        double t2 = wall(); g_t_ghost += t1 - t0; g_t_gwait += t2 - t1;
+        size_t ids[64]; float wts[64]; uint32_t ex[64];
+        if (!lmq_qwen4_route(g->logits_r, c->n_expert, U, 1.0f, ids, wts)) return false;
+        for (uint32_t i = 0; i < U; i++) ex[i] = (uint32_t)ids[i];
+        int jobs[3 * 64]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, ex, U, jobs);
+        if (!pf) return false;
+        lmq_mtl_moe_slab sl = { 0, 0, 0, g->slab, g->slot_bytes };
+        for (uint32_t i = 0; i < U && ok; i++) for (int k = 0; k < 3; k++) {
+            lmq_weight w;
+            if (!L->moe.fetch(L->moe.fetch_ctx, k, ex[i], &w)) { ok = false; break; }
+            const uint32_t slot = (uint32_t)(((const uint8_t *)w.data - g->slab) / g->slot_bytes);
+            g->ids[k * U + i] = (int32_t)slot;
+            if (k == 0) sl.type_gate = w.type; else if (k == 1) sl.type_up = w.type; else sl.type_down = w.type;
+        }
+        if (!L->moe.prefetch_end(pf) || !ok) return false;
+        for (uint32_t i = 0; i < U; i++) g->wts[i] = wts[i];
+        g_t_gcpu_total += wall() - t2;
+        lmq_mtl_cmd *c2 = lmq_mtl_begin(); lmq_mtl_set_tag(c2, 2);
+        if (!c2 || !lmq_mtl_enc_moe_experts(c2, &L->moe, &sl, g->ids, g->wts, g->cur2, g->streams, g->inj2, HC, g->s_moe)) { if (c2) lmq_mtl_commit(c2, false); return false; }
+        if (!lmq_mtl_commit(c2, false)) return false;
+    }
+    if (want_logits) {
+        lmq_mtl_cmd *cb = lmq_mtl_begin(); lmq_mtl_set_tag(cb, 3);
+        bool ok = cb && lmq_mtl_enc_hc_mix(cb, &m->head_mix, g->streams, g->mixed, NULL, g->s_hc) &&
+                  lmq_mtl_enc_mv(cb, m->output.type, m->output.data, m->output.rows, m->output.cols, g->mixed, g->logits);
+        if (!lmq_mtl_commit(cb, true) || !ok) return false;
+        memcpy(logits_out, g->logits, (size_t)c->vocab * 4);
+    } else lmq_mtl_sync();
+    memcpy(s->h_last, g->streams, HD * sizeof(float));
+    g_n_gpu_tokens++;
+    return true;
+}
+
 /* One token through the stack. embd (n_embd floats) replaces the token-embedding row when given;
  * `token` then only feeds the PLE n-gram hash. rp: rotary positions, or NULL for the session's
  * next text position (which advances). */
@@ -460,7 +565,9 @@ static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, con
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
     if (token >= c->vocab || n_layers > m->run_layers || s->pos >= m->max_context) return false;
-    float *emb = malloc(E * 4), *streams = malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
+    const bool gpu_path = m->gx && n_layers == m->run_layers && !g_hook && !g_rhook && !lmq_debug_enabled() && s->pos < 2048;
+    if (m->gx && !gpu_path) lmq_mtl_sync();
+    float *emb = malloc(E * 4), *streams = m->gx ? m->gx->streams : malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
     float *ple_emb = malloc((size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS * 4);
     float inject[16];
     bool ok = emb && streams && cur && blk && ffn && ple_emb && HC <= 16;
@@ -486,6 +593,9 @@ static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, con
         }
         if (ok) { s->hist = h; LMQ_DBG("ple_embd", ple_emb, (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS); }
     }
+    if (ok && gpu_path) {
+        ok = gpu_layers(m, s, ple_emb, rp, logits != NULL, logits);
+    } else {
     for (uint32_t il = 0; il < n_layers && ok; il++) ok = layer_body(m, s, il, s->pos, rp, ple_emb, streams, cur, blk, ffn, inject);
     if (ok && n_layers == m->run_layers) {
         memcpy(s->h_last, streams, HD * sizeof *streams);
@@ -493,8 +603,9 @@ static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, con
     } else if (ok && logits) {
         memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
     }
+    }
     if (ok) { s->pos++; if (!rp_in) s->next_pos++; }
-    free(emb); free(streams); free(cur); free(blk); free(ffn); free(ple_emb);
+    free(emb); if (!m->gx) free(streams); free(cur); free(blk); free(ffn); free(ple_emb);
     return ok;
 }
 
@@ -518,6 +629,7 @@ bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it,
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
     if (HC > 16) return false;
+    if (m->gx) lmq_mtl_sync();
     if (g_hook || g_rhook || lmq_debug_enabled()) {            /* observers expect one token at a time */
         for (size_t i = 0; i < n; i++) {
             bool ok = it[i].embd ? forward_core(m, s, c->ple_image, it[i].embd, it[i].has_rp ? it[i].rp : NULL, m->run_layers, NULL) : forward_core(m, s, it[i].token, NULL, NULL, m->run_layers, NULL);
@@ -587,6 +699,7 @@ bool lmq_layerwise_begin(const lmq_model *m, lmq_session *s, uint32_t token, flo
 bool lmq_layerwise_run(const lmq_model *m, lmq_session *s, uint32_t layer, float *streams) {
     const lmq_qwen4_config *c = &m->cfg;
     if (layer >= m->run_layers || c->hc_count > 16) return false;
+    if (m->gx) lmq_mtl_sync();
     const uint32_t E = c->n_embd;
     float *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4), inject[16];
     bool ok = cur && blk && ffn && layer_body(m, s, layer, s->pos, NULL, s->ple_emb, streams, cur, blk, ffn, inject);
@@ -600,6 +713,7 @@ const float *lmq_session_last_h(const lmq_session *s) { return s->h_last; }
 
 bool lmq_mtp_step(const lmq_model *m, lmq_session *s, uint32_t token, const float *h_in, uint32_t pos, float *logits, float *h_out) {
     if (!m->mtp || !logits || token >= m->cfg.vocab || pos >= m->max_context) return false;
+    if (m->gx) lmq_mtl_sync();
     const lmq_qwen4_config *c = &m->cfg; const uint32_t E = c->n_embd, HC = c->hc_count; const size_t HD = (size_t)E * HC;
     float *emb = malloc(E * 4), *hn = malloc(HD * 4), *cat = malloc(2ull * E * 4), *res = malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
     float inject[16];

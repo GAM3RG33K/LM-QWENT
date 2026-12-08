@@ -48,7 +48,7 @@ int main(void) {
     float (*x)[E] = malloc(sizeof(float[E]) * T); for (int t = 0; t < T; t++) fill(x[t], E, 1.0);
     for (int half = 0; half < 2; half++) {
         float *keep[10]; lmq_attn a = make(half != 0, keep);
-        lmq_attn_cache ram, ssd; lmq_attn_cache_opts o = { 8, 2, dir };
+        lmq_attn_cache ram, ssd; lmq_attn_cache_opts o = { 8, 2, dir, false };
         CHECK(lmq_attn_cache_init(&a, &ram, 256) && lmq_attn_cache_init_ex(&a, &ssd, 256, &o), "cache init");
         CHECK(files_in(dir) == 0, "spill file left visible in the directory");
         float (*r1)[E] = run(&a, &ram, x, T), (*r2)[E] = run(&a, &ssd, x, T);
@@ -75,7 +75,7 @@ int main(void) {
       free(r32); free(r16); lmq_attn_cache_free(&c32); lmq_attn_cache_free(&c16); for (int i = 0; i < 10; i++) { free(ka[i]); free(kb[i]); } }
 
     /* full disk: writes fail, the call reports it, and repeating the call after space returns gives the same answers */
-    { float *keep[10]; rng = 0xAB; lmq_attn a = make(false, keep); lmq_attn_cache ref, c; lmq_attn_cache_opts o = { 8, 2, dir };
+    { float *keep[10]; rng = 0xAB; lmq_attn a = make(false, keep); lmq_attn_cache ref, c; lmq_attn_cache_opts o = { 8, 2, dir, false };
       lmq_attn_cache_init(&a, &ref, 256); lmq_attn_cache_init_ex(&a, &c, 256, &o);
       float (*want)[E] = run(&a, &ref, x, 60);
       struct rlimit old, lim; getrlimit(RLIMIT_FSIZE, &old); lim = old; lim.rlim_cur = (rlim_t)c.page_bytes * 3;   /* room for three pages */
@@ -93,7 +93,7 @@ int main(void) {
       (void)out; free(want); free(got); lmq_attn_cache_free(&ref); lmq_attn_cache_free(&c); for (int i = 0; i < 10; i++) free(keep[i]); }
 
     /* damaged spill file: a page that cannot be read back is an error, not wrong numbers */
-    { float *keep[10]; rng = 0xCD; lmq_attn a = make(false, keep); lmq_attn_cache c; lmq_attn_cache_opts o = { 8, 2, dir }; lmq_attn_cache_init_ex(&a, &c, 256, &o);
+    { float *keep[10]; rng = 0xCD; lmq_attn a = make(false, keep); lmq_attn_cache c; lmq_attn_cache_opts o = { 8, 2, dir, false }; lmq_attn_cache_init_ex(&a, &c, 256, &o);
       float out[E]; for (int t = 0; t < 80; t++) if (!lmq_attn_forward(&a, &c, (uint32_t)t, x[t], out)) { fails++; printf("setup failed\n"); }
       if (ftruncate(c.kv.fd, 0) != 0) { fails++; }
       bool ok = lmq_attn_forward(&a, &c, 80, x[80], out);

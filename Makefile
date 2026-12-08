@@ -106,7 +106,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/json.c src/kv.c src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qdot.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/json.c src/kv.c src/model.c src/debug.c src/mtl.m src/mtl_ops.c src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qdot.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
@@ -141,13 +141,6 @@ test-linear: $(BUILD)/test-linear
 
 $(BUILD)/test-ecache: tests/ecache.c src/ecache.c src/ecache.h src/budget.c | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/ecache.c src/ecache.c src/budget.c -o $@
-
-$(BUILD)/test-gpu: tests/gpu.c src/gpu.m src/gpu.h src/linear.c src/qdot.c src/gguf.c src/iquant.c | $(BUILD)
-	$(CC) -O2 $(WARN) -fobjc-arc -Isrc tests/gpu.c src/gpu.m src/linear.c src/qdot.c src/gguf.c src/iquant.c -framework Foundation -framework Metal -lm -o $@
-
-.PHONY: test-gpu
-test-gpu: $(BUILD)/test-gpu
-	$(BUILD)/test-gpu $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 
 $(BUILD)/lmq-session: tests/session.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/session.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm \
@@ -230,3 +223,7 @@ $(BUILD)/test-mtl-ops: tests/mtl_ops.c src/mtl_ops.c src/mtl_ops.h src/mtl.m src
 .PHONY: test-mtl-ops
 test-mtl-ops: $(BUILD)/test-mtl-ops
 	$(BUILD)/test-mtl-ops
+
+# GPU token path vs CPU path logits on the real model: build/lmq-gpuparity MODEL_DIR [N_PROMPT] [N_GEN]
+$(BUILD)/lmq-gpuparity: tests/gpuparity.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/gpuparity.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@

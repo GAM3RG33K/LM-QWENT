@@ -37,6 +37,9 @@ bool lmq_mtl_enc(lmq_mtl_cmd *c, const char *kernel, const void *params, size_t 
 
 /* Commits and optionally waits; the command is released. Returns false when the device reported an error. */
 bool lmq_mtl_commit(lmq_mtl_cmd *c, bool wait);
+/* GPU busy time (GPUEndTime - GPUStartTime) summed per tag of committed commands; tags 0..7. */
+void lmq_mtl_set_tag(lmq_mtl_cmd *c, int tag);
+double lmq_mtl_gpu_seconds(int tag);
 /* Blocks until every committed command has finished. */
 void lmq_mtl_sync(void);
 

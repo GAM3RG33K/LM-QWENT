@@ -18,7 +18,11 @@ typedef struct { uint64_t hits, misses, evictions, bytes_read; uint32_t slots, u
 /* Slots hold up to slot_bytes each; at least one slot is created. Returns NULL
  * when the ledger cannot reserve the bytes or on allocation failure. */
 lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys);
+/* Same, with the slot memory obtained from alloc (GPU-visible shared memory) and released with release. */
+lmq_ecache *lmq_ecache_new_with(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys, void *(*alloc)(size_t), void (*release)(void *));
 void lmq_ecache_free(lmq_ecache *c);
+/* Slot memory and slot size, for kernels that index slots directly; slot_of is the slot holding key, or -1. */
+const uint8_t *lmq_ecache_slab(const lmq_ecache *c, uint32_t *slot_bytes);
 
 /* Returns the bytes of the key's slice, reading offset..offset+nbytes from fd on a
  * miss. The pointer stays valid until the next call. NULL on a bad key, a slice
