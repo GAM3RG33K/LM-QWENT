@@ -250,6 +250,9 @@ size_t lmq_session_bytes(const lmq_session *s) { return s->bytes; }
 
 /* ---- forward ---- */
 
+static lmq_layer_hook g_hook; static void *g_hook_ctx;
+void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx) { g_hook = fn; g_hook_ctx = ctx; }
+
 #ifdef LMQ_DEBUG
 #include <math.h>
 #define STAGE(name, buf, n, il) do { size_t bad_ = 0; double mx_ = 0; for (size_t i_ = 0; i_ < (size_t)(n); i_++) { if (!isfinite((buf)[i_])) bad_++; else if (fabs((buf)[i_]) > mx_) mx_ = fabs((buf)[i_]); } \
@@ -301,6 +304,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
         if (ok) ok = lmq_moe_forward(&L->moe, cur, ffn, NULL);
         STAGE("moe_out", ffn, E, il);
         if (ok) lmq_hc_combine(streams, ffn, inject, E, HC);
+        if (ok && g_hook) g_hook(g_hook_ctx, il, streams, HD);
     }
     if (ok && n_layers == m->run_layers) {
         if (logits) ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL) && lmq_matvec(&m->output, cur, logits); /* NULL: prefill, skip the head */

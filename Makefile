@@ -118,3 +118,8 @@ test-chat: $(BUILD)/test-chat
 
 $(BUILD)/lmq: src/main.c $(MODEL_SRC) src/chat.c src/model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc src/main.c src/chat.c $(MODEL_SRC) -lm -o $@
+
+# Reference comparison tool for the scheduled full-model session (loads the whole model twice).
+$(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/compare.c src/chat.c $(MODEL_SRC) -lm \
+		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@

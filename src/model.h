@@ -34,4 +34,10 @@ size_t lmq_session_bytes(const lmq_session *s);
  * window, or a failed weight read or shape check. */
 bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits);
 
+/* Debug hook: called after each layer of every lmq_forward with the layer index
+ * and the hc*n_embd residual streams. Used by the reference comparison to find the
+ * first layer that diverges. Pass NULL to remove. Not thread-safe. */
+typedef void (*lmq_layer_hook)(void *ctx, uint32_t layer, const float *streams, size_t count);
+void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx);
+
 #endif
