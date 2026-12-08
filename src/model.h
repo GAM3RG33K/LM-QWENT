@@ -13,6 +13,7 @@ typedef struct lmq_session lmq_session;
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 1 GB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */
+    uint32_t max_context;         /* positions per session; 0 selects 2048. Attention caches grow with it (about 47 KB per position) */
 } lmq_model_options;
 
 typedef struct {
@@ -38,7 +39,7 @@ void lmq_model_close(lmq_model *m);
 const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m);
 uint32_t lmq_model_vocab(const lmq_model *m);
 uint32_t lmq_model_layers(const lmq_model *m);    /* layers run per token (MTP layer excluded) */
-uint32_t lmq_model_window(const lmq_model *m);    /* longest context supported (dense attention window) */
+uint32_t lmq_model_window(const lmq_model *m);    /* positions a session can hold (the max_context option) */
 
 /* One sequence: recurrent state, attention caches, PLE history, position. */
 lmq_session *lmq_session_new(const lmq_model *m);

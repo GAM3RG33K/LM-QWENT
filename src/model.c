@@ -47,7 +47,7 @@ struct lmq_model {
     lmq_hc_mix_weights head_mix;
     lmq_ple_weights ple;
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
-    uint32_t ple_ngram_vocab;
+    uint32_t ple_ngram_vocab, max_context;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
@@ -57,7 +57,7 @@ struct lmq_session {
     const lmq_model *m;
     uint32_t pos;
     float *gdn_state[MAXL];
-    float *kcache[MAXL], *vcache[MAXL];
+    lmq_attn_cache acache[MAXL];
     float *ple_hist;
     lmq_ngram_history hist;
     size_t bytes;
@@ -126,7 +126,7 @@ void lmq_model_close(lmq_model *m) {
 const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m) { return m->tok; }
 uint32_t lmq_model_vocab(const lmq_model *m) { return m->cfg.vocab; }
 uint32_t lmq_model_layers(const lmq_model *m) { return m->run_layers; }
-uint32_t lmq_model_window(const lmq_model *m) { return m->cfg.idx_top_k; }
+uint32_t lmq_model_window(const lmq_model *m) { return m->max_context; }
 
 lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, size_t msg_size) { return lmq_model_open_ex(paths, n_shards, NULL, msg, msg_size); }
 
@@ -182,7 +182,10 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             VEC("ssm_dt.bias", c->ssm_rank, g->dt_bias); VEC("ssm_a", c->ssm_rank, g->a); VEC("ssm_norm.weight", c->ssm_state, g->norm);
         } else {
             lmq_attn *a = &L->attn;
-            *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->idx_top_k, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL };
+            uint32_t kp = c->compress_ratio[il];
+            *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL,
+                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL };
+            if (kp) { WT("indexer.q_proj.weight", a->idx_q); WT("indexer.k_proj.weight", a->idx_k); VEC("indexer.q_norm.weight", c->idx_key_len, a->idx_q_norm); VEC("indexer.k_norm.weight", c->idx_key_len, a->idx_k_norm); }
             WT("attn_q.weight", a->wq); WT("attn_k.weight", a->wk); WT("attn_v.weight", a->wv); WT("attn_output.weight", a->wo);
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
         }
@@ -223,7 +226,8 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
-        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0 };
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, 0 };
+        m->max_context = o.max_context ? o.max_context : 2048;
         if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
         uint64_t hot = 0, expert_total = 0; uint32_t slot = 0;
@@ -237,7 +241,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->hot_bytes = hot;
         uint64_t sess = 0;
         for (uint32_t il = 0; il < m->run_layers; il++)
-            sess += m->layer[il].recurrent ? (uint64_t)lmq_gdn_state_floats(&m->layer[il].gdn) * 4 : 2ull * c->idx_top_k * c->n_head_kv * c->key_len * 4;
+            sess += m->layer[il].recurrent ? (uint64_t)lmq_gdn_state_floats(&m->layer[il].gdn) * 4 : (uint64_t)lmq_attn_cache_bytes(&m->layer[il].attn, m->max_context);
         sess += (uint64_t)lmq_ple_history_floats(&m->ple) * 4 + 65536;
         m->session_bytes = sess;
         uint64_t fixed = hot + lmq_tokenizer_bytes(m->tok) + sess;
@@ -269,17 +273,14 @@ lmq_session *lmq_session_new(const lmq_model *m) {
     if (!s) return NULL;
     s->m = m;
     s->hist = (lmq_ngram_history){ m->cfg.ple_eos, m->cfg.ple_eos };
-    const lmq_qwen4_config *c = &m->cfg;
     for (uint32_t il = 0; il < m->run_layers; il++) {
         if (m->layer[il].recurrent) {
             s->gdn_state[il] = calloc(lmq_gdn_state_floats(&m->layer[il].gdn), sizeof(float));
             s->bytes += lmq_gdn_state_floats(&m->layer[il].gdn) * sizeof(float);
             if (!s->gdn_state[il]) { lmq_session_free(s); return NULL; }
         } else {
-            size_t n = (size_t)c->idx_top_k * c->n_head_kv * c->key_len;
-            s->kcache[il] = calloc(n, sizeof(float)); s->vcache[il] = calloc(n, sizeof(float));
-            s->bytes += 2 * n * sizeof(float);
-            if (!s->kcache[il] || !s->vcache[il]) { lmq_session_free(s); return NULL; }
+            if (!lmq_attn_cache_init(&m->layer[il].attn, &s->acache[il], m->max_context)) { lmq_session_free(s); return NULL; }
+            s->bytes += lmq_attn_cache_bytes(&m->layer[il].attn, m->max_context);
         }
     }
     size_t hn = lmq_ple_history_floats(&m->ple);
@@ -290,7 +291,7 @@ lmq_session *lmq_session_new(const lmq_model *m) {
 
 void lmq_session_free(lmq_session *s) {
     if (!s) return;
-    for (uint32_t i = 0; i < MAXL; i++) { free(s->gdn_state[i]); free(s->kcache[i]); free(s->vcache[i]); }
+    for (uint32_t i = 0; i < MAXL; i++) { free(s->gdn_state[i]); lmq_attn_cache_free(&s->acache[i]); }
     free(s->ple_hist);
     free(s);
 }
@@ -315,7 +316,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
     const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
-    if (token >= c->vocab || n_layers > m->run_layers || s->pos >= c->idx_top_k) return false;
+    if (token >= c->vocab || n_layers > m->run_layers || s->pos >= m->max_context) return false;
     float *emb = malloc(E * 4), *streams = malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
     float *ple_emb = malloc((size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS * 4);
     float inject[16];
@@ -345,7 +346,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
         if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
         STAGE("attn_mix", cur, E, il);
         if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
-                                  : lmq_attn_forward(&L->attn, s->kcache[il], s->vcache[il], s->pos, cur, blk);
+                                  : lmq_attn_forward(&L->attn, &s->acache[il], s->pos, cur, blk);
         STAGE("block_out", blk, E, il);
         if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
         STAGE("ffn_mix", cur, E, il);

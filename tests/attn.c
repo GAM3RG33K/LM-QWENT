@@ -35,9 +35,16 @@ static void drope(double *v, size_t rd, size_t pos, double base) {
     }
 }
 
-static void reference(const lmq_attn *a, const float *Wq, const float *Wk, const float *Wv, const float *Wo, const double *xs, size_t T, double *outs) {
+/* whole-sequence reference. Indexer: pooled keys of complete blocks (mean of the raw keys,
+ * RMS norm, rotation at the block's first position); token p sees blocks ending at or before
+ * p; keep the top_pools by relu-sum score (ties to the lower block), attend to those blocks'
+ * positions plus the incomplete current block. dense_only ignores the indexer. */
+static void reference(const lmq_attn *a, const float *Wq, const float *Wk, const float *Wv, const float *Wo,
+                      const float *Iq, const float *Ik, const double *xs, size_t T, int dense_only, double *outs, int *sparse_tokens) {
     const size_t H = a->n_head, KH = a->n_head_kv, D = a->dim, E = a->n_embd;
+    const size_t KP = a->kpool, ID = a->idx_dim, IH = a->idx_heads;
     double *K = malloc(T * KH * D * 8), *V = malloc(T * KH * D * 8), *Q = malloc(T * H * D * 8), *G = malloc(T * H * D * 8);
+    double *raw = malloc(T * (ID ? ID : 1) * 8), *pooled = calloc((T / (KP ? KP : 1) + 1) * (ID ? ID : 1), 8);
     for (size_t t = 0; t < T; t++) {
         double *qf = malloc(H * D * 2 * 8);
         dmat(Wq, H * D * 2, E, xs + t * E, qf);
@@ -48,19 +55,39 @@ static void reference(const lmq_attn *a, const float *Wq, const float *Wk, const
         free(qf);
         dmat(Wk, KH * D, E, xs + t * E, K + t * KH * D); dmat(Wv, KH * D, E, xs + t * E, V + t * KH * D);
         for (size_t h = 0; h < KH; h++) { dnorm(K + (t * KH + h) * D, D, a->k_norm, a->eps); drope(K + (t * KH + h) * D, a->rope_dims, t, a->rope_base); }
+        if (KP) dmat(Ik, ID, E, xs + t * E, raw + t * ID);
     }
+    if (KP) for (size_t j = 0; j < T / KP; j++) {
+        double *pk = pooled + j * ID;
+        for (size_t i = 0; i < ID; i++) { double sm = 0; for (size_t m = 0; m < KP; m++) sm += raw[(j * KP + m) * ID + i]; pk[i] = sm / (double)KP; }
+        dnorm(pk, ID, a->idx_k_norm, a->eps); drope(pk, a->rope_dims, j * KP, a->rope_base);
+    }
+    if (sparse_tokens) *sparse_tokens = 0;
     for (size_t t = 0; t < T; t++) {
-        double *att = malloc(H * D * 8), *sc = malloc(T * 8);
+        char *keep = calloc(t + 1, 1);
+        size_t nv = KP ? (t + 1) / KP : 0;
+        if (dense_only || !KP || nv <= a->top_pools) memset(keep, 1, t + 1);
+        else {
+            if (sparse_tokens) (*sparse_tokens)++;
+            double *iq = malloc(IH * ID * 8), *sc = malloc(nv * 8); int *used = calloc(nv, sizeof *used);
+            dmat(Iq, IH * ID, E, xs + t * E, iq);
+            for (size_t h = 0; h < IH; h++) { dnorm(iq + h * ID, ID, a->idx_q_norm, a->eps); drope(iq + h * ID, a->rope_dims, t, a->rope_base); }
+            for (size_t j = 0; j < nv; j++) { double s = 0; for (size_t h = 0; h < IH; h++) { double d = 0; for (size_t i = 0; i < ID; i++) d += iq[h * ID + i] * pooled[j * ID + i]; if (d > 0) s += d / sqrt((double)ID); } sc[j] = s; }
+            for (size_t r = 0; r < a->top_pools; r++) { size_t b = nv; for (size_t j = 0; j < nv; j++) if (!used[j] && (b == nv || sc[j] > sc[b])) b = j; used[b] = 1; for (size_t m = 0; m < KP; m++) keep[b * KP + m] = 1; }
+            for (size_t k = 0; k < (t + 1) % KP; k++) keep[t - k] = 1;
+            free(iq); free(sc); free(used);
+        }
+        double *att = malloc(H * D * 8), *sc = malloc((t + 1) * 8);
         for (size_t h = 0; h < H; h++) {
             size_t kh = h / (H / KH); double mx = -1e300;
-            for (size_t s = 0; s <= t; s++) { double d = 0; for (size_t i = 0; i < D; i++) d += Q[(t * H + h) * D + i] * K[(s * KH + kh) * D + i]; sc[s] = d / sqrt((double)D); if (sc[s] > mx) mx = sc[s]; }
-            double z = 0; for (size_t s = 0; s <= t; s++) { sc[s] = exp(sc[s] - mx); z += sc[s]; }
-            for (size_t i = 0; i < D; i++) { double o = 0; for (size_t s = 0; s <= t; s++) o += sc[s] / z * V[(s * KH + kh) * D + i]; att[h * D + i] = o * dsig(G[(t * H + h) * D + i]); }
+            for (size_t s = 0; s <= t; s++) { if (!keep[s]) continue; double d = 0; for (size_t i = 0; i < D; i++) d += Q[(t * H + h) * D + i] * K[(s * KH + kh) * D + i]; sc[s] = d / sqrt((double)D); if (sc[s] > mx) mx = sc[s]; }
+            double z = 0; for (size_t s = 0; s <= t; s++) if (keep[s]) { sc[s] = exp(sc[s] - mx); z += sc[s]; }
+            for (size_t i = 0; i < D; i++) { double o = 0; for (size_t s = 0; s <= t; s++) if (keep[s]) o += sc[s] / z * V[(s * KH + kh) * D + i]; att[h * D + i] = o * dsig(G[(t * H + h) * D + i]); }
         }
         dmat(Wo, E, H * D, att, outs + t * E);
-        free(att); free(sc);
+        free(att); free(sc); free(keep);
     }
-    free(K); free(V); free(Q); free(G);
+    free(K); free(V); free(Q); free(G); free(raw); free(pooled);
 }
 
 static double normwise(const float *a, const double *b, size_t n) {
@@ -69,23 +96,37 @@ static double normwise(const float *a, const double *b, size_t n) {
 }
 
 static void synthetic(void) {
-    enum { E = 24, H = 4, KH = 2, D = 16, RD = 8, T = 12 };
+    enum { E = 24, H = 4, KH = 2, D = 16, RD = 8, KP = 4, TOP = 3, IH = 2, ID = 8, T = 60, CAP = 64 };
     float *Wq = malloc((size_t)H * D * 2 * E * 4), *Wk = malloc((size_t)KH * D * E * 4), *Wv = malloc((size_t)KH * D * E * 4), *Wo = malloc((size_t)E * H * D * 4), *qn = malloc(D * 4), *kn = malloc(D * 4);
+    float *Iq = malloc((size_t)IH * ID * E * 4), *Ik = malloc((size_t)ID * E * 4), *iqn = malloc(ID * 4), *ikn = malloc(ID * 4);
     fill(Wq, (size_t)H * D * 2 * E, 0.5); fill(Wk, (size_t)KH * D * E, 0.5); fill(Wv, (size_t)KH * D * E, 0.5); fill(Wo, (size_t)E * H * D, 0.5); fill(qn, D, 0.5); fill(kn, D, 0.5);
-    for (int i = 0; i < D; i++) { qn[i] += 1.0f; kn[i] += 1.0f; }
-    lmq_attn a = { E, H, KH, D, RD, 64, 10000.0f, 1e-6f, { LMQ_TYPE_F32, (uint64_t)H * D * 2, E, (const uint8_t *)Wq }, { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wk },
-                   { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wv }, { LMQ_TYPE_F32, E, (uint64_t)H * D, (const uint8_t *)Wo }, qn, kn };
-    float *kc = calloc(64 * KH * D, 4), *vc = calloc(64 * KH * D, 4), x[T][E], out[T][E]; double xs[T * E], ref[T * E];
+    fill(Iq, (size_t)IH * ID * E, 1.0); fill(Ik, (size_t)ID * E, 1.0); fill(iqn, ID, 0.5); fill(ikn, ID, 0.5);
+    for (int i = 0; i < D; i++) { qn[i] += 1.0f; kn[i] += 1.0f; } for (int i = 0; i < ID; i++) { iqn[i] += 1.0f; ikn[i] += 1.0f; }
+    lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, { LMQ_TYPE_F32, (uint64_t)H * D * 2, E, (const uint8_t *)Wq }, { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wk },
+                   { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wv }, { LMQ_TYPE_F32, E, (uint64_t)H * D, (const uint8_t *)Wo }, qn, kn,
+                   KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn };
+    lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, CAP), "cache init failed");
+    float (*x)[E] = malloc(sizeof(float[T][E])), (*out)[E] = malloc(sizeof(float[T][E])); double *xs = malloc(T * E * 8), *ref = malloc(T * E * 8), *dense = malloc(T * E * 8);
     for (int t = 0; t < T; t++) { fill(x[t], E, 1.0); for (int i = 0; i < E; i++) xs[t * E + i] = x[t][i]; }
-    for (int t = 0; t < T; t++) CHECK(lmq_attn_forward(&a, kc, vc, (uint32_t)t, x[t], out[t]), "forward failed at %d", t);
-    reference(&a, Wq, Wk, Wv, Wo, xs, T, ref);
-    double worst = 0; for (int t = 0; t < T; t++) { double w = normwise(out[t], ref + t * E, E); if (w > worst) worst = w; }
-    CHECK(worst < 1e-5, "attention differs (%g)", worst);
-    /* context beyond the dense window is refused, not approximated */
-    { lmq_attn lim = a; lim.window = 5; CHECK(!lmq_attn_forward(&lim, kc, vc, 5, x[0], out[0]), "position past the window accepted"); CHECK(lmq_attn_forward(&lim, kc, vc, 4, x[0], out[0]), "last in-window position refused"); }
-    { lmq_attn bad = a; bad.n_head_kv = 3; CHECK(!lmq_attn_forward(&bad, kc, vc, 0, x[0], out[0]), "head count not divisible accepted"); }
-    { lmq_attn bad = a; bad.wo.cols = 1; CHECK(!lmq_attn_forward(&bad, kc, vc, 0, x[0], out[0]), "bad wo shape accepted"); }
-    printf("synthetic: %d tokens, %d heads over %d kv heads, partial rotary %d of %d dims, engine vs whole-sequence double reference, worst %.2g\n", T, H, KH, RD, D, worst);
+    for (int t = 0; t < T; t++) CHECK(lmq_attn_forward(&a, &cache, (uint32_t)t, x[t], out[t]), "forward failed at %d", t);
+    int sparse = 0;
+    reference(&a, Wq, Wk, Wv, Wo, Iq, Ik, xs, T, 0, ref, &sparse);
+    reference(&a, Wq, Wk, Wv, Wo, Iq, Ik, xs, T, 1, dense, NULL);
+    double worst = 0, vs_dense = 0;
+    for (int t = 0; t < T; t++) { double w = normwise(out[t], ref + t * E, E); if (w > worst) worst = w; double dd = normwise(out[t], dense + t * E, E); if (dd > vs_dense) vs_dense = dd; }
+    CHECK(worst < 1e-5, "attention differs from the sparse reference (%g)", worst);
+    CHECK(sparse > 30, "selection did not engage (%d sparse tokens)", sparse);
+    CHECK(vs_dense > 1e-3, "sparse output equals dense output (%g): the test cannot tell selection from no selection", vs_dense);
+    /* before the selection engages (visible blocks <= TOP) the output equals dense attention */
+    { double early = 0; for (int t = 0; t < (TOP + 1) * KP - 1; t++) { double dd = normwise(out[t], dense + t * E, E); if (dd > early) early = dd; } CHECK(early < 1e-5, "early positions differ from dense (%g)", early); }
+    /* limits and refusals */
+    CHECK(!lmq_attn_forward(&a, &cache, CAP, x[0], out[0]), "position past the cache accepted");
+    { lmq_attn bad = a; bad.n_head_kv = 3; CHECK(!lmq_attn_forward(&bad, &cache, 0, x[0], out[0]), "head count not divisible accepted"); }
+    { lmq_attn bad = a; bad.wo.cols = 1; CHECK(!lmq_attn_forward(&bad, &cache, 0, x[0], out[0]), "bad wo shape accepted"); }
+    { lmq_attn bad = a; bad.idx_k.rows = ID + 1; CHECK(!lmq_attn_forward(&bad, &cache, 0, x[0], out[0]), "bad indexer shape accepted"); }
+    { lmq_attn dense_cfg = a; dense_cfg.kpool = 0; lmq_attn_cache c2; CHECK(lmq_attn_cache_init(&dense_cfg, &c2, 8), "dense cache"); CHECK(lmq_attn_forward(&dense_cfg, &c2, 0, x[0], out[0]), "indexer-free layer failed"); lmq_attn_cache_free(&c2); }
+    printf("synthetic: %d tokens, selection engaged on %d of them (top %d blocks of %d), engine vs sparse double reference worst %.2g; differs from dense by %.2g; early positions equal dense\n", T, sparse, TOP, KP, worst, vs_dense);
+    lmq_attn_cache_free(&cache); free(x); free(out); free(xs); free(ref); free(dense);
 }
 
 static void *load(int fd, const lmq_gguf_tensor *t) {
@@ -103,22 +144,26 @@ static void real(const char *path) {
     int fd = open(path, O_RDONLY); const char *err; lmq_gguf *gf = lmq_gguf_open_fd(fd, &err);
     if (!gf) { printf("open failed\n"); fails++; return; }
     const lmq_gguf_tensor *tq = lmq_gguf_find(gf, "blk.3.attn_q.weight"), *tk = lmq_gguf_find(gf, "blk.3.attn_k.weight"), *tv = lmq_gguf_find(gf, "blk.3.attn_v.weight"),
-        *to = lmq_gguf_find(gf, "blk.3.attn_output.weight"), *tqn = lmq_gguf_find(gf, "blk.3.attn_q_norm.weight"), *tkn = lmq_gguf_find(gf, "blk.3.attn_k_norm.weight");
-    void *dq_ = load(fd, tq), *dk = load(fd, tk), *dv = load(fd, tv), *do_ = load(fd, to), *dqn = load(fd, tqn), *dkn = load(fd, tkn);
-    float *qn = dq(tqn, dqn), *kn = dq(tkn, dkn);
-    lmq_attn a = { 2048, 16, 2, 256, 64, 2048, 1e7f, 1e-6f, { tq->type, tq->dims[1], tq->dims[0], dq_ }, { tk->type, tk->dims[1], tk->dims[0], dk },
-                   { tv->type, tv->dims[1], tv->dims[0], dv }, { to->type, to->dims[1], to->dims[0], do_ }, qn, kn };
-    enum { T = 5, E = 2048 };
-    float *kc = calloc(8 * 512, 4), *vc = calloc(8 * 512, 4), *x = malloc((size_t)T * E * 4), *out = malloc((size_t)T * E * 4);
+        *to = lmq_gguf_find(gf, "blk.3.attn_output.weight"), *tqn = lmq_gguf_find(gf, "blk.3.attn_q_norm.weight"), *tkn = lmq_gguf_find(gf, "blk.3.attn_k_norm.weight"),
+        *tiq = lmq_gguf_find(gf, "blk.3.indexer.q_proj.weight"), *tik = lmq_gguf_find(gf, "blk.3.indexer.k_proj.weight"), *tiqn = lmq_gguf_find(gf, "blk.3.indexer.q_norm.weight"), *tikn = lmq_gguf_find(gf, "blk.3.indexer.k_norm.weight");
+    void *dq_ = load(fd, tq), *dk = load(fd, tk), *dv = load(fd, tv), *do_ = load(fd, to), *dqn = load(fd, tqn), *dkn = load(fd, tkn), *diq = load(fd, tiq), *dik = load(fd, tik), *diqn = load(fd, tiqn), *dikn = load(fd, tikn);
+    float *qn = dq(tqn, dqn), *kn = dq(tkn, dkn), *iqn = dq(tiqn, diqn), *ikn = dq(tikn, dikn);
+    lmq_attn a = { 2048, 16, 2, 256, 64, 1e7f, 1e-6f, { tq->type, tq->dims[1], tq->dims[0], dq_ }, { tk->type, tk->dims[1], tk->dims[0], dk },
+                   { tv->type, tv->dims[1], tv->dims[0], dv }, { to->type, to->dims[1], to->dims[0], do_ }, qn, kn,
+                   4, 512, 4, 128, { tiq->type, tiq->dims[1], tiq->dims[0], diq }, { tik->type, tik->dims[1], tik->dims[0], dik }, iqn, ikn };
+    enum { T = 9, E = 2048 };
+    lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, 16), "cache init");
+    float *x = malloc((size_t)T * E * 4), *out = malloc((size_t)T * E * 4);
     double *xs = malloc((size_t)T * E * 8), *ref = malloc((size_t)T * E * 8);
     fill(x, (size_t)T * E, 1.0); for (size_t i = 0; i < (size_t)T * E; i++) xs[i] = x[i];
-    for (int t = 0; t < T; t++) CHECK(lmq_attn_forward(&a, kc, vc, (uint32_t)t, x + (size_t)t * E, out + (size_t)t * E), "real forward failed at %d", t);
-    float *Wq = dq(tq, dq_), *Wk = dq(tk, dk), *Wv = dq(tv, dv), *Wo = dq(to, do_);
-    reference(&a, Wq, Wk, Wv, Wo, xs, T, ref);
+    for (int t = 0; t < T; t++) CHECK(lmq_attn_forward(&a, &cache, (uint32_t)t, x + (size_t)t * E, out + (size_t)t * E), "real forward failed at %d", t);
+    float *Wq = dq(tq, dq_), *Wk = dq(tk, dk), *Wv = dq(tv, dv), *Wo = dq(to, do_), *Iq = dq(tiq, diq), *Ik = dq(tik, dik);
+    reference(&a, Wq, Wk, Wv, Wo, Iq, Ik, xs, T, 0, ref, NULL);
     double worst = 0; int fin = 1;
     for (int t = 0; t < T; t++) { double w = normwise(out + (size_t)t * E, ref + (size_t)t * E, E); if (w > worst) worst = w; for (int i = 0; i < E; i++) if (!isfinite(out[(size_t)t * E + i])) fin = 0; }
     CHECK(fin, "non-finite output"); CHECK(worst < 1e-4, "real attention differs (%g)", worst);
-    printf("real blk.3 attention layer (Q5_K projections, 16 heads / 2 kv heads of 256, rope 64 dims at base 1e7), %d tokens, matches the double reference, worst %.2g\n", T, worst);
+    printf("real blk.3 attention layer (Q5_K projections, BF16 indexer, 16 heads / 2 kv heads of 256, 4 indexer heads of 128), %d tokens through the pooled-key path, matches the double reference, worst %.2g\n", T, worst);
+    lmq_attn_cache_free(&cache);
 }
 
 int main(int argc, char **argv) {
