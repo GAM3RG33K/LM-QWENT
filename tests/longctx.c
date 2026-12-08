@@ -31,9 +31,10 @@ static size_t find_shards(const char *dir, char **out, size_t max) {
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: lmq-longctx MODEL_DIR TEXT_FILE N [--exact] [--kv-dir DIR --kv-resident P] [--skip-ref F|--save-ref F]\n"); return 2; }
     const char *dir = argv[1], *textf = argv[2]; const int N = atoi(argv[3]);
-    bool exact = false; const char *kvdir = NULL, *skip_ref = NULL, *save_ref = NULL; uint32_t kvres = 0;
+    bool exact = false, use_gpu = false; const char *kvdir = NULL, *skip_ref = NULL, *save_ref = NULL; uint32_t kvres = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--exact")) exact = true;
+        else if (!strcmp(argv[i], "--gpu")) use_gpu = true;
         else if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) kvdir = argv[++i];
         else if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) kvres = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--skip-ref") && i + 1 < argc) skip_ref = argv[++i];
@@ -41,7 +42,7 @@ int main(int argc, char **argv) {
     }
     char *paths[8]; size_t np = find_shards(dir, paths, 8); if (!np) { fprintf(stderr, "no shards\n"); return 1; }
     char msg[512];
-    lmq_model_options mo = { 0, 0, false, false, (uint32_t)N + 8, false, kvdir, kvres };
+    lmq_model_options mo = { 0, 0, use_gpu, false, (uint32_t)N + 8, false, kvdir, kvres };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open: %s\n", msg); return 1; }
     const uint32_t V = lmq_model_vocab(m);
@@ -102,7 +103,7 @@ int main(int argc, char **argv) {
         if (ci < np_) { if (!lmq_forward(m, s, (uint32_t)ids[done], full, our + (size_t)ci * V)) { fprintf(stderr, "forward failed at %d\n", done); return 1; } done++; ci++; }
     }
     fprintf(stderr, "\n");
-    printf("ours: %d tokens in %.0f s, peak footprint %.0f MB (%s%s)\n", N, now() - t0, peak, exact ? "exact-dot" : "integer dots", kvdir ? ", KV paged to SSD" : "");
+    printf("ours: %d tokens in %.0f s, peak footprint %.0f MB (%s%s%s)\n", N, now() - t0, peak, exact ? "exact-dot" : "integer dots", kvdir ? ", KV paged to SSD" : "", use_gpu ? ", GPU decode path below 2048 positions" : "");
 
     int agree = 0; double klsum = 0;
     printf("pos  top1(ref) top1(ours) agree  KL(ref||ours)  max|dlogit| top20  top5 overlap\n");

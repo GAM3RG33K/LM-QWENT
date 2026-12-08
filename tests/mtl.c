@@ -46,6 +46,29 @@ static int test_id(int fd, const lmq_gguf_tensor *t, int per_expert_x) {
     return worst > 2e-3;
 }
 
+/* matrix-matrix kernel: n vectors at once against the exact CPU result, and its throughput */
+static int test_mm(const lmq_gguf_tensor *t, int fd) {
+    const uint64_t cols = t->dims[0]; uint64_t rows = t->dims[1]; if (rows > 20000) rows = 20000;
+    const size_t rb = lmq_gguf_row_bytes(t->type, cols); const uint32_t N = 70;
+    uint8_t *w = lmq_mtl_alloc(rows * rb); float *X = lmq_mtl_alloc(N * cols * 4), *Y = lmq_mtl_alloc(N * rows * 4);
+    if (!w || !X || !Y || pread(fd, w, rows * rb, (off_t)t->abs_offset) != (ssize_t)(rows * rb)) return 1;
+    for (uint64_t k = 0; k < (uint64_t)N * cols; k++) X[k] = (float)(urand() * (k % 61 == 0 ? 4.0 : 1.0));
+    lmq_weight lw = { t->type, rows, cols, w }; float *yc = malloc(N * rows * 4);
+    if (!lmq_matmat(&lw, X, N, yc)) return 1;
+    int rc = 0;
+    for (int exact = 0; exact < 2; exact++) {
+        lmq_mtl_cmd *c = lmq_mtl_begin(); if (!lmq_mtl_enc_mm(c, t->type, w, rows, cols, X, N, Y, exact)) { printf("mm encode failed (type %u)\n", t->type); return 1; }
+        if (!lmq_mtl_commit(c, true)) { printf("mm run failed\n"); return 1; }
+        double mx = 1e-12, worst = 0; for (size_t k = 0; k < (size_t)N * rows; k++) if (fabs(yc[k]) > mx) mx = fabs(yc[k]);
+        for (size_t k = 0; k < (size_t)N * rows; k++) { double d = fabs((double)Y[k] - yc[k]) / mx; if (d > worst) worst = d; }
+        double best = 1e9; for (int rep = 0; rep < 3; rep++) { lmq_mtl_cmd *cc = lmq_mtl_begin(); for (int k = 0; k < 20; k++) lmq_mtl_enc_mm(cc, t->type, w, rows, cols, X, N, Y, exact); double t0 = now(); lmq_mtl_commit(cc, true); double dt = (now() - t0) / 20; if (dt < best) best = dt; }
+        printf("mm type %2u %-26s %5llux%-5llu x %u tokens, %s tiles: max err %.1e, %.3f ms = %.2f TFLOP/s\n", t->type, t->name, (unsigned long long)rows, (unsigned long long)cols, N, exact ? "float32" : "half   ", worst, best * 1e3, 2.0 * N * rows * cols / best / 1e12);
+        if (worst > (exact ? 3e-3 : 8e-3)) { printf("  FAIL mm accuracy\n"); rc = 1; }
+    }
+    free(yc); lmq_mtl_free(w); lmq_mtl_free(X); lmq_mtl_free(Y);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (!lmq_mtl_available()) { printf("no Metal device or kernels did not compile\n"); return 1; }
     const double min_gbs = getenv("LMQ_MTL_MIN_GBS") ? atof(getenv("LMQ_MTL_MIN_GBS")) : 100.0;
@@ -85,6 +108,7 @@ int main(int argc, char **argv) {
             const int iq = t->type == 16 || t->type == 17 || t->type == 19 || t->type == 29;   /* grid-lookup codecs are ALU-bound: lower gate */
             const double need = iq ? 40.0 : min_gbs;
             if (gate && gbs < need) { printf("  FAIL bandwidth gate (%.0f GB/s)\n", need); fails++; }
+            if (lmq_mtl_supports_mm(t->type) && cols % 32 == 0) fails += test_mm(t, fd);
             for (size_t k = 1; k < copies; k++) lmq_mtl_free(ws[k]);
             free(ws); free(yc); lmq_mtl_free(w); lmq_mtl_free(x); lmq_mtl_free(y);
         }

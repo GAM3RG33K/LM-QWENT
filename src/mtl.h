@@ -24,6 +24,11 @@ lmq_mtl_cmd *lmq_mtl_begin(void);
 /* y[r] = dot(row r of w, x) for rows x cols weights of the given codec (llama.cpp kernel, float activations). */
 bool lmq_mtl_enc_mv(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *x, float *y);
 
+/* Y[t*rows + r] = dot(row r of w, X[t*cols ..]) for n input vectors (llama.cpp's matrix-matrix kernel: tiles are staged in half
+ * precision unless exact32 is set, which keeps float32 tiles and runs slower). */
+bool lmq_mtl_enc_mm(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *X, uint32_t n, float *Y, bool exact32);
+bool lmq_mtl_supports_mm(uint32_t gguf_type);
+
 /* Expert-indexed: for each of n_ids slots, y[i*rows ..] = W[ids[i]] x_i, where expert (slot) k starts at
  * slab + k*slot_bytes. x_stride is the float distance between inputs of consecutive ids (0: one shared input). */
 bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t slot_bytes, uint64_t rows, uint64_t cols,

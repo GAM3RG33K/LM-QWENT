@@ -123,10 +123,64 @@ static id<MTLComputePipelineState> pipeline(const char *prefix, const kinfo *k, 
     return ps;
 }
 
+struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; int tag; };
+
+static const char *mm_name(uint32_t type) {
+    switch (type) {
+    case 0: return "f32"; case 1: return "f16"; case 30: return "bf16"; case 8: return "q8_0"; case 12: return "q4_K"; case 13: return "q5_K";
+    case 16: return "iq2_xxs"; case 17: return "iq2_xs"; case 19: return "iq1_s"; case 29: return "iq1_m"; default: return NULL;
+    }
+}
+bool lmq_mtl_supports_mm(uint32_t t) { return mm_name(t) != NULL; }
+
+typedef struct { char name[64]; bool bci, bco; id<MTLComputePipelineState> ps; } mm_entry;
+static mm_entry g_mm[64]; static int g_nmm;
+
+static id<MTLComputePipelineState> mm_pipeline(const char *kname, bool bci, bool bco) {
+    for (int i = 0; i < g_nmm; i++) if (g_mm[i].bci == bci && g_mm[i].bco == bco && !strcmp(g_mm[i].name, kname)) return g_mm[i].ps;
+    MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+    short one = 1;
+    [fc setConstantValue:&bci type:MTLDataTypeBool atIndex:700];
+    [fc setConstantValue:&bco type:MTLDataTypeBool atIndex:701];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:702];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:703];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:704];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:705];
+    NSError *err = nil;
+    id<MTLFunction> fn = [g_lib newFunctionWithName:[NSString stringWithUTF8String:kname] constantValues:fc error:&err];
+    if (!fn) { NSLog(@"lmq metal: function %s: %@", kname, err); return nil; }
+    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps || g_nmm >= 64) { NSLog(@"lmq metal: pipeline %s: %@", kname, err); return nil; }
+    mm_entry *e = &g_mm[g_nmm++]; snprintf(e->name, sizeof e->name, "%s", kname); e->bci = bci; e->bco = bco; e->ps = ps;
+    return ps;
+}
+
+typedef struct { int32_t ne00, ne02; uint64_t nb01, nb02, nb03; int32_t ne12; uint64_t nb10, nb11, nb12, nb13; int32_t ne0, ne1; int16_t r2, r3; } kargs_mm;
+
+bool lmq_mtl_enc_mm(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *X, uint32_t n, float *Y, bool exact32) {
+    const char *tn = mm_name(type);
+    if (!c || !tn || !n) { if (c) c->failed = true; return false; }
+    const size_t rb = lmq_gguf_row_bytes(type, cols);
+    id<MTLBuffer> bw, bx, by; size_t ow, ox, oy;
+    if (!rb || !find(w, rows * rb, &bw, &ow) || !find(X, (size_t)n * cols * 4, &bx, &ox) || !find(Y, (size_t)n * rows * 4, &by, &oy)) { c->failed = true; return false; }
+    char kname[96]; snprintf(kname, sizeof kname, "kernel_mul_mm_%s_f32%s", tn, exact32 ? "_prec_f32" : "");
+    const bool bci = cols % 32 != 0, bco = rows % 64 != 0 || n % 32 != 0;
+    id<MTLComputePipelineState> ps = mm_pipeline(kname, bci, bco);
+    if (!ps) { c->failed = true; return false; }
+    kargs_mm a = { (int32_t)cols, 1, rb, rb * rows, rb * rows, 1, 4, cols * 4, cols * 4 * n, cols * 4 * n, (int32_t)rows, (int32_t)n, 1, 1 };
+    [c->enc setComputePipelineState:ps];
+    [c->enc setBytes:&a length:sizeof a atIndex:0];
+    [c->enc setBuffer:bw offset:ow atIndex:1];
+    [c->enc setBuffer:bx offset:ox atIndex:2];
+    [c->enc setBuffer:by offset:oy atIndex:3];
+    [c->enc setThreadgroupMemoryLength:(exact32 ? 12288 : (bco ? 8192 : 6144)) atIndex:0];
+    [c->enc dispatchThreadgroups:MTLSizeMake((n + 31) / 32, (rows + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    return true;
+}
+
 typedef struct { const char *name; id<MTLComputePipelineState> ps; } plain_entry;
 static plain_entry g_plain[48]; static int g_nplain;
 
-struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; int tag; };
 static double g_gpu_sec[8]; static NSObject *g_lock;
 void lmq_mtl_set_tag(lmq_mtl_cmd *c, int tag) { if (c) c->tag = tag & 7; }
 double lmq_mtl_gpu_seconds(int tag) { @synchronized (g_lock) { return g_gpu_sec[tag & 7]; } }
