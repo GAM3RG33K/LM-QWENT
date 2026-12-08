@@ -9,6 +9,40 @@
 #include "gguf.h"
 #include "iquant.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static bool g_exact_dot;
+void lmq_set_exact_dot(bool on) { g_exact_dot = on; }
+
+/* dot(row, x): by default float32 NEON accumulation in blocks of 256 (4 vector accumulators), each block
+ * folded into a double; with lmq_set_exact_dot every product is accumulated in double, as in the verified
+ * reference runs. The block form differs from the exact one by float rounding (~1e-7 relative). */
+static inline double dot_row(const float *a, const float *b, uint64_t n) {
+    if (!g_exact_dot) {
+#if defined(__ARM_NEON)
+        double total = 0; uint64_t i = 0;
+        while (i + 16 <= n) {
+            float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
+            uint64_t end = i + 256 < n ? i + 256 : n; end = i + ((end - i) & ~15ull);
+            for (; i < end; i += 16) {
+                s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+                s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+                s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
+                s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+            }
+            total += (double)vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+        }
+        for (; i < n; i++) total += (double)a[i] * (double)b[i];
+        return total;
+#endif
+    }
+    double acc = 0;
+    for (uint64_t c = 0; c < n; c++) acc += (double)a[c] * (double)b[c];
+    return acc;
+}
+
 /* Rows are independent: each is dequantized and dotted on its own, so splitting
  * them across threads gives bit-identical results to the serial loop. */
 typedef struct {
@@ -25,9 +59,22 @@ static void run_chunk(void *ctx, size_t i) {
     if (!row) { j->failed = 1; return; }
     for (uint64_t r = r0; r < r1; r++) {
         if (!lmq_dequant_row(w->type, w->data + r * j->rb, j->rb, row, w->cols)) { j->failed = 1; break; }
-        double acc = 0;
-        for (uint64_t c = 0; c < w->cols; c++) acc += (double)row[c] * (double)j->x[c];
-        j->y[r] = (float)acc;
+        j->y[r] = (float)dot_row(row, j->x, w->cols);
+    }
+    free(row);
+}
+
+typedef struct { const lmq_weight *w; const float *x; float *y; size_t n, rb; uint64_t chunk; volatile int failed; } mjob;
+static void run_mchunk(void *ctx, size_t i) {
+    mjob *j = ctx; const lmq_weight *w = j->w;
+    uint64_t r0 = (uint64_t)i * j->chunk, r1 = r0 + j->chunk < w->rows ? r0 + j->chunk : w->rows;
+    float *row = malloc(w->cols * sizeof *row);
+    if (!row) { j->failed = 1; return; }
+    for (uint64_t r = r0; r < r1; r++) {
+        if (!lmq_dequant_row(w->type, w->data + r * j->rb, j->rb, row, w->cols)) { j->failed = 1; break; }
+        for (size_t t = 0; t < j->n; t++) {
+            j->y[t * w->rows + r] = (float)dot_row(row, j->x + t * w->cols, w->cols);
+        }
     }
     free(row);
 }
@@ -120,6 +167,29 @@ bool lmq_gather_rows(int fd, const lmq_gguf_tensor *t, const uint32_t *rows, siz
     }
     free(buf);
     return ok;
+}
+
+bool lmq_matmat(const lmq_weight *w, const float *X, size_t n, float *Y) {
+    size_t rb = lmq_gguf_row_bytes(w->type, w->cols);
+    if (!rb || !w->data || !n) return false;
+    float *R = NULL;
+    if (g_compat) {                                   /* round every input vector as lmq_matvec would */
+        R = malloc(n * w->cols * sizeof *R); if (!R) return false;
+        for (size_t t = 0; t < n; t++) {
+            bool ok; float *r = ggml_round_activations(w->type, X + t * w->cols, (size_t)w->cols, &ok);
+            if (!ok) { free(R); return false; }
+            memcpy(R + t * w->cols, r ? r : X + t * w->cols, w->cols * sizeof *R); free(r);
+        }
+        X = R;
+    }
+    unsigned nt = threads();
+    uint64_t chunk = nt <= 1 || w->rows * w->cols * n < (1u << 18) ? (w->rows ? w->rows : 1) : (w->rows + 4ull * nt - 1) / (4ull * nt);
+    if (chunk < 1) chunk = 1;
+    mjob j = { w, X, Y, n, rb, chunk, 0 };
+    size_t jobs = (size_t)((w->rows + chunk - 1) / chunk);
+    if (jobs <= 1) run_mchunk(&j, 0); else dispatch_apply_f(jobs, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &j, run_mchunk);
+    free(R);
+    return !j.failed;
 }
 
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y) {

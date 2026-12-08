@@ -73,6 +73,17 @@ bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uin
  * window, or a failed weight read or shape check. */
 bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits);
 
+/* One prompt token for batched prefill: a text token, or an image embedding (embd non-NULL; has_rp with
+ * its {t,h,w} positions as in lmq_forward_embd). Text tokens take the session's next position. */
+typedef struct { uint32_t token; const float *embd; bool has_rp; uint32_t rp[3]; } lmq_prefill_item;
+
+/* Feeds n tokens without computing logits, in blocks that share expert reads. Bit-identical to calling
+ * lmq_forward / lmq_forward_embd on each (CPU path; with layer/route/debug observers installed it does
+ * exactly that). The caller feeds the last prompt token with lmq_forward when it needs logits. The caller
+ * advances positions after an image (lmq_session_skip_positions) between items as usual: a block may not
+ * contain an image's trailing skip, so call lmq_prefill separately around images. */
+bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *items, size_t n);
+
 /* Debug hook: called after each layer of every lmq_forward with the layer index
  * and the hc*n_embd residual streams; at full depth it is called once more with
  * layer == lmq_model_layers(m) and the n_embd-wide final hidden state (the output norm). Used by the reference comparison to find the

@@ -15,6 +15,7 @@
 
 #include "agent.h"
 #include "chat.h"
+#include "linear.h"
 #include "model.h"
 #include "vision.h"
 
@@ -120,7 +121,7 @@ static void status(const lmq_model *m, const char *phase, long done, long total,
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -138,6 +139,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) mopt.kv_ssd_dir = argv[i + 1];
         if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) mopt.kv_resident_pages = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
+        if (!strcmp(argv[i], "--exact-dot")) lmq_set_exact_dot(true);
     }
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
@@ -152,7 +154,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -162,6 +164,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) rng_state ^= strtoull(argv[++i], NULL, 10) * 0x9E3779B97F4A7C15ull;
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
+        else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
         else if (!strcmp(argv[i], "--tools")) use_tools = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
         else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
@@ -173,7 +176,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident")) && i + 1 < argc) i++; /* read before the model opens */
-        else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat")) { /* read before the model opens */ }
+        else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }
@@ -269,21 +272,41 @@ int main(int argc, char **argv) {
         size_t cp = 0; while (cp < nfed && cp < (size_t)np_ && fed[cp] == ids[cp]) cp++;
         if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
         double tp = now(); int64_t todo = np_ - (int64_t)nfed;
-        for (int64_t i = 0; i < todo; i++) {
+        long total_slots = (long)todo, done_slots = 0;
+        for (int64_t q = 0; q < todo; q++) if (pad >= 0 && ids[nfed + (size_t)q] == pad) { size_t w = 0; for (size_t z = 0; z < nfed + (size_t)q; z++) if (ids[z] == pad) w++; if ((int)w < n_imgs) total_slots += imgs[w].n_tokens - 1; }
+        const size_t D = lmq_model_embd(m);
+        for (int64_t i = 0; i < todo && !exit_code;) {
             if (pad >= 0 && ids[nfed] == pad) {
                 size_t which = 0; for (size_t q = 0; q < nfed; q++) if (ids[q] == pad) which++;
                 if ((int)which >= n_imgs) { fprintf(stderr, "image placeholder without an image\n"); exit_code = 1; break; }
                 const lmq_vision_image *im = &imgs[which]; const uint32_t base = lmq_session_next_position(s);
-                for (int r = 0; r < im->grid_h && !exit_code; r++) for (int c = 0; c < im->grid_w; c++) {
-                    if (!lmq_forward_embd(m, s, im->embd + ((size_t)r * (size_t)im->grid_w + (size_t)c) * lmq_model_embd(m), (uint32_t)r, (uint32_t)c, base, NULL)) { fprintf(stderr, "forward failed in image %zu\n", which); exit_code = 1; break; }
-                    status(m, "image", (long)(r * im->grid_w + c + 1), (long)im->n_tokens, tp, false);
+                for (int k = 0; k < im->n_tokens && !exit_code;) {
+                    const int B = no_batch ? 1 : (im->n_tokens - k < 64 ? im->n_tokens - k : 64);
+                    lmq_prefill_item items[64];
+                    for (int b = 0; b < B; b++) { const int r = (k + b) / im->grid_w, c = (k + b) % im->grid_w; items[b] = (lmq_prefill_item){ 0, im->embd + (size_t)(k + b) * D, true, { base, base + (uint32_t)r, base + (uint32_t)c } }; }
+                    if (!lmq_prefill(m, s, items, (size_t)B)) { fprintf(stderr, "\nforward failed in image %zu\n", which); exit_code = 1; break; }
+                    k += B; done_slots += B;
+                    status(m, "prefill", done_slots, total_slots, tp, false);
                 }
                 if (exit_code) break;
                 lmq_session_skip_positions(s, (uint32_t)(im->grid_w > im->grid_h ? im->grid_w : im->grid_h));
-                fprintf(stderr, "\n");
-            } else if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "forward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
-            fed[nfed] = ids[nfed]; nfed++;
-            status(m, "prefill", (long)i + 1, (long)todo, tp, false);
+                fed[nfed] = ids[nfed]; nfed++; i++;
+                continue;
+            }
+            /* a run of plain tokens; the last prompt token goes alone through lmq_forward for its logits */
+            int64_t run = 0;
+            while (!no_batch && run < 64 && i + run < todo - 1 && !(pad >= 0 && ids[nfed + (size_t)run] == pad)) run++;
+            if (run > 0) {
+                lmq_prefill_item items[64];
+                for (int64_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[nfed + (size_t)b], NULL, false, { 0, 0, 0 } };
+                if (!lmq_prefill(m, s, items, (size_t)run)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+            } else {
+                run = 1;
+                if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+            }
+            for (int64_t b = 0; b < run; b++) fed[nfed + (size_t)b] = ids[nfed + (size_t)b];
+            nfed += (size_t)run; i += run; done_slots += (long)run;
+            status(m, "prefill", done_slots, total_slots, tp, false);
         }
         if (exit_code) break;
         if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");

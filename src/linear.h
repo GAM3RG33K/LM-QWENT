@@ -19,6 +19,11 @@ typedef struct {
  * Fails on unsupported type or cols not a block multiple. */
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
 
+/* Y[t*rows + r] = dot(row r, X[t*cols ..]) for n input vectors: every row is dequantized once and
+ * dotted with all n vectors, so the result for each vector is bit-identical to lmq_matvec on it
+ * (CPU path; the accelerator hook is not used). Used by batched prefill. */
+bool lmq_matmat(const lmq_weight *w, const float *X, size_t n, float *Y);
+
 /* Optional accelerator: when set, matvec offers every large product to it first and
  * falls back to the CPU path if it returns false. The engine installs the Metal
  * path here; tests that only link the CPU code leave it unset. */
@@ -33,6 +38,9 @@ void lmq_set_matvec_hook(lmq_matvec_hook fn);
  * llama.cpp without that rounding noise. */
 void lmq_set_ggml_compat(bool on);
 bool lmq_ggml_compat(void);
+
+/* true: accumulate every product in double (the order used by the verified reference runs); false (default): NEON float32 blocks folded into double, much faster, differing by float rounding. */
+void lmq_set_exact_dot(bool on);
 
 /* Worker threads for matvec; 0 (default) uses every online core, 1 forces the serial path. */
 void lmq_set_threads(unsigned n);

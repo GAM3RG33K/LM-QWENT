@@ -94,6 +94,14 @@ static void synthetic(void) {
         double w = normwise(out, ref, E); if (w > worst) worst = w;
     }
     CHECK(worst < 5e-6, "moe differs (%g)", worst);
+    /* batched forward: bit-identical to the one-token path, and fetches each expert once per matrix */
+    {
+        float X[TOKENS][E], B[TOKENS][E], S[E]; for (int t = 0; t < TOKENS; t++) fill(X[t], E, 1.0);
+        CHECK(lmq_moe_forward_batch(&m, &X[0][0], TOKENS, &B[0][0]), "batched forward failed");
+        int diff = 0; for (int t = 0; t < TOKENS; t++) { CHECK(lmq_moe_forward(&m, X[t], S, NULL, NULL), "single failed"); if (memcmp(S, B[t], sizeof S)) diff++; }
+        CHECK(diff == 0, "%d of %d tokens differ between batched and single-token MoE", diff, TOKENS);
+        printf("batched moe: %d tokens bit-identical to the single-token path\n", TOKENS);
+    }
     /* no shared expert */
     m.shared_gate_in.data = NULL;
     { float x[E], out[E]; double xd[E], ref[E]; size_t rs[K]; fill(x, E, 1.0); for (int i = 0; i < E; i++) xd[i] = x[i];

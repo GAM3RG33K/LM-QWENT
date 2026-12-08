@@ -356,7 +356,8 @@ void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx) { g_hook = fn; g_hook_ctx 
 #endif
 
 /* One layer for the token at s->pos: PLE on its layer, attention-side mix and block, FFN-side mix and MoE. */
-static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
+/* First half of a layer: PLE on its layer, attention-side mix and block, FFN-side mix. Leaves the FFN input in cur. */
+static bool layer_pre(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *inject) {
     const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
@@ -373,13 +374,29 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
     if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
     STAGE("ffn_mix", cur, E, il);
     LMQ_DBG("ffn_in", cur, E);
-    { uint32_t sel[64]; float swt[64];
-      if (ok) ok = lmq_moe_forward(&L->moe, cur, ffn, sel, swt);
-      if (ok && g_rhook) g_rhook(g_rhook_ctx, il, pos, sel, swt, L->moe.n_used); }
+    return ok;
+}
+
+/* Second half: add the MoE output (ffn) into the streams. */
+static void layer_post(const lmq_model *m, uint32_t il, float *streams, const float *ffn, const float *inject) {
+    const uint32_t E = m->cfg.n_embd, HC = m->cfg.hc_count;
+    const size_t HD = (size_t)E * HC;
     STAGE("moe_out", ffn, E, il);
     LMQ_DBG("ffn_out", ffn, E);
-    if (ok) { lmq_hc_combine(streams, ffn, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); }
-    if (ok && g_hook) g_hook(g_hook_ctx, il, streams, HD);
+    lmq_hc_combine(streams, ffn, inject, E, HC); LMQ_DBG("hc_combine", streams, HD);
+    if (g_hook) g_hook(g_hook_ctx, il, streams, HD);
+}
+
+/* One layer for the token at slot pos. */
+static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
+    const layer_t *L = &m->layer[il];
+    bool ok = layer_pre(m, s, il, pos, rp, ple_emb, streams, cur, blk, inject);
+    if (ok) {
+        uint32_t sel[64]; float swt[64];
+        ok = lmq_moe_forward(&L->moe, cur, ffn, sel, swt);
+        if (ok && g_rhook) g_rhook(g_rhook_ctx, il, pos, sel, swt, L->moe.n_used);
+    }
+    if (ok) layer_post(m, il, streams, ffn, inject);
     return ok;
 }
 
@@ -439,6 +456,53 @@ void lmq_session_skip_positions(lmq_session *s, uint32_t n) { s->next_pos += n; 
 bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uint32_t row, uint32_t col, uint32_t base, float *logits) {
     const uint32_t rp[3] = { base, base + row, base + col };
     return embd && forward_core(m, s, m->cfg.ple_image, embd, rp, m->run_layers, logits);
+}
+
+/* Batched prefill: layer-major over a block of tokens so each expert is fetched once per block and applied
+ * to every token that chose it. Results are bit-identical to feeding the tokens one by one (CPU path). */
+#define PREFILL_BLOCK 64
+bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it, size_t n) {
+    const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t E = c->n_embd, HC = c->hc_count;
+    const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
+    if (HC > 16) return false;
+    if (g_hook || g_rhook || lmq_debug_enabled()) {            /* observers expect one token at a time */
+        for (size_t i = 0; i < n; i++) {
+            bool ok = it[i].embd ? forward_core(m, s, c->ple_image, it[i].embd, it[i].has_rp ? it[i].rp : NULL, m->run_layers, NULL) : forward_core(m, s, it[i].token, NULL, NULL, m->run_layers, NULL);
+            if (!ok) return false;
+        }
+        return true;
+    }
+    while (n) {
+        const size_t B = n < PREFILL_BLOCK ? n : PREFILL_BLOCK;
+        if (s->pos + B > m->max_context) return false;
+        float *streams = malloc(B * HD * 4), *ple = malloc(B * PD * 4), *cur = malloc(B * E * 4), *ffn = malloc(B * E * 4), *blk = malloc(E * 4), *emb = malloc(E * 4), *inject = malloc(B * 16 * 4);
+        uint32_t (*rps)[3] = malloc(B * sizeof *rps), np = s->next_pos;
+        bool ok = streams && ple && cur && ffn && blk && emb && inject && rps;
+        lmq_ngram_history h = s->hist;
+        for (size_t t = 0; ok && t < B; t++) {
+            const uint32_t tok = it[t].embd ? c->ple_image : it[t].token;
+            if (tok >= c->vocab) { ok = false; break; }
+            if (it[t].embd) memcpy(emb, it[t].embd, (size_t)E * 4); else ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &tok, 1, emb);
+            if (!ok) break;
+            lmq_hc_init(emb, E, HC, streams + t * HD);
+            uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS];
+            ok = lmq_ngram_step(&m->ngram, &h, tok, rows64);
+            for (int i = 0; ok && i < LMQ_NGRAM_HEADS; i++) { if (rows64[i] >= m->ple_table.rows) ok = false; else rows[i] = (uint32_t)rows64[i]; }
+            if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple + t * PD);
+            if (it[t].embd && it[t].has_rp) memcpy(rps[t], it[t].rp, sizeof rps[t]); else { rps[t][0] = rps[t][1] = rps[t][2] = np; if (!it[t].embd) np++; }
+        }
+        for (uint32_t il = 0; ok && il < m->run_layers; il++) {
+            for (size_t t = 0; ok && t < B; t++) ok = layer_pre(m, s, il, s->pos + (uint32_t)t, rps[t], ple + t * PD, streams + t * HD, cur + t * E, blk, inject + t * 16);
+            if (ok) ok = lmq_moe_forward_batch(&m->layer[il].moe, cur, B, ffn);
+            if (ok) for (size_t t = 0; t < B; t++) layer_post(m, il, streams + t * HD, ffn + t * E, inject + t * 16);
+        }
+        if (ok) { s->hist = h; s->pos += (uint32_t)B; s->next_pos = np; memcpy(s->h_last, streams + (B - 1) * HD, HD * sizeof(float)); }
+        free(streams); free(ple); free(cur); free(ffn); free(blk); free(emb); free(inject); free(rps);
+        if (!ok) return false;
+        it += B; n -= B;
+    }
+    return true;
 }
 
 lmq_model_stats lmq_model_get_stats(const lmq_model *m) {

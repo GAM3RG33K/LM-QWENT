@@ -30,4 +30,10 @@ typedef struct {
  * normalized routing weights (for route capture). */
 bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out, float *weights_out);
 
+/* The same for n tokens at once (X, OUT: n rows of n_embd floats). Every expert chosen by any token is
+ * fetched once and applied to all the tokens that chose it, so expert reads per token fall as n grows.
+ * Each token's result is bit-identical to lmq_moe_forward on it (contributions are summed in the
+ * token's own routing order). n <= 4096. */
+bool lmq_moe_forward_batch(const lmq_moe *m, const float *X, size_t n, float *OUT);
+
 #endif
