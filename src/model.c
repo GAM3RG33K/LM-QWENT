@@ -111,7 +111,7 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
 
 static bool gpu_hook(const lmq_weight *w, const float *x, float *y) { return lmq_gpu_matvec(w->type, w->rows, w->cols, w->data, x, y); }
 
-static double g_t_pre, g_t_moe, g_t_fetch; static unsigned long g_n_layer;
+static double g_t_pre, g_t_moe, g_t_fetch, g_t_head; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
 static void expert_prefetch(void *ctx, const uint32_t *experts, size_t n) {
@@ -411,7 +411,7 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
 }
 
 /* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
-void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s)\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch); }
+void lmq_prof_report(void) { if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head); }
 
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
@@ -466,7 +466,7 @@ static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, con
     for (uint32_t il = 0; il < n_layers && ok; il++) ok = layer_body(m, s, il, s->pos, rp, ple_emb, streams, cur, blk, ffn, inject);
     if (ok && n_layers == m->run_layers) {
         memcpy(s->h_last, streams, HD * sizeof *streams);
-        if (logits) { ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL); if (ok && g_hook) g_hook(g_hook_ctx, m->run_layers, cur, E); ok = ok && lmq_matvec(&m->output, cur, logits); } /* NULL: prefill, skip the head */
+        if (logits) { ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL); if (ok && g_hook) g_hook(g_hook_ctx, m->run_layers, cur, E); double th = wall(); ok = ok && lmq_matvec(&m->output, cur, logits); g_t_head += wall() - th; } /* NULL: prefill, skip the head */
     } else if (ok && logits) {
         memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
     }

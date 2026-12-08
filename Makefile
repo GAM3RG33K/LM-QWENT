@@ -202,3 +202,9 @@ $(BUILD)/test-qdot: tests/qdot.c src/linear.c src/qdot.c src/gguf.c src/iquant.c
 .PHONY: test-qdot
 test-qdot: $(BUILD)/test-qdot
 	$(BUILD)/test-qdot $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
+
+# Long-context comparison with llama.cpp (positions beyond 2048 use the sparse indexer):
+# make build/lmq-longctx LLAMA_SRC=... LLAMA_LIB=...; build/lmq-longctx MODEL_DIR TEXT N
+$(BUILD)/lmq-longctx: tests/longctx.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/longctx.c $(MODEL_SRC) $(METAL_LIBS) -lm \
+		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
