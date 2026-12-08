@@ -1,3 +1,4 @@
+#include "debug.h"
 #include "qwen4_ops.h"
 
 #include <math.h>
@@ -29,11 +30,13 @@ bool lmq_hc_mix(const lmq_hc_mix_weights *w, const float *streams, float *mixed,
     bool ok = xn && gate && lo;
     if (ok) {
         grouped_norm(streams, w->w_norm, E, hc, w->eps, xn);
+        LMQ_DBG("hc_norm", xn, hd);
         if (w->down_inject.data) {
             ok = w->down_inject.rows == L + hc && w->down_inject.cols == hd && lmq_matvec(&w->down_inject, xn, lo);
             if (ok) {
                 for (uint32_t i = 0; i < L + hc; i++) lo[i] /= (float)hc;
                 if (inject) memcpy(inject, lo + L, hc * sizeof *inject);
+                LMQ_DBG("hc_inject", lo + L, hc);
             }
         } else {
             ok = w->down.rows == L && w->down.cols == hd && lmq_matvec(&w->down, xn, lo);
@@ -43,6 +46,7 @@ bool lmq_hc_mix(const lmq_hc_mix_weights *w, const float *streams, float *mixed,
     if (ok) {
         for (uint32_t i = 0; i < L; i++) lo[i] = silu(lo[i]);
         ok = w->up.rows == hd && w->up.cols == L && lmq_matvec(&w->up, lo, gate);
+        if (ok) LMQ_DBG("hc_gate", gate, hd);
     }
     if (ok) {
         for (uint32_t e = 0; e < E; e++) {
@@ -50,6 +54,7 @@ bool lmq_hc_mix(const lmq_hc_mix_weights *w, const float *streams, float *mixed,
             for (uint32_t s = 0; s < hc; s++) acc += xn[(size_t)s * E + e] * sigmoid(gate[(size_t)s * E + e]);
             mixed[e] = acc / (float)hc;
         }
+        LMQ_DBG("hc_mixed", mixed, E);
     }
     free(xn); free(gate); free(lo);
     return ok;
@@ -86,6 +91,7 @@ bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, f
             float gate = sigmoid(sgn * mag);
             for (uint32_t e = 0; e < E; e++) gated[(size_t)s * E + e] = value[e] * gate;
         }
+        LMQ_DBG("ple_gated_value", gated, hd);
         grouped_norm(gated, w->norm_conv, E, hc, w->eps, normalized);
         /* depthwise causal conv with dilation: tap k looks (K-1-k)*D rows back */
         for (size_t c = 0; c < hd; c++) {
@@ -102,6 +108,7 @@ bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, f
             memmove(history, history + hd, (hist - 1) * hd * sizeof *history);
             memcpy(history + (hist - 1) * hd, normalized, hd * sizeof *history);
         }
+        LMQ_DBG("ple_conv_out", out, hd);
         for (size_t c = 0; c < hd; c++) streams[c] = streams[c] + gated[c] + out[c];
     }
     free(key); free(value); free(keyn); free(query); free(gated); free(normalized); free(out);

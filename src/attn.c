@@ -1,3 +1,4 @@
+#include "debug.h"
 #include "attn.h"
 
 #include <math.h>
@@ -85,6 +86,8 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
             rms_norm_inplace(kn + (size_t)h * D, D, a->k_norm, a->eps);
             rope(kn + (size_t)h * D, a->rope_dims, pos, a->rope_base);
         }
+        LMQ_DBG("Qcur", q, (size_t)H * D); LMQ_DBG("Kcur", kn, row); LMQ_DBG("Vcur", vn, row);
+        if (a->kv_half) for (size_t i = 0; i < row; i++) { kn[i] = (float)(_Float16)kn[i]; vn[i] = (float)(_Float16)vn[i]; }
         memcpy(cache->k + (size_t)pos * row, kn, row * 4);
         memcpy(cache->v + (size_t)pos * row, vn, row * 4);
     }
@@ -93,12 +96,14 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
     if (ok && KP) {
         float *rawk = cache->idx_raw + (size_t)pos * ID;
         ok = lmq_matvec(&a->idx_k, x, rawk);
+        if (ok && a->kv_half) for (uint32_t i = 0; i < ID; i++) rawk[i] = (float)(_Float16)rawk[i];
         if (ok && (pos + 1) % KP == 0) {              /* block complete: pool, norm, rotate at its first position */
             uint32_t j = pos / KP;
             float *pk = cache->pooled + (size_t)j * ID;
             for (uint32_t i = 0; i < ID; i++) { double s = 0; for (uint32_t m = 0; m < KP; m++) s += cache->idx_raw[((size_t)j * KP + m) * ID + i]; pk[i] = (float)(s / KP); }
             rms_norm_inplace(pk, ID, a->idx_k_norm, a->eps);
             rope(pk, a->rope_dims, j * KP, a->rope_base);
+            if (a->kv_half) for (uint32_t i = 0; i < ID; i++) pk[i] = (float)(_Float16)pk[i];
         }
         const uint32_t nv = (pos + 1) / KP;           /* visible blocks: those ending at or before pos */
         if (ok && nv <= a->top_pools) {
@@ -145,9 +150,12 @@ bool lmq_attn_forward(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, co
                 const float *v = cache->v + (size_t)sel[i] * row + koff;
                 for (uint32_t d = 0; d < D; d++) oh[d] += wgt * v[d];
             }
+            if (h == H - 1) LMQ_DBG("attn_pregate", att, (size_t)H * D);
             for (uint32_t d = 0; d < D; d++) oh[d] *= sigmoidf(gate[(size_t)h * D + d]);
         }
+        LMQ_DBG("attn_gated", att, (size_t)H * D);
         ok = lmq_matvec(&a->wo, att, out);
+        if (ok) LMQ_DBG("attn_output", out, E);
     }
     free(qf); free(gate); free(q); free(att); free(kn); free(vn); free(p); free(sel);
     return ok;

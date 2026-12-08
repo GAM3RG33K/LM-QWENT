@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
     char *paths[8]; size_t np = find_shards(dir, paths, 8);
     if (!np) { fprintf(stderr, "no shards in %s\n", dir); return 2; }
     char msg[512];
-    lmq_model_options mo = { 0, 0, use_gpu != 0, 0 };
+    lmq_model_options mo = { 0, 0, use_gpu != 0, false, 0 };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open failed: %s\n", msg); return 2; }
     lmq_chat_msg um = { "user", prompt, NULL }; lmq_chat_opts o = lmq_chat_default_opts(); if (no_think) o.enable_thinking = 0;

@@ -26,7 +26,8 @@ typedef struct {
 
 /* Routed experts (softmax over the selected logits, weights sum to 1) plus the
  * sigmoid-gated shared expert. out receives n_embd floats. When selected_out is
- * non-NULL it receives the n_used chosen expert ids (for route capture). */
-bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out);
+ * non-NULL it receives the n_used chosen expert ids and weights_out the matching
+ * normalized routing weights (for route capture). */
+bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out, float *weights_out);
 
 #endif

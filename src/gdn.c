@@ -1,3 +1,4 @@
+#include "debug.h"
 #include "gdn.h"
 
 #include <math.h>
@@ -24,6 +25,7 @@ bool lmq_gdn_forward(const lmq_gdn *g, float *state, const float *x, float *out)
     bool ok = qkvz && ba && conv && o && delta;
     if (ok) ok = lmq_matvec(&g->qkvz, x, qkvz) && lmq_matvec(&g->beta_alpha, x, ba);
     if (ok) {
+        LMQ_DBG("linear_attn_qkvz", qkvz, (size_t)C + Z);
         /* causal depthwise conv: window = K-1 history values then the new value, tap K-1 is the new one */
         for (uint32_t c = 0; c < C; c++) {
             float acc = 0;
@@ -33,6 +35,7 @@ bool lmq_gdn_forward(const lmq_gdn *g, float *state, const float *x, float *out)
             }
             conv[c] = siluf(acc);
         }
+        LMQ_DBG("conv_output_silu", conv, C);
         memmove(hist, hist + C, (size_t)(K - 2) * C * sizeof *hist);
         memcpy(hist + (size_t)(K - 2) * C, qkvz, (size_t)C * sizeof *hist);
         /* q and k are L2-normalized per head (divide by sqrt(sum of squares + eps)) */
@@ -42,6 +45,7 @@ bool lmq_gdn_forward(const lmq_gdn *g, float *state, const float *x, float *out)
             float inv = 1.0f / sqrtf((float)ss + g->eps);
             for (uint32_t i = 0; i < D; i++) v[i] *= inv;
         }
+        LMQ_DBG("q_conv_predelta", conv, (size_t)Hk * D); LMQ_DBG("k_conv_predelta", conv + (size_t)Hk * D, (size_t)Hk * D);
         const float *q = conv, *k = conv + (size_t)Hk * D, *v = conv + (size_t)2 * Hk * D;
         const float scale = 1.0f / sqrtf((float)D);
         for (uint32_t h = 0; h < Hv; h++) {
@@ -61,6 +65,7 @@ bool lmq_gdn_forward(const lmq_gdn *g, float *state, const float *x, float *out)
                 o[(size_t)h * D + j] = (float)sum * scale;
             }
         }
+        LMQ_DBG("attn_output", o, Z);
         /* gated RMS norm with the sigmoid of z, per head */
         const float *z = qkvz + C;
         for (uint32_t h = 0; h < Hv; h++) {
@@ -69,7 +74,9 @@ bool lmq_gdn_forward(const lmq_gdn *g, float *state, const float *x, float *out)
             float inv = 1.0f / sqrtf((float)(ss / D) + g->eps);
             for (uint32_t i = 0; i < D; i++) oh[i] = oh[i] * inv * g->norm[i] * sigmoidf(z[(size_t)h * D + i]);
         }
+        LMQ_DBG("final_output", o, Z);
         ok = lmq_matvec(&g->out, o, out);
+        if (ok) LMQ_DBG("linear_attn_out", out, g->n_embd);
     }
     free(qkvz); free(ba); free(conv); free(o); free(delta);
     return ok;

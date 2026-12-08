@@ -88,7 +88,7 @@ static void synthetic(void) {
     for (int t = 0; t < TOKENS; t++) {
         float x[E], out[E]; double xd[E], ref[E]; uint32_t sel[K]; size_t rsel[K];
         fill(x, E, 1.0); for (int i = 0; i < E; i++) xd[i] = x[i];
-        CHECK(lmq_moe_forward(&m, x, out, sel), "forward failed");
+        CHECK(lmq_moe_forward(&m, x, out, sel, NULL), "forward failed");
         ref_moe(router, gate, up, down, sgi, sg, su, sd, E, NE, K, FF, SFF, xd, ref, rsel);
         for (int k = 0; k < K; k++) CHECK(sel[k] == rsel[k], "token %d slot %d chose %u, reference %zu", t, k, sel[k], rsel[k]);
         double w = normwise(out, ref, E); if (w > worst) worst = w;
@@ -97,12 +97,12 @@ static void synthetic(void) {
     /* no shared expert */
     m.shared_gate_in.data = NULL;
     { float x[E], out[E]; double xd[E], ref[E]; size_t rs[K]; fill(x, E, 1.0); for (int i = 0; i < E; i++) xd[i] = x[i];
-      CHECK(lmq_moe_forward(&m, x, out, NULL), "no-shared forward failed");
+      CHECK(lmq_moe_forward(&m, x, out, NULL, NULL), "no-shared forward failed");
       ref_moe(router, gate, up, down, NULL, NULL, NULL, NULL, E, NE, K, FF, SFF, xd, ref, rs);
       CHECK(normwise(out, ref, E) < 5e-6, "no-shared differs"); }
     /* argument validation */
-    { lmq_moe bad = m; bad.n_used = NE + 1; float x[E] = {0}, out[E]; CHECK(!lmq_moe_forward(&bad, x, out, NULL), "n_used > n_expert accepted"); }
-    { lmq_moe bad = m; bad.router.rows = NE - 1; float x[E] = {0}, out[E]; CHECK(!lmq_moe_forward(&bad, x, out, NULL), "bad router shape accepted"); }
+    { lmq_moe bad = m; bad.n_used = NE + 1; float x[E] = {0}, out[E]; CHECK(!lmq_moe_forward(&bad, x, out, NULL, NULL), "n_used > n_expert accepted"); }
+    { lmq_moe bad = m; bad.router.rows = NE - 1; float x[E] = {0}, out[E]; CHECK(!lmq_moe_forward(&bad, x, out, NULL, NULL), "bad router shape accepted"); }
     printf("synthetic: %d tokens, routed ids identical to the reference and output within %.2g (relative to max magnitude)\n", TOKENS, worst);
     free(router); free(gate); free(up); free(down); free(sgi); free(sg); free(su); free(sd);
 }
@@ -148,7 +148,7 @@ static void real(const char *path) {
     for (int t = 0; t < 3; t++) {
         float x[2048], out[2048]; double xd[2048], ref[2048]; uint32_t sel[8];
         fill(x, E, 1.0); for (uint32_t i = 0; i < E; i++) xd[i] = x[i];
-        CHECK(lmq_moe_forward(&m, x, out, sel), "real forward failed");
+        CHECK(lmq_moe_forward(&m, x, out, sel, NULL), "real forward failed");
         /* reference on exactly the chosen experts, dequantized: re-run the double formulation with only the selected slices */
         double lg[256], p[256], sum = 0;
         dmat(router, NE, E, xd, lg);

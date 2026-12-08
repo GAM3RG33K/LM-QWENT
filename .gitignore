@@ -32,6 +32,7 @@
 !/tests/fixtures/chat_cases.txt
 !/scripts/
 !/scripts/gen_iq_tables.py
+!/scripts/analyze_session.py
 !/scripts/gen_chat_fixtures.py
 !/scripts/gen_unicode_tables.py
 !/scripts/verify_qwen4.py

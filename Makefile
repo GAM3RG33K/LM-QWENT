@@ -64,16 +64,16 @@ $(BUILD)/lmq-iq1-gpu: src/iq1_kernel.m $(GGUF_SRC) | $(BUILD)
 	$(CC) -O2 $(WARN) -fobjc-arc -Isrc src/iq1_kernel.m src/gguf.c src/iquant.c -framework Foundation -framework Metal -o $@
 
 $(BUILD)/test-qwen4-ops: tests/qwen4_ops.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-attn: tests/attn.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/attn.c src/attn.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-gdn: tests/gdn.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/debug.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-moe: tests/moe.c $(GGUF_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc tests/moe.c src/moe.c src/routing.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+	$(CC) $(CFLAGS) -Isrc tests/moe.c src/moe.c src/debug.c src/routing.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
 $(BUILD)/test-qwen4-config: tests/qwen4_config.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_config.c src/gguf.c src/qwen4.c -o $@
@@ -101,7 +101,7 @@ $(BUILD)/test-tokenizer: tests/tokenizer.c src/tokenizer.c src/tokenizer.h src/g
 test-tokenizer: $(BUILD)/test-tokenizer
 	$(BUILD)/test-tokenizer $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) $(FUZZ) $(BENCH_FILE)
 
-MODEL_SRC := src/model.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
+MODEL_SRC := src/model.c src/debug.c src/gpu.m src/ecache.c src/budget.c src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/attn.c src/routing.c src/ngram.c src/qwen4.c src/tokenizer.c
 $(BUILD)/test-model: tests/model.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/model.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
@@ -143,3 +143,10 @@ $(BUILD)/test-gpu: tests/gpu.c src/gpu.m src/gpu.h src/linear.c src/gguf.c src/i
 .PHONY: test-gpu
 test-gpu: $(BUILD)/test-gpu
 	$(BUILD)/test-gpu $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
+
+$(BUILD)/lmq-session: tests/session.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/session.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm \
+		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+$(BUILD)/lmq-layerwise: tests/layerwise.c $(MODEL_SRC) src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/layerwise.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@

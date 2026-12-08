@@ -31,6 +31,7 @@ typedef struct {
     uint32_t kpool, top_pools, idx_heads, idx_dim;
     lmq_weight idx_q, idx_k;    /* idx_heads*idx_dim rows | idx_dim rows, x n_embd cols */
     const float *idx_q_norm, *idx_k_norm; /* idx_dim each */
+    bool kv_half;               /* round stored keys and values (and indexer keys) to half precision, as llama.cpp's default KV cache does */
 } lmq_attn;
 
 /* Per-sequence caches for one attention layer, sized for `capacity` positions. */

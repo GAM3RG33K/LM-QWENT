@@ -1,3 +1,4 @@
+#include "debug.h"
 #include "model.h"
 
 #include <fcntl.h>
@@ -49,7 +50,7 @@ struct lmq_model {
     lmq_ple_weights ple;
     float *owned[256]; size_t n_owned;       /* converted tensors (F16 etc.), freed on close */
     uint32_t ple_ngram_vocab, max_context;
-    bool gpu;
+    bool gpu, compat;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
@@ -60,7 +61,7 @@ struct lmq_session {
     uint32_t pos;
     float *gdn_state[MAXL];
     lmq_attn_cache acache[MAXL];
-    float *ple_hist;
+    float *ple_hist, *ple_emb;
     lmq_ngram_history hist;
     size_t bytes;
 };
@@ -161,6 +162,8 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->map[i] = mmap(NULL, m->maplen[i], PROT_READ, MAP_PRIVATE, m->fd[i], 0);
         if (m->map[i] == MAP_FAILED) FAIL("cannot map %s", paths[i]);
     }
+    if (opts && opts->ggml_compat) m->compat = true;
+    lmq_set_ggml_compat(m->compat);
     if (opts && opts->use_gpu) {
         if (!lmq_gpu_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
         m->gpu = true;
@@ -199,7 +202,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             lmq_attn *a = &L->attn;
             uint32_t kp = c->compress_ratio[il];
             *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL,
-                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL };
+                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL, m->compat };
             if (kp) { WT("indexer.q_proj.weight", a->idx_q); WT("indexer.k_proj.weight", a->idx_k); VEC("indexer.q_norm.weight", c->idx_key_len, a->idx_q_norm); VEC("indexer.k_norm.weight", c->idx_key_len, a->idx_k_norm); }
             WT("attn_q.weight", a->wq); WT("attn_k.weight", a->wk); WT("attn_v.weight", a->wv); WT("attn_output.weight", a->wo);
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
@@ -241,7 +244,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
-        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, 0 };
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0 };
         m->max_context = o.max_context ? o.max_context : 2048;
         if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
@@ -301,14 +304,15 @@ lmq_session *lmq_session_new(const lmq_model *m) {
     }
     size_t hn = lmq_ple_history_floats(&m->ple);
     s->ple_hist = calloc(hn, sizeof(float)); s->bytes += hn * sizeof(float);
-    if (!s->ple_hist) { lmq_session_free(s); return NULL; }
+    s->ple_emb = calloc((size_t)m->cfg.ple_layer_dim * LMQ_NGRAM_HEADS, sizeof(float));
+    if (!s->ple_hist || !s->ple_emb) { lmq_session_free(s); return NULL; }
     return s;
 }
 
 void lmq_session_free(lmq_session *s) {
     if (!s) return;
     for (uint32_t i = 0; i < MAXL; i++) { free(s->gdn_state[i]); lmq_attn_cache_free(&s->acache[i]); }
-    free(s->ple_hist);
+    free(s->ple_hist); free(s->ple_emb);
     free(s);
 }
 
@@ -318,6 +322,8 @@ size_t lmq_session_bytes(const lmq_session *s) { return s->bytes; }
 /* ---- forward ---- */
 
 static lmq_layer_hook g_hook; static void *g_hook_ctx;
+static lmq_route_hook g_rhook; static void *g_rhook_ctx;
+void lmq_set_route_hook(lmq_route_hook fn, void *ctx) { g_rhook = fn; g_rhook_ctx = ctx; }
 void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx) { g_hook = fn; g_hook_ctx = ctx; }
 
 #ifdef LMQ_DEBUG
@@ -327,6 +333,34 @@ void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx) { g_hook = fn; g_hook_ctx 
 #else
 #define STAGE(name, buf, n, il) ((void)0)
 #endif
+
+/* One layer for the token at s->pos: PLE on its layer, attention-side mix and block, FFN-side mix and MoE. */
+static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
+    const lmq_qwen4_config *c = &m->cfg;
+    const uint32_t E = c->n_embd, HC = c->hc_count;
+    const size_t HD = (size_t)E * HC;
+    const layer_t *L = &m->layer[il];
+    bool ok = true;
+    lmq_debug_set_layer(il);
+    STAGE("streams_in", streams, HD, il);
+    if (il == c->ple_layer) { ok = lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, streams); STAGE("after_ple", streams, HD, il); }
+    if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
+    STAGE("attn_mix", cur, E, il);
+    if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
+                              : lmq_attn_forward(&L->attn, &s->acache[il], s->pos, cur, blk);
+    STAGE("block_out", blk, E, il);
+    if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
+    STAGE("ffn_mix", cur, E, il);
+    LMQ_DBG("ffn_in", cur, E);
+    { uint32_t sel[64]; float swt[64];
+      if (ok) ok = lmq_moe_forward(&L->moe, cur, ffn, sel, swt);
+      if (ok && g_rhook) g_rhook(g_rhook_ctx, il, s->pos, sel, swt, L->moe.n_used); }
+    STAGE("moe_out", ffn, E, il);
+    LMQ_DBG("ffn_out", ffn, E);
+    if (ok) { lmq_hc_combine(streams, ffn, inject, E, HC); LMQ_DBG("hc_combine", streams, HD); }
+    if (ok && g_hook) g_hook(g_hook_ctx, il, streams, HD);
+    return ok;
+}
 
 bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits) {
     const lmq_qwen4_config *c = &m->cfg;
@@ -343,6 +377,7 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
     if (ok) {
         STAGE("embedding", emb, E, 0);
         lmq_hc_init(emb, E, HC, streams);
+        lmq_debug_set_layer(0); LMQ_DBG("model.input_embed", emb, E);
         uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS];
         lmq_ngram_history h = s->hist;
         ok = lmq_ngram_step(&m->ngram, &h, token, rows64);
@@ -353,26 +388,11 @@ bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_
             }
             if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple_emb);
         }
-        if (ok) s->hist = h;
+        if (ok) { s->hist = h; LMQ_DBG("ple_embd", ple_emb, (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS); }
     }
-    for (uint32_t il = 0; il < n_layers && ok; il++) {
-        const layer_t *L = &m->layer[il];
-        STAGE("streams_in", streams, HD, il);
-        if (il == c->ple_layer) { ok = lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, streams); STAGE("after_ple", streams, HD, il); }
-        if (ok) ok = lmq_hc_mix(&L->attn_mix, streams, cur, inject);
-        STAGE("attn_mix", cur, E, il);
-        if (ok) ok = L->recurrent ? lmq_gdn_forward(&L->gdn, s->gdn_state[il], cur, blk)
-                                  : lmq_attn_forward(&L->attn, &s->acache[il], s->pos, cur, blk);
-        STAGE("block_out", blk, E, il);
-        if (ok) { lmq_hc_combine(streams, blk, inject, E, HC); ok = lmq_hc_mix(&L->ffn_mix, streams, cur, inject); }
-        STAGE("ffn_mix", cur, E, il);
-        if (ok) ok = lmq_moe_forward(&L->moe, cur, ffn, NULL);
-        STAGE("moe_out", ffn, E, il);
-        if (ok) lmq_hc_combine(streams, ffn, inject, E, HC);
-        if (ok && g_hook) g_hook(g_hook_ctx, il, streams, HD);
-    }
+    for (uint32_t il = 0; il < n_layers && ok; il++) ok = layer_body(m, s, il, ple_emb, streams, cur, blk, ffn, inject);
     if (ok && n_layers == m->run_layers) {
-        if (logits) ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL) && lmq_matvec(&m->output, cur, logits); /* NULL: prefill, skip the head */
+        if (logits) { ok = lmq_hc_mix(&m->head_mix, streams, cur, NULL); if (ok && g_hook) g_hook(g_hook_ctx, m->run_layers, cur, E); ok = ok && lmq_matvec(&m->output, cur, logits); } /* NULL: prefill, skip the head */
     } else if (ok && logits) {
         memcpy(logits, streams, HD * sizeof *streams); /* debug: partial depth returns the residual streams */
     }
@@ -388,3 +408,34 @@ lmq_model_stats lmq_model_get_stats(const lmq_model *m) {
     if (m->ecache) { lmq_ecache_stats e = lmq_ecache_stats_get(m->ecache); st.cache_hits = e.hits; st.cache_misses = e.misses; st.cache_evictions = e.evictions; st.cache_bytes_read = e.bytes_read; st.cache_slots = e.slots; st.cache_used = e.used; }
     return st;
 }
+
+/* ---- layer-by-layer access (verification) ---- */
+
+bool lmq_layerwise_begin(const lmq_model *m, lmq_session *s, uint32_t token, float *streams_out) {
+    const lmq_qwen4_config *c = &m->cfg;
+    if (token >= c->vocab || s->pos >= m->max_context) return false;
+    float *emb = malloc((size_t)c->n_embd * 4);
+    bool ok = emb && lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &token, 1, emb);
+    if (ok) {
+        lmq_hc_init(emb, c->n_embd, c->hc_count, streams_out);
+        uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS]; lmq_ngram_history h = s->hist;
+        ok = lmq_ngram_step(&m->ngram, &h, token, rows64);
+        for (int i = 0; ok && i < LMQ_NGRAM_HEADS; i++) { if (rows64[i] >= m->ple_table.rows) ok = false; else rows[i] = (uint32_t)rows64[i]; }
+        if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, s->ple_emb);
+        if (ok) s->hist = h;
+    }
+    free(emb);
+    return ok;
+}
+
+bool lmq_layerwise_run(const lmq_model *m, lmq_session *s, uint32_t layer, float *streams) {
+    const lmq_qwen4_config *c = &m->cfg;
+    if (layer >= m->run_layers || c->hc_count > 16) return false;
+    const uint32_t E = c->n_embd;
+    float *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4), inject[16];
+    bool ok = cur && blk && ffn && layer_body(m, s, layer, s->ple_emb, streams, cur, blk, ffn, inject);
+    free(cur); free(blk); free(ffn);
+    return ok;
+}
+
+void lmq_layerwise_end(lmq_session *s) { s->pos++; }

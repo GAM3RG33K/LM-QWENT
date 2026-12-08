@@ -25,6 +25,15 @@ bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
 typedef bool (*lmq_matvec_hook)(const lmq_weight *w, const float *x, float *y);
 void lmq_set_matvec_hook(lmq_matvec_hook fn);
 
+/* llama.cpp-compatible numerics: before each product the input vector is rounded the
+ * way ggml rounds it for the weight's codec (Q8_0 blocks of 32 for Q8_0 and the 4/5-bit
+ * legacy types, Q8_K blocks of 256 for K-quants and IQ types, half or bfloat16 for F16
+ * and BF16 weights, untouched for F32). Off by default: full-float activations are
+ * closer to the unquantized model; this exists so results can be compared with
+ * llama.cpp without that rounding noise. */
+void lmq_set_ggml_compat(bool on);
+bool lmq_ggml_compat(void);
+
 /* Worker threads for matvec; 0 (default) uses every online core, 1 forces the serial path. */
 void lmq_set_threads(unsigned n);
 

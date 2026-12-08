@@ -14,6 +14,7 @@ typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 1 GB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */
     bool use_gpu;                 /* run large matrix-vector products on Metal when available (results match the CPU to float rounding) */
+    bool ggml_compat;             /* llama.cpp-compatible rounding of activations and half-precision KV (see lmq_set_ggml_compat); off = full float */
     uint32_t max_context;         /* positions per session; 0 selects 2048. Attention caches grow with it (about 47 KB per position) */
 } lmq_model_options;
 
@@ -56,9 +57,26 @@ size_t lmq_session_bytes(const lmq_session *s);
 bool lmq_forward(const lmq_model *m, lmq_session *s, uint32_t token, uint32_t n_layers, float *logits);
 
 /* Debug hook: called after each layer of every lmq_forward with the layer index
- * and the hc*n_embd residual streams. Used by the reference comparison to find the
+ * and the hc*n_embd residual streams; at full depth it is called once more with
+ * layer == lmq_model_layers(m) and the n_embd-wide final hidden state (the output norm). Used by the reference comparison to find the
  * first layer that diverges. Pass NULL to remove. Not thread-safe. */
 typedef void (*lmq_layer_hook)(void *ctx, uint32_t layer, const float *streams, size_t count);
 void lmq_set_layer_hook(lmq_layer_hook fn, void *ctx);
+
+/* Debug hook: the experts chosen for one token at one layer and their routing
+ * weights, called before the experts run. Used to record real routes. Pass NULL to
+ * remove. */
+typedef void (*lmq_route_hook)(void *ctx, uint32_t layer, uint32_t pos, const uint32_t *experts, const float *weights, uint32_t n);
+void lmq_set_route_hook(lmq_route_hook fn, void *ctx);
+
+/* Layer-by-layer access for verification: run one layer on streams that did not come
+ * from the layer below (for example the reference's recorded streams), so each layer's
+ * own error shows without the error of the layers before it. Use a fresh session per
+ * layer: begin (token embedding and PLE rows, fills streams_out with the initial
+ * streams), run (layer `layer` on streams, updating its state at the session's
+ * position), end (advances the position). */
+bool lmq_layerwise_begin(const lmq_model *m, lmq_session *s, uint32_t token, float *streams_out);
+bool lmq_layerwise_run(const lmq_model *m, lmq_session *s, uint32_t layer, float *streams);
+void lmq_layerwise_end(lmq_session *s);
 
 #endif

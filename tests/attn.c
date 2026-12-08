@@ -104,7 +104,7 @@ static void synthetic(void) {
     for (int i = 0; i < D; i++) { qn[i] += 1.0f; kn[i] += 1.0f; } for (int i = 0; i < ID; i++) { iqn[i] += 1.0f; ikn[i] += 1.0f; }
     lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, { LMQ_TYPE_F32, (uint64_t)H * D * 2, E, (const uint8_t *)Wq }, { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wk },
                    { LMQ_TYPE_F32, (uint64_t)KH * D, E, (const uint8_t *)Wv }, { LMQ_TYPE_F32, E, (uint64_t)H * D, (const uint8_t *)Wo }, qn, kn,
-                   KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn };
+                   KP, TOP, IH, ID, { LMQ_TYPE_F32, (uint64_t)IH * ID, E, (const uint8_t *)Iq }, { LMQ_TYPE_F32, ID, E, (const uint8_t *)Ik }, iqn, ikn, false };
     lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, CAP), "cache init failed");
     float (*x)[E] = malloc(sizeof(float[T][E])), (*out)[E] = malloc(sizeof(float[T][E])); double *xs = malloc(T * E * 8), *ref = malloc(T * E * 8), *dense = malloc(T * E * 8);
     for (int t = 0; t < T; t++) { fill(x[t], E, 1.0); for (int i = 0; i < E; i++) xs[t * E + i] = x[t][i]; }
@@ -150,7 +150,7 @@ static void real(const char *path) {
     float *qn = dq(tqn, dqn), *kn = dq(tkn, dkn), *iqn = dq(tiqn, diqn), *ikn = dq(tikn, dikn);
     lmq_attn a = { 2048, 16, 2, 256, 64, 1e7f, 1e-6f, { tq->type, tq->dims[1], tq->dims[0], dq_ }, { tk->type, tk->dims[1], tk->dims[0], dk },
                    { tv->type, tv->dims[1], tv->dims[0], dv }, { to->type, to->dims[1], to->dims[0], do_ }, qn, kn,
-                   4, 512, 4, 128, { tiq->type, tiq->dims[1], tiq->dims[0], diq }, { tik->type, tik->dims[1], tik->dims[0], dik }, iqn, ikn };
+                   4, 512, 4, 128, { tiq->type, tiq->dims[1], tiq->dims[0], diq }, { tik->type, tik->dims[1], tik->dims[0], dik }, iqn, ikn, false };
     enum { T = 9, E = 2048 };
     lmq_attn_cache cache; CHECK(lmq_attn_cache_init(&a, &cache, 16), "cache init");
     float *x = malloc((size_t)T * E * 4), *out = malloc((size_t)T * E * 4);

@@ -1,3 +1,4 @@
+#include "debug.h"
 #include "moe.h"
 
 #include <math.h>
@@ -8,14 +9,16 @@
 
 static float silu(float v) { return v / (1.0f + expf(-v)); }
 
-bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out) {
+bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *selected_out, float *weights_out) {
     if (m->n_used == 0 || m->n_used > m->n_expert || m->n_expert > 4096 || m->n_used > 64) return false;
     if (m->router.rows != m->n_expert || m->router.cols != m->n_embd) return false;
     size_t ff = m->ff > m->shared_ff ? m->ff : m->shared_ff;
     float *logits = malloc(m->n_expert * sizeof *logits), *g = malloc(ff * 4), *u = malloc(ff * 4), *y = malloc(m->n_embd * 4);
     bool ok = logits && g && u && y;
     size_t ids[64]; float wts[64];
-    if (ok) ok = lmq_matvec(&m->router, x, logits) && lmq_qwen4_route(logits, m->n_expert, m->n_used, 1.0f, ids, wts);
+    if (ok) ok = lmq_matvec(&m->router, x, logits);
+    if (ok) LMQ_DBG("ffn_moe_logits", logits, m->n_expert);
+    if (ok) ok = lmq_qwen4_route(logits, m->n_expert, m->n_used, 1.0f, ids, wts);
     if (ok) {
         memset(out, 0, m->n_embd * sizeof *out);
         for (uint32_t i = 0; i < m->n_used && ok; i++) {
@@ -29,8 +32,10 @@ bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *sel
             if (!ok) break;
             for (uint32_t e = 0; e < m->n_embd; e++) out[e] += wts[i] * y[e];
             if (selected_out) selected_out[i] = (uint32_t)ids[i];
+            if (weights_out) weights_out[i] = wts[i];
         }
     }
+    if (ok) LMQ_DBG("ffn_moe_out", out, m->n_embd);
     if (ok && m->shared_gate_in.data) {
         float gate;
         ok = m->shared_gate_in.rows == 1 && m->shared_gate_in.cols == m->n_embd && m->shared_gate.rows == m->shared_ff && m->shared_up.rows == m->shared_ff &&
@@ -42,6 +47,7 @@ bool lmq_moe_forward(const lmq_moe *m, const float *x, float *out, uint32_t *sel
         }
         if (ok) {
             float sg = 1.0f / (1.0f + expf(-gate));
+            LMQ_DBG("ffn_shexp", y, m->n_embd);
             for (uint32_t e = 0; e < m->n_embd; e++) out[e] += y[e] * sg;
         }
     }
