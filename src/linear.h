@@ -19,6 +19,9 @@ typedef struct {
  * Fails on unsupported type or cols not a block multiple. */
 bool lmq_matvec(const lmq_weight *w, const float *x, float *y);
 
+/* Worker threads for matvec; 0 (default) uses every online core, 1 forces the serial path. */
+void lmq_set_threads(unsigned n);
+
 /* Dequantizes n selected rows of a 2D tensor straight from the file with one
  * bounded read per row (no resident copy). out receives n * dims[0] floats.
  * Fails for a bad row index, unsupported codec or short read. */

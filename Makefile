@@ -21,7 +21,8 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn
+test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear
+	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
 	$(BUILD)/test-qwen4-ops
 	$(BUILD)/test-moe
@@ -123,3 +124,10 @@ $(BUILD)/lmq: src/main.c $(MODEL_SRC) src/chat.c src/model.h | $(BUILD)
 $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include tests/compare.c src/chat.c $(MODEL_SRC) -lm \
 		-L$(LLAMA_LIB) -lllama -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+$(BUILD)/test-linear: tests/linear.c src/linear.c src/linear.h src/gguf.c src/iquant.c | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/linear.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+
+.PHONY: test-linear
+test-linear: $(BUILD)/test-linear
+	$(BUILD)/test-linear $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
