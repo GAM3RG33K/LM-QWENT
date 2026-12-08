@@ -22,7 +22,7 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+test: all $(BUILD)/test-json $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
 	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
@@ -30,6 +30,7 @@ test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/tes
 	$(BUILD)/test-moe
 	$(BUILD)/test-gdn
 	$(BUILD)/test-attn
+	$(BUILD)/test-json tests/fixtures/json_cases.txt
 	$(BUILD)/test-routing
 	$(BUILD)/test-kv
 	$(BUILD)/test-ngram
@@ -153,3 +154,6 @@ $(BUILD)/lmq-layerwise: tests/layerwise.c $(MODEL_SRC) src/model.h | $(BUILD)
 
 $(BUILD)/test-mtp: tests/mtp.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/mtp.c src/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
+$(BUILD)/test-json: tests/json.c src/json.c src/json.h tests/fixtures/json_cases.txt | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/json.c src/json.c -lm -o $@
