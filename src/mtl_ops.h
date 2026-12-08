@@ -37,6 +37,12 @@ typedef struct {
 } lmq_mtl_moe_slab;
 size_t lmq_mtl_moe_scratch_floats(const lmq_moe *m);
 bool lmq_mtl_enc_moe_router(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *logits);
+/* The expert step in pieces, so resident experts can run while missing slices are still being read. Experts are
+ * numbered 0..n_used-1 in the order of ids/wts; a part covers [first, first + count). Scratch rows follow the
+ * expert number, so parts can run in any order before the combine. */
+bool lmq_mtl_enc_moe_part(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *slab, const int32_t *ids, uint32_t first, uint32_t count, const float *x, float *scratch);
+bool lmq_mtl_enc_moe_shared(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *scratch);
+bool lmq_mtl_enc_moe_combine(lmq_mtl_cmd *c, const lmq_moe *m, const float *wts, float *streams, const float *inject, uint32_t hc, float *scratch);
 /* ids: int32 [3][n_used] slot indices (gate, up, down), wts: n_used routing weights (both GPU memory). */
 bool lmq_mtl_enc_moe_experts(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *slab, const int32_t *ids, const float *wts, const float *x, float *streams, const float *inject, uint32_t hc, float *scratch);
 

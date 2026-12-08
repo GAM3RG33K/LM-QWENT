@@ -508,48 +508,90 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
 
 /* ---- GPU token: dense half and router in one command buffer, host expert selection, expert step in a second ---- */
 
+/* Dense half of layer il (hyper-connection mix, delta-net or attention block, combine, second mix, router): encoded, not committed. */
+static lmq_mtl_cmd *gpu_encode_dense(const lmq_model *m, lmq_session *s, uint32_t il, const uint32_t *rp) {
+    gpu_ctx *g = m->gx; const layer_t *L = &m->layer[il];
+    const uint32_t E = m->cfg.n_embd, HC = m->cfg.hc_count;
+    lmq_mtl_cmd *cb = lmq_mtl_begin();
+    if (!cb) return NULL;
+    lmq_mtl_set_tag(cb, L->recurrent ? 0 : 1);
+    bool ok = lmq_mtl_enc_hc_mix(cb, &L->attn_mix, g->streams, g->cur, g->inj1, g->s_hc);
+    if (ok) ok = L->recurrent ? lmq_mtl_enc_gdn(cb, &L->gdn, s->gdn_state[il], g->cur, g->blk, g->s_gdn)
+                              : lmq_mtl_enc_attn(cb, &L->attn, &s->acache[il], s->pos, rp, g->cur, g->blk, g->s_attn);
+    if (ok) ok = lmq_mtl_enc_hc_combine(cb, g->streams, g->blk, g->inj1, E, HC) &&
+                 lmq_mtl_enc_hc_mix(cb, &L->ffn_mix, g->streams, g->cur2, g->inj2, g->s_hc) &&
+                 lmq_mtl_enc_moe_router(cb, &L->moe, g->cur2, g->logits_r);
+    if (!ok) { lmq_mtl_commit(cb, false); return NULL; }
+    return cb;
+}
+
+static lmq_mtl_cmd *gpu_encode_head(const lmq_model *m) {
+    gpu_ctx *g = m->gx;
+    lmq_mtl_cmd *cb = lmq_mtl_begin();
+    if (!cb) return NULL;
+    lmq_mtl_set_tag(cb, 3);
+    if (!lmq_mtl_enc_hc_mix(cb, &m->head_mix, g->streams, g->mixed, NULL, g->s_hc) ||
+        !lmq_mtl_enc_mv(cb, m->output.type, m->output.data, m->output.rows, m->output.cols, g->mixed, g->logits)) { lmq_mtl_commit(cb, false); return NULL; }
+    return cb;
+}
+
 static bool gpu_layers(const lmq_model *m, lmq_session *s, const float *ple_emb, const uint32_t *rp, bool want_logits, float *logits_out) {
     gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
-    const uint32_t E = c->n_embd, HC = c->hc_count, U = c->n_expert_used; const size_t HD = (size_t)E * HC;
-    for (uint32_t il = 0; il < m->run_layers; il++) {
+    const uint32_t E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NL = m->run_layers; const size_t HD = (size_t)E * HC;
+    lmq_mtl_cmd *dense = NULL;      /* dense half of the layer about to be waited on, already encoded */
+    for (uint32_t il = 0; il < NL; il++) {
         const layer_t *L = &m->layer[il];
-        if (il == c->ple_layer) { lmq_mtl_sync(); if (!lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, g->streams)) return false; }
         double t0 = wall();
-        lmq_mtl_cmd *cb = lmq_mtl_begin(); lmq_mtl_set_tag(cb, L->recurrent ? 0 : 1);
-        bool ok = cb && lmq_mtl_enc_hc_mix(cb, &L->attn_mix, g->streams, g->cur, g->inj1, g->s_hc);
-        if (ok) ok = L->recurrent ? lmq_mtl_enc_gdn(cb, &L->gdn, s->gdn_state[il], g->cur, g->blk, g->s_gdn)
-                                  : lmq_mtl_enc_attn(cb, &L->attn, &s->acache[il], s->pos, rp, g->cur, g->blk, g->s_attn);
-        if (ok) ok = lmq_mtl_enc_hc_combine(cb, g->streams, g->blk, g->inj1, E, HC) &&
-                     lmq_mtl_enc_hc_mix(cb, &L->ffn_mix, g->streams, g->cur2, g->inj2, g->s_hc) &&
-                     lmq_mtl_enc_moe_router(cb, &L->moe, g->cur2, g->logits_r);
+        if (!dense) {
+            if (il == c->ple_layer) { lmq_mtl_sync(); if (!lmq_ple_apply(&m->ple, ple_emb, s->ple_hist, g->streams)) return false; }
+            dense = gpu_encode_dense(m, s, il, rp);
+            if (!dense) return false;
+        }
         double t1 = wall();
-        if (!lmq_mtl_commit(cb, true) || !ok) return false;
+        if (!lmq_mtl_commit(dense, true)) return false;
+        dense = NULL;
         double t2 = wall(); g_t_ghost += t1 - t0; g_t_gwait += t2 - t1;
         size_t ids[64]; float wts[64]; uint32_t ex[64];
         if (!lmq_qwen4_route(g->logits_r, c->n_expert, U, 1.0f, ids, wts)) return false;
         for (uint32_t i = 0; i < U; i++) ex[i] = (uint32_t)ids[i];
         int jobs[3 * 64]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, ex, U, jobs);
         if (!pf) return false;
+        /* resident experts first: they and the shared expert run while the missing slices are still being read */
+        uint32_t order[64], nres = 0, nmiss = 0;
+        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (!pend) order[nres++] = i; }
+        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (pend) order[nres + nmiss++] = i; }
         lmq_mtl_moe_slab sl = { 0, 0, 0, g->slab, g->slot_bytes };
-        for (uint32_t i = 0; i < U && ok; i++) for (int k = 0; k < 3; k++) {
-            lmq_weight w;
-            if (!L->moe.fetch(L->moe.fetch_ctx, k, ex[i], &w)) { ok = false; break; }
-            const uint32_t slot = (uint32_t)(((const uint8_t *)w.data - g->slab) / g->slot_bytes);
-            g->ids[k * U + i] = (int32_t)slot;
-            if (k == 0) sl.type_gate = w.type; else if (k == 1) sl.type_up = w.type; else sl.type_down = w.type;
+        bool ok = true;
+        for (uint32_t r = 0; r < U && ok; r++) {
+            const uint32_t i = order[r];
+            for (int k = 0; k < 3; k++) {
+                lmq_weight w;
+                if (!L->moe.fetch(L->moe.fetch_ctx, k, ex[i], &w)) { ok = false; break; }
+                g->ids[k * U + r] = (int32_t)(((const uint8_t *)w.data - g->slab) / g->slot_bytes);
+                if (k == 0) sl.type_gate = w.type; else if (k == 1) sl.type_up = w.type; else sl.type_down = w.type;
+            }
+            g->wts[r] = wts[i];
         }
-        if (!L->moe.prefetch_end(pf) || !ok) return false;
-        for (uint32_t i = 0; i < U; i++) g->wts[i] = wts[i];
-        g_t_gcpu_total += wall() - t2;
+        if (!ok) { L->moe.prefetch_end(pf); return false; }
+        /* a layer's three expert stacks may use different codecs per expert only if the checkpoint says so; one type per stack per layer is assumed */
         lmq_mtl_cmd *c2 = lmq_mtl_begin(); lmq_mtl_set_tag(c2, 2);
-        if (!c2 || !lmq_mtl_enc_moe_experts(c2, &L->moe, &sl, g->ids, g->wts, g->cur2, g->streams, g->inj2, HC, g->s_moe)) { if (c2) lmq_mtl_commit(c2, false); return false; }
-        if (!lmq_mtl_commit(c2, false)) return false;
+        bool enc = c2 && lmq_mtl_enc_moe_part(c2, &L->moe, &sl, g->ids, 0, nres, g->cur2, g->s_moe) && lmq_mtl_enc_moe_shared(c2, &L->moe, g->cur2, g->s_moe);
+        if (enc && nmiss == 0) enc = lmq_mtl_enc_moe_combine(c2, &L->moe, g->wts, g->streams, g->inj2, HC, g->s_moe);
+        if (!enc) { if (c2) lmq_mtl_commit(c2, false); L->moe.prefetch_end(pf); return false; }
+        if (!lmq_mtl_commit(c2, false)) { L->moe.prefetch_end(pf); return false; }
+        if (!L->moe.prefetch_end(pf)) return false;                    /* the GPU is busy with the resident experts meanwhile */
+        if (nmiss) {
+            lmq_mtl_cmd *c3 = lmq_mtl_begin(); lmq_mtl_set_tag(c3, 2);
+            if (!c3 || !lmq_mtl_enc_moe_part(c3, &L->moe, &sl, g->ids, nres, nmiss, g->cur2, g->s_moe) || !lmq_mtl_enc_moe_combine(c3, &L->moe, g->wts, g->streams, g->inj2, HC, g->s_moe)) { if (c3) lmq_mtl_commit(c3, false); return false; }
+            if (!lmq_mtl_commit(c3, false)) return false;
+        }
+        /* encode the next dense half while the GPU runs the expert step */
+        if (il + 1 < NL && il + 1 != c->ple_layer) { dense = gpu_encode_dense(m, s, il + 1, rp); if (!dense) return false; }
+        g_t_gcpu_total += wall() - t2;
     }
     if (want_logits) {
-        lmq_mtl_cmd *cb = lmq_mtl_begin(); lmq_mtl_set_tag(cb, 3);
-        bool ok = cb && lmq_mtl_enc_hc_mix(cb, &m->head_mix, g->streams, g->mixed, NULL, g->s_hc) &&
-                  lmq_mtl_enc_mv(cb, m->output.type, m->output.data, m->output.rows, m->output.cols, g->mixed, g->logits);
-        if (!lmq_mtl_commit(cb, true) || !ok) return false;
+        lmq_mtl_cmd *cb = gpu_encode_head(m);
+        if (!cb || !lmq_mtl_commit(cb, true)) return false;
         memcpy(logits_out, g->logits, (size_t)c->vocab * 4);
     } else lmq_mtl_sync();
     memcpy(s->h_last, g->streams, HD * sizeof(float));

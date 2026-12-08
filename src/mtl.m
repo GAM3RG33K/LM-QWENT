@@ -98,10 +98,14 @@ static bool kernel_info(uint32_t type, uint64_t cols, kinfo *k, bool *split) {
 
 bool lmq_mtl_supports_mv(uint32_t t) { kinfo k; bool s; return kernel_info(t, 2048, &k, &s); }
 
+typedef struct { const char *prefix; const char *name; int nsg; bool split; id<MTLComputePipelineState> ps; } pso_entry;
+static pso_entry g_pso_cache[64]; static int g_npso;
+
 static id<MTLComputePipelineState> pipeline(const char *prefix, const kinfo *k, bool split) {
-    NSString *key = [NSString stringWithFormat:@"%s%s_%d_%d", prefix, k->name, k->nsg, split];
-    id<MTLComputePipelineState> ps = g_pso[key];
-    if (ps) return ps;
+    for (int i = 0; i < g_npso; i++) {
+        const pso_entry *e = &g_pso_cache[i];
+        if ((e->prefix == prefix || !strcmp(e->prefix, prefix)) && (e->name == k->name || !strcmp(e->name, k->name)) && e->nsg == k->nsg && e->split == split) return e->ps;
+    }
     MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
     short nsg = (short)k->nsg, nx = 0, one = 1; bool sp = split;
     [fc setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
@@ -113,11 +117,14 @@ static id<MTLComputePipelineState> pipeline(const char *prefix, const kinfo *k, 
     NSError *err = nil;
     id<MTLFunction> fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"%s%s", prefix, k->name] constantValues:fc error:&err];
     if (!fn) { NSLog(@"lmq metal: function %s%s: %@", prefix, k->name, err); return nil; }
-    ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!ps) { NSLog(@"lmq metal: pipeline %s%s: %@", prefix, k->name, err); return nil; }
-    g_pso[key] = ps;
+    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps || g_npso >= 64) { NSLog(@"lmq metal: pipeline %s%s: %@", prefix, k->name, err); return nil; }
+    g_pso_cache[g_npso++] = (pso_entry){ prefix, k->name, k->nsg, split, ps };
     return ps;
 }
+
+typedef struct { const char *name; id<MTLComputePipelineState> ps; } plain_entry;
+static plain_entry g_plain[48]; static int g_nplain;
 
 struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; int tag; };
 static double g_gpu_sec[8]; static NSObject *g_lock;
@@ -179,15 +186,15 @@ bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t
 bool lmq_mtl_enc(lmq_mtl_cmd *c, const char *kernel, const void *params, size_t psize, const lmq_mtl_arg *bufs, int nbuf,
                  uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
     if (!c || nbuf > 12) return false;
-    NSString *key = [NSString stringWithFormat:@"plain:%s", kernel];
-    id<MTLComputePipelineState> ps = g_pso[key];
+    id<MTLComputePipelineState> ps = nil;
+    for (int i = 0; i < g_nplain; i++) if (g_plain[i].name == kernel || !strcmp(g_plain[i].name, kernel)) { ps = g_plain[i].ps; break; }
     if (!ps) {
         NSError *err = nil;
         id<MTLFunction> fn = [g_lib newFunctionWithName:[NSString stringWithUTF8String:kernel]];
         if (!fn) { NSLog(@"lmq metal: no kernel %s", kernel); c->failed = true; return false; }
         ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
         if (!ps) { NSLog(@"lmq metal: pipeline %s: %@", kernel, err); c->failed = true; return false; }
-        g_pso[key] = ps;
+        if (g_nplain < 48) g_plain[g_nplain++] = (plain_entry){ strdup(kernel), ps };
     }
     [c->enc setComputePipelineState:ps];
     if (psize) [c->enc setBytes:params length:psize atIndex:0];
