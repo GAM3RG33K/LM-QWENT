@@ -46,4 +46,26 @@ bool lmq_mtl_enc_moe_combine(lmq_mtl_cmd *c, const lmq_moe *m, const float *wts,
 /* ids: int32 [3][n_used] slot indices (gate, up, down), wts: n_used routing weights (both GPU memory). */
 bool lmq_mtl_enc_moe_experts(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *slab, const int32_t *ids, const float *wts, const float *x, float *streams, const float *inject, uint32_t hc, float *scratch);
 
+/* ---- token-batched versions (prefill): n tokens in, n tokens out; per-token rows are contiguous ---- */
+size_t lmq_mtl_hc_scratch_floats_n(const lmq_hc_mix_weights *w, uint32_t n);
+bool lmq_mtl_enc_hc_mix_n(lmq_mtl_cmd *c, const lmq_hc_mix_weights *w, const float *streams, float *mixed, float *inject, float *scratch, uint32_t n);
+bool lmq_mtl_enc_hc_combine_n(lmq_mtl_cmd *c, float *streams, const float *block_out, const float *inject, uint32_t n_embd, uint32_t hc, uint32_t n);
+
+size_t lmq_mtl_gdn_scratch_floats_n(const lmq_gdn *g, uint32_t n);
+bool lmq_mtl_enc_gdn_n(lmq_mtl_cmd *c, const lmq_gdn *g, float *state, const float *x, float *out, float *scratch, uint32_t n);
+
+/* Tokens occupy slots pos0 .. pos0+n-1; rps is uint32 [n][3] (t, h, w) in GPU memory. */
+size_t lmq_mtl_attn_scratch_floats_n(const lmq_attn *a, uint32_t n);
+bool lmq_mtl_enc_attn_n(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos0, const uint32_t *rps, const float *x, float *out, float *scratch, uint32_t n);
+
+/* MoE for n tokens. router: logits [n][n_expert]. After routing on the host, experts_n_part runs the experts of one
+ * routed expert id for the tokens listed (tok: token indices, dst: token*U + k rows of the Y buffer), using the
+ * slice slots of the three matrices. */
+size_t lmq_mtl_moe_scratch_floats_n(const lmq_moe *m, uint32_t n);
+bool lmq_mtl_enc_moe_router_n(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *logits, uint32_t n);
+bool lmq_mtl_enc_moe_expert_n(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_moe_slab *sl, uint32_t slot_gate, uint32_t slot_up, uint32_t slot_down,
+                              const float *x, const uint32_t *tok, const uint32_t *dst, uint32_t count, float *scratch, uint32_t n);
+bool lmq_mtl_enc_moe_shared_n(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *scratch, uint32_t n);
+bool lmq_mtl_enc_moe_combine_n(lmq_mtl_cmd *c, const lmq_moe *m, const float *wts, float *streams, const float *inject, uint32_t hc, float *scratch, uint32_t n);
+
 #endif
