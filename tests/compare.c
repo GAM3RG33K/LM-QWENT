@@ -3,7 +3,7 @@
  * default KV settings), then reports where they first diverge:
  *   - residual streams after every layer, at every prompt position
  *   - logits at every position: top-1 agreement, top-5 overlap, KL, max |diff|
- * Usage: lmq-compare MODEL_DIR "prompt text" [--tokens N] [--no-think]
+ * Usage: lmq-compare MODEL_DIR "prompt text" [--no-think] [--gpu]
  * Loads the whole model twice in sequence (about 22 GB of paged reads each): run it
  * only in the dedicated session. Exit 0 when top-1 matches at every position. */
 #include <dirent.h>
@@ -70,12 +70,14 @@ static void top5(const float *x, size_t n, size_t out[5]) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: %s MODEL_DIR PROMPT [--no-think]\n", argv[0]); return 2; }
-    const char *dir = argv[1], *prompt = argv[2]; int no_think = argc > 3 && !strcmp(argv[3], "--no-think");
+    if (argc < 3) { fprintf(stderr, "usage: %s MODEL_DIR PROMPT [--no-think] [--gpu]\n", argv[0]); return 2; }
+    const char *dir = argv[1], *prompt = argv[2]; int no_think = 0, use_gpu = 0;
+    for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-think")) no_think = 1; if (!strcmp(argv[i], "--gpu")) use_gpu = 1; }
     char *paths[8]; size_t np = find_shards(dir, paths, 8);
     if (!np) { fprintf(stderr, "no shards in %s\n", dir); return 2; }
     char msg[512];
-    lmq_model *m = lmq_model_open((const char *const *)paths, np, msg, sizeof msg);
+    lmq_model_options mo = { 0, 0, use_gpu != 0, 0 };
+    lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open failed: %s\n", msg); return 2; }
     lmq_chat_msg um = { "user", prompt, NULL }; lmq_chat_opts o = lmq_chat_default_opts(); if (no_think) o.enable_thinking = 0;
     int32_t ids[MAXT]; int64_t T = lmq_chat_render(lmq_model_tokenizer(m), &um, 1, &o, ids, MAXT);
