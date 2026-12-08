@@ -21,10 +21,11 @@ $(BUILD)/lmq-replay: src/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/budget.c src/budget.c src/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/budget.c src/budget.c -o $@
 
-test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe
+test: all $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn
 	$(BUILD)/test-iquant
 	$(BUILD)/test-qwen4-ops
 	$(BUILD)/test-moe
+	$(BUILD)/test-gdn
 	$(BUILD)/test-routing
 	$(BUILD)/test-kv
 	$(BUILD)/test-ngram
@@ -50,7 +51,7 @@ $(BUILD)/test-routing: tests/routing.c src/routing.c src/routing.h | $(BUILD)
 
 # Parser/codec checks against local checkpoint files and the pinned llama.cpp
 # ggml library. Usage: make test-gguf GGML_LIB=/path/libggml-base.dylib MODEL_DIR=/path
-GGUF_SRC := src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/routing.c src/qwen4.c src/gguf.h src/iquant.h src/qwen4.h src/iq1_grid.h
+GGUF_SRC := src/gguf.c src/iquant.c src/linear.c src/qwen4_ops.c src/moe.c src/gdn.c src/routing.c src/qwen4.c src/gguf.h src/iquant.h src/qwen4.h src/iq1_grid.h
 
 $(BUILD)/test-iquant: tests/iquant.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/iquant.c src/gguf.c src/iquant.c -o $@
@@ -61,6 +62,9 @@ $(BUILD)/lmq-iq1-gpu: src/iq1_kernel.m $(GGUF_SRC) | $(BUILD)
 $(BUILD)/test-qwen4-ops: tests/qwen4_ops.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_ops.c src/qwen4_ops.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
+$(BUILD)/test-gdn: tests/gdn.c $(GGUF_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc tests/gdn.c src/gdn.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
+
 $(BUILD)/test-moe: tests/moe.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/moe.c src/moe.c src/routing.c src/linear.c src/gguf.c src/iquant.c -lm -o $@
 
@@ -68,7 +72,8 @@ $(BUILD)/test-qwen4-config: tests/qwen4_config.c $(GGUF_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/qwen4_config.c src/gguf.c src/qwen4.c -o $@
 
 .PHONY: test-gguf
-test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config $(BUILD)/test-qwen4-ops $(BUILD)/test-moe
+test-gguf: $(BUILD)/test-iquant $(BUILD)/lmq-iq1-gpu $(BUILD)/test-qwen4-config $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn
+	$(BUILD)/test-gdn $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
 	$(BUILD)/test-qwen4-ops $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
 	$(BUILD)/test-moe $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf))
 	$(BUILD)/test-qwen4-config $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)
