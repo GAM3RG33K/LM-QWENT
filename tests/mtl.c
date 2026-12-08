@@ -1,0 +1,68 @@
+/* Metal matrix-vector kernels against the CPU float path, per codec, on real tensors; plus a bandwidth gate.
+ * Usage: test-mtl shard.gguf [shard2.gguf]. Pass when every codec agrees within 2e-3 (relative to the largest
+ * output) and the large-matrix kernels reach the bandwidth gate (LMQ_MTL_MIN_GBS, default 100). */
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "gguf.h"
+#include "linear.h"
+#include "mtl.h"
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static double urand(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (double)(rng >> 11) / 9007199254740992.0 * 2.0 - 1.0; }
+
+int main(int argc, char **argv) {
+    if (!lmq_mtl_available()) { printf("no Metal device or kernels did not compile\n"); return 1; }
+    const double min_gbs = getenv("LMQ_MTL_MIN_GBS") ? atof(getenv("LMQ_MTL_MIN_GBS")) : 100.0;
+    int fails = 0, seen[64] = {0};
+    lmq_set_qdot(false); lmq_set_exact_dot(true);
+    for (int a = 1; a < argc; a++) {
+        int fd = open(argv[a], O_RDONLY); const char *err; lmq_gguf *g = lmq_gguf_open_fd(fd, &err);
+        if (!g) { printf("cannot open %s: %s\n", argv[a], err); return 1; }
+        for (uint64_t i = 0; i < g->tensor_count; i++) {
+            const lmq_gguf_tensor *t = &g->tensors[i];
+            if (t->n_dims < 2 || t->type > 63 || !lmq_mtl_supports_mv(t->type)) continue;
+            const int big = t->nbytes > (8u << 20);
+            if (seen[t->type] >= 1 + 0 && !(big && seen[t->type] < 2)) continue;
+            if (t->dims[0] < 32 || (t->dims[0] < 256 && t->type != 0 && t->type != 1 && t->type != 30)) continue;
+            seen[t->type]++;
+            const uint64_t cols = t->dims[0]; uint64_t rows = t->dims[1]; for (uint32_t d = 2; d < t->n_dims; d++) rows *= t->dims[d];
+            if (rows > 300000) continue;
+            const size_t rb = lmq_gguf_row_bytes(t->type, cols);
+            uint8_t *w = lmq_mtl_alloc(rows * rb); float *x = lmq_mtl_alloc(cols * 4), *y = lmq_mtl_alloc(rows * 4);
+            if (!w || !x || !y || pread(fd, w, rows * rb, (off_t)t->abs_offset) != (ssize_t)(rows * rb)) { printf("alloc/read failed for %s\n", t->name); return 1; }
+            for (uint64_t k = 0; k < cols; k++) x[k] = (float)(urand() * (k % 61 == 0 ? 4.0 : 1.0));
+            lmq_weight lw = { t->type, rows, cols, w };
+            float *yc = malloc(rows * 4); if (!lmq_matvec(&lw, x, yc)) { printf("cpu matvec failed\n"); return 1; }
+            lmq_mtl_cmd *c = lmq_mtl_begin(); if (!lmq_mtl_enc_mv(c, t->type, w, rows, cols, x, y)) { printf("encode failed for type %u\n", t->type); return 1; }
+            if (!lmq_mtl_commit(c, true)) { printf("GPU run failed for type %u\n", t->type); return 1; }
+            double mx = 1e-12, worst = 0; for (uint64_t r = 0; r < rows; r++) if (fabs(yc[r]) > mx) mx = fabs(yc[r]);
+            for (uint64_t r = 0; r < rows; r++) { double d = fabs((double)y[r] - yc[r]) / mx; if (d > worst) worst = d; }
+            /* bandwidth: many dispatches in one command buffer over distinct copies so the cache cannot help */
+            size_t copies = (256u << 20) / (rows * rb) + 1; if (copies > 48) copies = 48;
+            uint8_t **ws = malloc(copies * sizeof *ws); for (size_t k = 0; k < copies; k++) { ws[k] = k ? lmq_mtl_alloc(rows * rb) : w; if (k) memcpy(ws[k], w, rows * rb); }
+            double best = 1e9; const int iters = 120;
+            for (int rep = 0; rep < 3; rep++) { lmq_mtl_cmd *cc = lmq_mtl_begin(); for (int k = 0; k < iters; k++) lmq_mtl_enc_mv(cc, t->type, ws[k % copies], rows, cols, x, y); double t0 = now(); lmq_mtl_commit(cc, true); double dt = (now() - t0) / iters; if (dt < best) best = dt; }
+            const double gbs = (double)(rows * rb) / best / 1e9;
+            const int gate = rows * rb > (8u << 20);
+            printf("type %2u %-34s %6llux%-5llu %6.1f MB  max err %.1e  %.3f ms  %6.1f GB/s%s\n", t->type, t->name, (unsigned long long)rows, (unsigned long long)cols, (double)(rows * rb) / 1e6, worst, best * 1e3, gbs, gate ? "  [gate]" : "");
+            if (worst > 2e-3) { printf("  FAIL accuracy\n"); fails++; }
+            const int iq = t->type == 16 || t->type == 17 || t->type == 19 || t->type == 29;   /* grid-lookup codecs are ALU-bound: lower gate */
+            const double need = iq ? 40.0 : min_gbs;
+            if (gate && gbs < need) { printf("  FAIL bandwidth gate (%.0f GB/s)\n", need); fails++; }
+            for (size_t k = 1; k < copies; k++) lmq_mtl_free(ws[k]);
+            free(ws); free(yc); lmq_mtl_free(w); lmq_mtl_free(x); lmq_mtl_free(y);
+        }
+        lmq_gguf_free(g); close(fd);
+    }
+    printf(fails ? "FAILED\n" : "passed\n");
+    return fails != 0;
+}

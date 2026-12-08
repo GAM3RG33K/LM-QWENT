@@ -26,6 +26,8 @@
 !/src/*.c
 !/src/*.h
 !/src/*.m
+!/src/metal/
+!/src/metal/*.metal
 !/tests/
 !/tests/*.c
 !/tests/*.py
@@ -40,6 +42,8 @@
 !/scripts/gen_chat_fixtures.py
 !/scripts/gen_json_fixtures.py
 !/scripts/gen_unicode_tables.py
+!/scripts/gen_metal_source.py
+!/scripts/embed_metal.py
 !/scripts/verify_qwen4.py
 !/scripts/verify_qwen4.sh
 !/scripts/download_tui.py

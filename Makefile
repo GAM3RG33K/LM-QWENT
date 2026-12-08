@@ -214,3 +214,12 @@ $(BUILD)/lmq-visionref: tests/visionref.c src/vision.c src/image.m $(MODEL_SRC) 
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Wno-visibility -Wno-deprecated-declarations -Isrc -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/tools/mtmd \
 		tests/visionref.c src/vision.c src/image.m $(MODEL_SRC) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm \
 		-L$(LLAMA_LIB) -lllama -lmtmd -lggml-base -Wl,-rpath,$(LLAMA_LIB) -o $@
+
+# Metal runtime: kernels from llama.cpp compiled at run time (regenerate with scripts/gen_metal_source.py + embed_metal.py)
+MTL_SRC := src/mtl.m
+$(BUILD)/test-mtl: tests/mtl.c src/mtl.m src/mtl.h src/metal_src.h src/gguf.c src/iquant.c src/linear.c src/qdot.c | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -Isrc tests/mtl.c src/mtl.m src/gguf.c src/iquant.c src/linear.c src/qdot.c -framework Foundation -framework Metal -lm -o $@
+
+.PHONY: test-mtl
+test-mtl: $(BUILD)/test-mtl
+	$(BUILD)/test-mtl $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)

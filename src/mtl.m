@@ -1,0 +1,190 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "gguf.h"
+#include "mtl.h"
+#include "metal_src.h"
+
+typedef struct { int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02, nb03; int32_t ne10, ne11, ne12; uint64_t nb10, nb11, nb12, nb13; int32_t ne0, ne1, nr0; int16_t r2, r3; } kargs_mv;
+typedef struct { int32_t nei0, nei1; uint64_t nbi1; int32_t ne00, ne01, ne02; uint64_t nb00, nb01, nb02; int32_t ne10, ne11, ne12, ne13; uint64_t nb10, nb11, nb12; int32_t ne0, ne1; uint64_t nb1; int32_t nr0; } kargs_mv_id;
+
+typedef struct { void *base; size_t len; id<MTLBuffer> buf; } region;
+static region g_regions[8192];
+static size_t g_nregions, g_bytes;
+static id<MTLDevice> g_dev;
+static id<MTLCommandQueue> g_queue;
+static id<MTLLibrary> g_lib;
+static int g_inited = -1;
+static id<MTLCommandBuffer> g_last;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_pso;
+
+static void init_once(void) {
+    if (g_inited != -1) return;
+    g_inited = 0;
+    @autoreleasepool {
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (!g_dev) return;
+        g_queue = [g_dev newCommandQueue];
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.preprocessorMacros = @{@"GGML_METAL_HAS_BF16": @"1"};
+        o.languageVersion = MTLLanguageVersion3_1;
+        NSError *err = nil;
+        g_lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:lmq_metal_source] options:o error:&err];
+        if (!g_lib) { NSLog(@"lmq metal: %@", err); return; }
+        g_pso = [NSMutableDictionary new];
+        g_inited = 1;
+    }
+}
+
+bool lmq_mtl_available(void) { init_once(); return g_inited == 1; }
+
+void *lmq_mtl_alloc(size_t bytes) {
+    if (!lmq_mtl_available() || g_nregions >= 8192 || !bytes) return NULL;
+    const size_t page = 16384, len = (bytes + page - 1) / page * page;
+    void *p = NULL;
+    if (posix_memalign(&p, page, len)) return NULL;
+    memset(p, 0, len);
+    id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) { free(p); return NULL; }
+    g_regions[g_nregions++] = (region){ p, len, b };
+    g_bytes += len;
+    return p;
+}
+
+void lmq_mtl_free(void *p) {
+    for (size_t i = 0; i < g_nregions; i++) if (g_regions[i].base == p) {
+        g_bytes -= g_regions[i].len; g_regions[i].buf = nil; free(p);
+        g_regions[i] = g_regions[--g_nregions]; return;
+    }
+}
+
+size_t lmq_mtl_allocated_bytes(void) { return g_bytes; }
+
+static bool find(const void *p, size_t span, id<MTLBuffer> __strong *buf, size_t *off) {
+    for (size_t i = 0; i < g_nregions; i++) {
+        const char *b = g_regions[i].base;
+        if ((const char *)p >= b && (const char *)p + span <= b + g_regions[i].len) { *buf = g_regions[i].buf; *off = (size_t)((const char *)p - b); return true; }
+    }
+    return false;
+}
+
+/* ---- kernel selection (mirrors ggml-metal-device.cpp) ---- */
+typedef struct { const char *name; int nsg, nr0, nr0_split; size_t smem; bool by_sg; bool split_ok; } kinfo;
+
+static bool kernel_info(uint32_t type, uint64_t cols, kinfo *k, bool *split) {
+    *split = false;
+    switch (type) {
+    case 0: case 1: case 30: {
+        int nsg = (int)((cols + 127) / 128); if (nsg > 4) nsg = 4;
+        const char *n = type == 0 ? (cols % 4 ? "f32_f32" : "f32_f32_4") : type == 1 ? (cols % 4 ? "f16_f32" : "f16_f32_4") : (cols % 4 ? "bf16_f32" : "bf16_f32_4");
+        *k = (kinfo){ n, nsg, 2, 2, 32 * 4 * 2, false, false }; return cols >= 32; }
+    case 8:  *k = (kinfo){ "q8_0_f32", 4, 2, 2, 32 * 4 * 2, false, false }; return true;
+    case 12: *k = (kinfo){ "q4_K_f32", 2, 2, 2, 0, true, false }; return true;
+    case 13: *k = (kinfo){ "q5_K_f32", 2, 1, 1, 0, true, false }; return true;
+    case 16: *k = (kinfo){ "iq2_xxs_f32", 2, 4, 8, 256 * 8 + 128, true, true }; break;
+    case 17: *k = (kinfo){ "iq2_xs_f32", 2, 4, 8, 512 * 8 + 128, true, true }; break;
+    case 19: *k = (kinfo){ "iq1_s_f32", 2, 4, 8, 0, true, true }; break;
+    case 29: *k = (kinfo){ "iq1_m_f32", 2, 4, 8, 0, true, true }; break;
+    default: return false;
+    }
+    const uint64_t nb32 = cols / 32;
+    if (nb32 < 32 && nb32 && (32 % nb32) == 0) { *split = true; k->nr0 = k->nr0_split; }
+    return true;
+}
+
+bool lmq_mtl_supports_mv(uint32_t t) { kinfo k; bool s; return kernel_info(t, 2048, &k, &s); }
+
+static id<MTLComputePipelineState> pipeline(const char *prefix, const kinfo *k, bool split) {
+    NSString *key = [NSString stringWithFormat:@"%s%s_%d_%d", prefix, k->name, k->nsg, split];
+    id<MTLComputePipelineState> ps = g_pso[key];
+    if (ps) return ps;
+    MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+    short nsg = (short)k->nsg, nx = 0, one = 1; bool sp = split;
+    [fc setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
+    [fc setConstantValue:&nx type:MTLDataTypeShort atIndex:601];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:602];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:603];
+    [fc setConstantValue:&one type:MTLDataTypeShort atIndex:604];
+    [fc setConstantValue:&sp type:MTLDataTypeBool atIndex:605];
+    NSError *err = nil;
+    id<MTLFunction> fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"%s%s", prefix, k->name] constantValues:fc error:&err];
+    if (!fn) { NSLog(@"lmq metal: function %s%s: %@", prefix, k->name, err); return nil; }
+    ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps) { NSLog(@"lmq metal: pipeline %s%s: %@", prefix, k->name, err); return nil; }
+    g_pso[key] = ps;
+    return ps;
+}
+
+struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; bool failed; };
+
+lmq_mtl_cmd *lmq_mtl_begin(void) {
+    if (!lmq_mtl_available()) return NULL;
+    lmq_mtl_cmd *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->cb = [g_queue commandBuffer];
+    c->enc = [c->cb computeCommandEncoder];
+    return c;
+}
+
+bool lmq_mtl_enc_mv(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows, uint64_t cols, const float *x, float *y) {
+    kinfo k; bool split;
+    if (!c || !kernel_info(type, cols, &k, &split)) { if (c) c->failed = true; return false; }
+    const size_t rb = lmq_gguf_row_bytes(type, cols);
+    id<MTLBuffer> bw, bx, by; size_t ow, ox, oy;
+    if (!rb || !find(w, rows * rb, &bw, &ow) || !find(x, cols * 4, &bx, &ox) || !find(y, rows * 4, &by, &oy)) { c->failed = true; return false; }
+    id<MTLComputePipelineState> ps = pipeline("kernel_mul_mv_", &k, split);
+    if (!ps) { c->failed = true; return false; }
+    kargs_mv a = { (int32_t)cols, (int32_t)rows, 1, 0, rb, rb * rows, rb * rows, (int32_t)cols, 1, 1, 0, cols * 4, cols * 4, cols * 4, (int32_t)rows, 1, k.nr0, 1, 1 };
+    [c->enc setComputePipelineState:ps];
+    [c->enc setBytes:&a length:sizeof a atIndex:0];
+    [c->enc setBuffer:bw offset:ow atIndex:1];
+    [c->enc setBuffer:bx offset:ox atIndex:2];
+    [c->enc setBuffer:by offset:oy atIndex:3];
+    if (k.smem) [c->enc setThreadgroupMemoryLength:k.smem atIndex:0];
+    const uint64_t div = k.by_sg ? (uint64_t)k.nr0 * k.nsg : (uint64_t)k.nr0;
+    [c->enc dispatchThreadgroups:MTLSizeMake((rows + div - 1) / div, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, k.nsg, 1)];
+    return true;
+}
+
+bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t slot_bytes, uint64_t rows, uint64_t cols,
+                       const int32_t *ids, uint32_t n_ids, const float *x, uint64_t x_stride, float *y) {
+    kinfo k; bool split;
+    if (!c || !n_ids || !kernel_info(type, cols, &k, &split)) { if (c) c->failed = true; return false; }
+    const size_t rb = lmq_gguf_row_bytes(type, cols);
+    id<MTLBuffer> bw, bx, by, bi; size_t ow, ox, oy, oi;
+    if (!rb || !find(slab, slot_bytes, &bw, &ow) || !find(x, cols * 4 + (x_stride ? x_stride * 4 * (n_ids - 1) : 0), &bx, &ox) ||
+        !find(y, (size_t)rows * 4 * n_ids, &by, &oy) || !find(ids, n_ids * 4, &bi, &oi)) { c->failed = true; return false; }
+    id<MTLComputePipelineState> ps = pipeline("kernel_mul_mv_id_", &k, split);
+    if (!ps) { c->failed = true; return false; }
+    kargs_mv_id a = { (int32_t)n_ids, 1, n_ids * 4, (int32_t)cols, (int32_t)rows, 1, 0, rb, slot_bytes, (int32_t)cols, x_stride ? (int32_t)n_ids : 1, 1, 1, 4, x_stride * 4, x_stride * 4 * (x_stride ? n_ids : 1), (int32_t)rows, 1, rows * 4, k.nr0 };
+    [c->enc setComputePipelineState:ps];
+    [c->enc setBytes:&a length:sizeof a atIndex:0];
+    [c->enc setBuffer:bw offset:ow atIndex:1];
+    [c->enc setBuffer:bx offset:ox atIndex:2];
+    [c->enc setBuffer:by offset:oy atIndex:3];
+    [c->enc setBuffer:bi offset:oi atIndex:4];
+    if (k.smem) [c->enc setThreadgroupMemoryLength:k.smem atIndex:0];
+    const uint64_t div = k.by_sg ? (uint64_t)k.nr0 * k.nsg : (uint64_t)k.nr0;
+    [c->enc dispatchThreadgroups:MTLSizeMake((rows + div - 1) / div, 1, n_ids) threadsPerThreadgroup:MTLSizeMake(32, k.nsg, 1)];
+    return true;
+}
+
+bool lmq_mtl_commit(lmq_mtl_cmd *c, bool wait) {
+    if (!c) return false;
+    bool ok = !c->failed;
+    [c->enc endEncoding];
+    if (ok) {
+        [c->cb commit];
+        g_last = c->cb;
+        if (wait) { [c->cb waitUntilCompleted]; ok = c->cb.status == MTLCommandBufferStatusCompleted; }
+    }
+    c->cb = nil; c->enc = nil;
+    free(c);
+    return ok;
+}
+
+void lmq_mtl_sync(void) { if (g_last) [g_last waitUntilCompleted]; }
