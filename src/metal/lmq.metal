@@ -1,2 +1,229 @@
-// Engine-specific kernels (appended after the llama.cpp kernels in one library).
-// (filled in by later steps)
+// Engine kernels (appended after the llama.cpp kernels in one library). All activations are float32.
+// Reductions use simd_sum plus one threadgroup array; threadgroups are at most 256 threads (8 simdgroups).
+
+static inline float lmq_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float lmq_silu(float x) { return x / (1.0f + exp(-x)); }
+
+static inline float lmq_tg_sum(float v, threadgroup float *sh, ushort tid, ushort nthreads, ushort lane, ushort sg) {
+    v = simd_sum(v);
+    if (lane == 0) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort nsg = (nthreads + 31) / 32;
+    float r = 0;
+    for (ushort i = 0; i < nsg; i++) r += sh[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+// ---- hyper-connection ----
+
+struct hc_norm_args { uint E; uint hc; float eps; };
+// one threadgroup per stream: out = x * rsqrt(mean(x^2) + eps) * gamma
+kernel void lmq_hc_norm(constant hc_norm_args &a [[buffer(0)]], device const float *x [[buffer(1)]], device const float *gamma [[buffer(2)]], device float *out [[buffer(3)]],
+                        uint s [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    device const float *xs = x + (size_t)s * a.E;
+    float ss = 0;
+    for (uint e = tid; e < a.E; e += ntg) ss += xs[e] * xs[e];
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float scale = 1.0f / sqrt(ss / (float)a.E + a.eps);
+    for (uint e = tid; e < a.E; e += ntg) out[(size_t)s * a.E + e] = xs[e] * scale * gamma[(size_t)s * a.E + e];
+}
+
+struct hc_low_args { uint L; uint hc; uint has_inject; };
+// lo[0..L) = silu(lo / hc); inject[s] = lo[L + s] / hc
+kernel void lmq_hc_lowrank(constant hc_low_args &a [[buffer(0)]], device float *lo [[buffer(1)]], device float *inject [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < a.L) lo[i] = lmq_silu(lo[i] / (float)a.hc);
+    else if (a.has_inject && i < a.L + a.hc) inject[i - a.L] = lo[i] / (float)a.hc;
+}
+
+struct hc_out_args { uint E; uint hc; };
+// mixed[e] = sum_s xn[s*E+e] * sigmoid(gate[s*E+e]) / hc
+kernel void lmq_hc_out(constant hc_out_args &a [[buffer(0)]], device const float *xn [[buffer(1)]], device const float *gate [[buffer(2)]], device float *mixed [[buffer(3)]], uint e [[thread_position_in_grid]]) {
+    if (e >= a.E) return;
+    float acc = 0;
+    for (uint s = 0; s < a.hc; s++) acc += xn[(size_t)s * a.E + e] * lmq_sigmoid(gate[(size_t)s * a.E + e]);
+    mixed[e] = acc / (float)a.hc;
+}
+
+// streams[s][e] += block[e] * 2 * sigmoid(inject[s])
+kernel void lmq_hc_combine(constant hc_out_args &a [[buffer(0)]], device float *streams [[buffer(1)]], device const float *blk [[buffer(2)]], device const float *inject [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.E * a.hc) return;
+    const uint s = i / a.E, e = i % a.E;
+    streams[i] += blk[e] * (2.0f * lmq_sigmoid(inject[s]));
+}
+
+// ---- gated delta-net ----
+
+struct gdn_conv_args { uint C; uint K; };
+// causal depthwise conv over the K-1 history values and the new one, silu, then shift the history
+kernel void lmq_gdn_conv(constant gdn_conv_args &a [[buffer(0)]], device const float *qkvz [[buffer(1)]], device float *hist [[buffer(2)]], device const float *convw [[buffer(3)]], device float *conv [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+    if (c >= a.C) return;
+    float acc = 0;
+    for (uint k = 0; k < a.K; k++) {
+        const float v = k == a.K - 1 ? qkvz[c] : hist[(size_t)k * a.C + c];
+        acc += v * convw[(size_t)c * a.K + k];
+    }
+    conv[c] = lmq_silu(acc);
+    for (uint k = 0; k + 2 < a.K; k++) hist[(size_t)k * a.C + c] = hist[(size_t)(k + 1) * a.C + c];
+    hist[(size_t)(a.K - 2) * a.C + c] = qkvz[c];
+}
+
+struct gdn_l2_args { uint D; float eps; };
+// one threadgroup per q/k head: v /= sqrt(sum v^2 + eps)
+kernel void lmq_gdn_l2(constant gdn_l2_args &a [[buffer(0)]], device float *conv [[buffer(1)]], uint h [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    device float *v = conv + (size_t)h * a.D;
+    float ss = 0;
+    for (uint i = tid; i < a.D; i += ntg) ss += v[i] * v[i];
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float inv = 1.0f / sqrt(ss + a.eps);
+    for (uint i = tid; i < a.D; i += ntg) v[i] *= inv;
+}
+
+struct gdn_delta_args { uint Hk; uint Hv; float scale; };
+// One threadgroup (4 simdgroups) per value head. State M[j][i] (row j contiguous, D = 128): per row one simdgroup holds
+// four floats per lane: decay, read-out against k, delta, rank-1 update, read-out against q, write back.
+kernel void lmq_gdn_delta(constant gdn_delta_args &a [[buffer(0)]], device const float *conv [[buffer(1)]], device const float *ba [[buffer(2)]], device const float *dt_bias [[buffer(3)]], device const float *amul [[buffer(4)]],
+                          device float *S [[buffer(5)]], device float *o [[buffer(6)]], uint h [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint D = 128;
+    device const float *q = conv, *k = conv + (size_t)a.Hk * D, *v = conv + (size_t)2 * a.Hk * D;
+    const float beta = lmq_sigmoid(ba[h]);
+    const float x = ba[a.Hv + h] + dt_bias[h];
+    const float sp = x > 20.0f ? x : log(1.0f + exp(x));
+    const float eg = exp(sp * amul[h]);
+    const uint kh = h % a.Hk;
+    const float4 k4 = ((device const float4 *)(k + (size_t)kh * D))[lane];
+    const float4 q4 = ((device const float4 *)(q + (size_t)kh * D))[lane];
+    device const float *vh = v + (size_t)h * D;
+    device float *M = S + (size_t)h * D * D;
+    for (uint j = sg; j < D; j += 4) {
+        device float4 *row = (device float4 *)(M + (size_t)j * D);
+        float4 r = row[lane] * eg;
+        const float sk = simd_sum(dot(r, k4));
+        const float delta = (vh[j] - sk) * beta;
+        r += delta * k4;
+        row[lane] = r;
+        const float so = simd_sum(dot(r, q4));
+        if (lane == 0) o[(size_t)h * D + j] = so * a.scale;
+    }
+}
+
+struct gdn_gnorm_args { uint D; float eps; uint zoff; };
+// per value head: o = o * rsqrt(mean(o^2) + eps) * norm[i] * sigmoid(z[i])   (z = qkvz + C)
+kernel void lmq_gdn_gnorm(constant gdn_gnorm_args &a [[buffer(0)]], device float *o [[buffer(1)]], device const float *z [[buffer(2)]], device const float *norm [[buffer(3)]], uint h [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    device float *oh = o + (size_t)h * a.D;
+    float ss = 0;
+    for (uint i = tid; i < a.D; i += ntg) ss += oh[i] * oh[i];
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float inv = 1.0f / sqrt(ss / (float)a.D + a.eps);
+    for (uint i = tid; i < a.D; i += ntg) oh[i] = oh[i] * inv * norm[i] * lmq_sigmoid(z[(size_t)h * a.D + i]);
+}
+
+// ---- attention ----
+
+struct attn_prep_args { uint H; uint KH; uint D; uint rope_dims; float base; float eps; uint pos; uint rp_t; uint rp_h; uint rp_w; uint sec_h; uint sec_w; uint kv_half; uint capacity; };
+static inline void lmq_store_kv(device void *cache, uint idx, float v, uint half_) {
+    if (half_) ((device half *)cache)[idx] = (half)v; else ((device float *)cache)[idx] = v;
+}
+// One threadgroup per head (H query heads, then KH key heads): rms norm, interleaved M-RoPE, cache write.
+// qf rows: [h][q(D) | gate(D)]; q out: qo[h*D..]. K rows go to kc[pos][kh][D], V to vc.
+kernel void lmq_attn_prep(constant attn_prep_args &a [[buffer(0)]], device const float *qf [[buffer(1)]], device const float *kn [[buffer(2)]], device const float *vn [[buffer(3)]],
+                          device const float *qnorm [[buffer(4)]], device const float *knorm [[buffer(5)]], device float *qo [[buffer(6)]], device void *kc [[buffer(7)]], device void *vc [[buffer(8)]],
+                          uint g [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    threadgroup float buf[512];
+    const bool is_q = g < a.H;
+    const uint head = is_q ? g : g - a.H;
+    device const float *src = is_q ? qf + (size_t)head * a.D * 2 : kn + (size_t)head * a.D;
+    device const float *gam = is_q ? qnorm : knorm;
+    float ss = 0;
+    for (uint i = tid; i < a.D; i += ntg) { float v = src[i]; buf[i] = v; ss += v * v; }
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float inv = 1.0f / sqrt(ss / (float)a.D + a.eps);
+    for (uint i = tid; i < a.D; i += ntg) buf[i] = buf[i] * inv * gam[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_ = a.rope_dims / 2;
+    const float scale = pow(a.base, -2.0f / (float)a.rope_dims);
+    const bool plain = a.rp_t == a.rp_h && a.rp_h == a.rp_w;
+    for (uint i = tid; i < a.D; i += ntg) {
+        float val = buf[i];
+        if (i < a.rope_dims) {
+            const uint p = i < half_ ? i : i - half_;
+            // theta = position * scale^p along the chosen axis (the same ladder for every axis)
+            float pos_axis = (float)a.rp_t;
+            if (!plain) {
+                if (p % 3 == 1 && p < 3 * a.sec_h) pos_axis = (float)a.rp_h;
+                else if (p % 3 == 2 && p < 3 * a.sec_w) pos_axis = (float)a.rp_w;
+            }
+            float theta = pos_axis;
+            for (uint j = 0; j < p; j++) theta *= scale;       // repeated multiplication, as the reference rotation
+            const float c = cos(theta), s = sin(theta);
+            const float x0 = buf[p], x1 = buf[p + half_];
+            val = i < half_ ? x0 * c - x1 * s : x0 * s + x1 * c;
+        }
+        if (is_q) qo[(size_t)head * a.D + i] = val;
+        else {
+            lmq_store_kv(kc, (a.pos * a.KH + head) * a.D + i, val, a.kv_half);
+            lmq_store_kv(vc, (a.pos * a.KH + head) * a.D + i, vn[(size_t)head * a.D + i], a.kv_half);
+        }
+    }
+}
+
+struct attn_dec_args { uint H; uint KH; uint D; uint n; uint kv_half; };
+static inline float lmq_load_kv(device const void *cache, uint idx, uint half_) { return half_ ? (float)((device const half *)cache)[idx] : ((device const float *)cache)[idx]; }
+// One threadgroup (256 threads) per query head: dense causal softmax attention over n cached positions, times sigmoid(gate).
+kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device const float *qo [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf [[buffer(4)]], device float *out [[buffer(5)]],
+                            uint h [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]], ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float qs[512];
+    threadgroup float sh[8];
+    const uint group = a.H / a.KH, kh = h / group;
+    for (uint i = tid; i < a.D; i += ntg) qs[i] = qo[(size_t)h * a.D + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = 1.0f / sqrt((float)a.D);
+    float mx = -INFINITY;
+    for (uint p = tid; p < a.n; p += ntg) {
+        float dot_ = 0;
+        const uint base = (p * a.KH + kh) * a.D;
+        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
+        const float s = dot_ * scale;
+        sc[p] = s; mx = max(mx, s);
+    }
+    mx = simd_max(mx);
+    if (lane == 0) sh[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m2 = -INFINITY; for (ushort i = 0; i < (ntg + 31) / 32; i++) m2 = max(m2, sh[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0;
+    for (uint p = tid; p < a.n; p += ntg) { const float e = exp(sc[p] - m2); sc[p] = e; sum += e; }
+    sum = lmq_tg_sum(sum, sh, tid, ntg, lane, sg);
+    const float invs = 1.0f / sum;
+    for (uint d = tid; d < a.D; d += ntg) {
+        float acc = 0;
+        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_load_kv(vc, (p * a.KH + kh) * a.D + d, a.kv_half);
+        out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
+    }
+}
+
+// ---- MoE ----
+
+// h[i] = silu(g[i]) * u[i]
+kernel void lmq_swiglu(constant uint &n [[buffer(0)]], device const float *g [[buffer(1)]], device const float *u [[buffer(2)]], device float *h [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) h[i] = lmq_silu(g[i]) * u[i];
+}
+
+struct moe_comb_args { uint E; uint hc; uint U; uint has_shared; };
+// out[e] = sum_k w[k] * y[k][e] (+ ys[e] * sigmoid(gate)); streams[s][e] += out[e] * 2 * sigmoid(inject[s])
+kernel void lmq_moe_combine(constant moe_comb_args &a [[buffer(0)]], device const float *y [[buffer(1)]], device const float *w [[buffer(2)]], device const float *ys [[buffer(3)]], device const float *gate [[buffer(4)]],
+                            device float *streams [[buffer(5)]], device const float *inject [[buffer(6)]], uint e [[thread_position_in_grid]]) {
+    if (e >= a.E) return;
+    float acc = 0;
+    for (uint k = 0; k < a.U; k++) acc += w[k] * y[(size_t)k * a.E + e];
+    if (a.has_shared) acc += ys[e] * lmq_sigmoid(gate[0]);
+    for (uint s = 0; s < a.hc; s++) streams[(size_t)s * a.E + e] += acc * (2.0f * lmq_sigmoid(inject[s]));
+}

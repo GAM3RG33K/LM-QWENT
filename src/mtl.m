@@ -173,6 +173,30 @@ bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t
     return true;
 }
 
+bool lmq_mtl_enc(lmq_mtl_cmd *c, const char *kernel, const void *params, size_t psize, const lmq_mtl_arg *bufs, int nbuf,
+                 uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
+    if (!c || nbuf > 12) return false;
+    NSString *key = [NSString stringWithFormat:@"plain:%s", kernel];
+    id<MTLComputePipelineState> ps = g_pso[key];
+    if (!ps) {
+        NSError *err = nil;
+        id<MTLFunction> fn = [g_lib newFunctionWithName:[NSString stringWithUTF8String:kernel]];
+        if (!fn) { NSLog(@"lmq metal: no kernel %s", kernel); c->failed = true; return false; }
+        ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!ps) { NSLog(@"lmq metal: pipeline %s: %@", kernel, err); c->failed = true; return false; }
+        g_pso[key] = ps;
+    }
+    [c->enc setComputePipelineState:ps];
+    if (psize) [c->enc setBytes:params length:psize atIndex:0];
+    for (int i = 0; i < nbuf; i++) {
+        id<MTLBuffer> b; size_t off;
+        if (!find(bufs[i].ptr, bufs[i].bytes, &b, &off)) { NSLog(@"lmq metal: %s argument %d is not GPU memory", kernel, i); c->failed = true; return false; }
+        [c->enc setBuffer:b offset:off atIndex:(NSUInteger)(i + 1)];
+    }
+    [c->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    return true;
+}
+
 bool lmq_mtl_commit(lmq_mtl_cmd *c, bool wait) {
     if (!c) return false;
     bool ok = !c->failed;

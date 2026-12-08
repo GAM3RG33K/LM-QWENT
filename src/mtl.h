@@ -29,6 +29,12 @@ bool lmq_mtl_enc_mv(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows,
 bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t slot_bytes, uint64_t rows, uint64_t cols,
                        const int32_t *ids, uint32_t n_ids, const float *x, uint64_t x_stride, float *y);
 
+/* Launches an engine kernel by name. params (psize bytes) is bound at index 0, buffers at 1..nbuf (each pointer must
+ * lie inside lmq_mtl_alloc memory and span at least `bytes`). Grid is in threadgroups, tx*ty*tz threads each. */
+typedef struct { const void *ptr; size_t bytes; } lmq_mtl_arg;
+bool lmq_mtl_enc(lmq_mtl_cmd *c, const char *kernel, const void *params, size_t psize, const lmq_mtl_arg *bufs, int nbuf,
+                 uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz);
+
 /* Commits and optionally waits; the command is released. Returns false when the device reported an error. */
 bool lmq_mtl_commit(lmq_mtl_cmd *c, bool wait);
 /* Blocks until every committed command has finished. */

@@ -19,6 +19,33 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
 static double urand(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (double)(rng >> 11) / 9007199254740992.0 * 2.0 - 1.0; }
 
+/* expert-indexed matvec on a stacked expert tensor: 8 experts copied into shuffled slab slots */
+static int test_id(int fd, const lmq_gguf_tensor *t, int per_expert_x) {
+    const uint64_t cols = t->dims[0], rows = t->dims[1]; const size_t rb = lmq_gguf_row_bytes(t->type, cols), eb = rb * rows;
+    const uint32_t N = 8, SLOTS = 12; const uint32_t experts[8] = { 3, 77, 5, 200, 41, 128, 9, 255 }, slot_of[8] = { 11, 2, 7, 0, 9, 4, 6, 1 };
+    uint8_t *slab = lmq_mtl_alloc((size_t)SLOTS * eb); int32_t *ids = lmq_mtl_alloc(64);
+    float *x = lmq_mtl_alloc((size_t)cols * N * 4), *y = lmq_mtl_alloc((size_t)rows * N * 4);
+    if (!slab || !ids || !x || !y) return 1;
+    for (uint32_t i = 0; i < N; i++) {
+        if (pread(fd, slab + (size_t)slot_of[i] * eb, eb, (off_t)(t->abs_offset + (uint64_t)experts[i] * eb)) != (ssize_t)eb) { printf("read failed\n"); return 1; }
+        ids[i] = (int32_t)slot_of[i];
+    }
+    for (uint64_t k = 0; k < cols * N; k++) x[k] = (float)(urand() * (k % 53 == 0 ? 3.0 : 1.0));
+    lmq_mtl_cmd *c = lmq_mtl_begin();
+    if (!lmq_mtl_enc_mv_id(c, t->type, slab, eb, rows, cols, ids, N, x, per_expert_x ? cols : 0, y)) { printf("encode_id failed\n"); return 1; }
+    if (!lmq_mtl_commit(c, true)) { printf("GPU id run failed\n"); return 1; }
+    double worst = 0; float *yc = malloc(rows * 4);
+    for (uint32_t i = 0; i < N; i++) {
+        lmq_weight lw = { t->type, rows, cols, slab + (size_t)slot_of[i] * eb };
+        if (!lmq_matvec(&lw, x + (per_expert_x ? (size_t)i * cols : 0), yc)) return 1;
+        double mx = 1e-12; for (uint64_t r = 0; r < rows; r++) if (fabs(yc[r]) > mx) mx = fabs(yc[r]);
+        for (uint64_t r = 0; r < rows; r++) { double d = fabs((double)y[(size_t)i * rows + r] - yc[r]) / mx; if (d > worst) worst = d; }
+    }
+    printf("mv_id type %2u %-30s %4llux%-5llu 8 experts in shuffled slots, %s input: max err %.1e\n", t->type, t->name, (unsigned long long)rows, (unsigned long long)cols, per_expert_x ? "per-expert" : "shared", worst);
+    free(yc); lmq_mtl_free(slab); lmq_mtl_free(ids); lmq_mtl_free(x); lmq_mtl_free(y);
+    return worst > 2e-3;
+}
+
 int main(int argc, char **argv) {
     if (!lmq_mtl_available()) { printf("no Metal device or kernels did not compile\n"); return 1; }
     const double min_gbs = getenv("LMQ_MTL_MIN_GBS") ? atof(getenv("LMQ_MTL_MIN_GBS")) : 100.0;
@@ -61,6 +88,15 @@ int main(int argc, char **argv) {
             for (size_t k = 1; k < copies; k++) lmq_mtl_free(ws[k]);
             free(ws); free(yc); lmq_mtl_free(w); lmq_mtl_free(x); lmq_mtl_free(y);
         }
+        /* expert-indexed kernels: one gate/up and one down stack of each codec found */
+        { int idseen[64] = {0};
+          for (uint64_t i = 0; i < g->tensor_count; i++) {
+            const lmq_gguf_tensor *t = &g->tensors[i];
+            if (!strstr(t->name, "_exps.weight") || t->n_dims != 3 || !lmq_mtl_supports_mv(t->type)) continue;
+            const int down = strstr(t->name, "down") != NULL; const int key = t->type * 2 + down;
+            if (idseen[key % 64]) continue; idseen[key % 64] = 1;
+            fails += test_id(fd, t, down);
+          } }
         lmq_gguf_free(g); close(fd);
     }
     printf(fails ? "FAILED\n" : "passed\n");
