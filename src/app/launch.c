@@ -1,0 +1,218 @@
+/* lmq launch: run a coding-agent CLI against a local lmq serve (see launch.h). */
+#include "launch.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <mach-o/dyld.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <limits.h>
+
+#include "json.h"
+
+#define MODEL_ID "Qwen4-35B-A3B"
+#define OPENCODE_ID "qwen4"
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+
+static bool mkdirs(const char *path) {
+    char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+}
+
+static char *read_file(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    if (b && fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); b = NULL; }
+    if (b) b[n] = 0;
+    fclose(f); return b;
+}
+
+static bool write_file(const char *path, const char *data, size_t n) {
+    char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb"); if (!f) return false;
+    const bool ok = fwrite(data, 1, n, f) == n; fclose(f);
+    if (!ok) { remove(tmp); return false; }
+    return rename(tmp, path) == 0;
+}
+
+/* GET http://127.0.0.1:port/path; returns the response text or NULL when nothing answers. */
+static char *local_get(int port, const char *path) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NULL;
+    struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct timeval tv = { 3, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return NULL; }
+    char req[256]; const int k = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+    if (send(fd, req, (size_t)k, 0) != k) { close(fd); return NULL; }
+    char *buf = malloc(8192); size_t len = 0;
+    for (;;) { ssize_t r = recv(fd, buf + len, 8191 - len, 0); if (r <= 0) break; len += (size_t)r; if (len >= 8191) break; }
+    close(fd); buf[len] = 0;
+    if (!len) { free(buf); return NULL; }
+    return buf;
+}
+
+static bool server_up(int port) { char *r = local_get(port, "/health"); const bool ok = r && strstr(r, "\"status\":\"ok\""); free(r); return ok; }
+
+static bool on_path(const char *prog) {
+    const char *p = getenv("PATH"); if (!p) return false;
+    char *copy = strdup(p), *save = NULL;
+    for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) { char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", d, prog); if (!access(full, X_OK)) { free(copy); return true; } }
+    free(copy); return false;
+}
+
+static char *home_path(const char *rel) { const char *h = getenv("HOME"); if (!h) return NULL; size_t n = strlen(h) + strlen(rel) + 2; char *r = malloc(n); snprintf(r, n, "%s/%s", h, rel); return r; }
+
+/* ---- model folder memory: the first launch with --model remembers it ---- */
+static char *remembered_model(void) {
+    char *p = home_path(".config/lmq/model_dir"); if (!p) return NULL;
+    char *s = read_file(p); free(p);
+    if (s) { char *nl = strchr(s, '\n'); if (nl) *nl = 0; if (!s[0]) { free(s); return NULL; } }
+    return s;
+}
+static void remember_model(const char *dir) {
+    char *d = home_path(".config/lmq"); char *p = home_path(".config/lmq/model_dir"); if (!d || !p) { free(d); free(p); return; }
+    mkdirs(d); char buf[PATH_MAX + 2]; const int k = snprintf(buf, sizeof buf, "%s\n", dir); write_file(p, buf, (size_t)k); free(d); free(p);
+}
+
+/* ---- client set-up ---- */
+typedef struct { const char *name; const char *bin; const char *needs; } client_info;
+static const client_info CLIENTS[] = {
+    { "pi", "pi", NULL },
+    { "opencode", "opencode", NULL },
+    { "claude", "claude", "needs the Anthropic /v1/messages endpoint (not built yet)" },
+    { "codex", "codex", "needs the OpenAI /v1/responses endpoint (not built yet)" },
+};
+
+/* pi reads providers from ~/.pi/agent/models.json: add or refresh the lmq entry, keeping everything else and a one-time backup. */
+static bool setup_pi(int port, char *err, size_t en) {
+    char *path = home_path(".pi/agent/models.json"); if (!path) { snprintf(err, en, "HOME is not set"); return false; }
+    char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s", path); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; mkdirs(dir);
+    char *text = read_file(path); char jerr[200]; lmq_json *root = NULL;
+    if (text) { root = lmq_json_parse(text, strlen(text), jerr, sizeof jerr); if (!root || lmq_json_get_type(root) != LMQ_JSON_OBJECT) { snprintf(err, en, "%s is not valid JSON (%s); fix it or move it away", path, root ? "not an object" : jerr); free(text); free(path); lmq_json_free(root); return false; } }
+    else root = lmq_json_new_object();
+    char url[100]; snprintf(url, sizeof url, "http://127.0.0.1:%d/v1", port);
+    char entry[1200]; snprintf(entry, sizeof entry,
+        "{\"baseUrl\":\"%s\",\"api\":\"openai-completions\",\"apiKey\":\"none\",\"compat\":{\"supportsDeveloperRole\":false,\"supportsReasoningEffort\":false},"
+        "\"models\":[{\"id\":\"%s\",\"name\":\"%s (lmq)\",\"reasoning\":true,\"input\":[\"text\"],\"contextWindow\":131072,\"maxTokens\":8192,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}}]}", url, MODEL_ID, MODEL_ID);
+    lmq_json *ev = lmq_json_parse(entry, strlen(entry), jerr, sizeof jerr);
+    lmq_json *provs = (lmq_json *)lmq_json_get(root, "providers");
+    if (!provs) { lmq_json_object_set(root, "providers", lmq_json_new_object()); provs = (lmq_json *)lmq_json_get(root, "providers"); }
+    const lmq_json *old = lmq_json_get(provs, "lmq"); bool same = false;
+    if (old) { char *a = lmq_json_dump_compact(old, NULL), *b = lmq_json_dump_compact(ev, NULL); same = a && b && !strcmp(a, b); free(a); free(b); }
+    if (!same) {
+        char bak[PATH_MAX + 16]; snprintf(bak, sizeof bak, "%s.bak-lmq", path);
+        if (text && access(bak, F_OK)) write_file(bak, text, strlen(text));
+        lmq_json_object_set(provs, "lmq", ev); ev = NULL;
+        size_t n; char *out = lmq_json_dump(root, &n);
+        if (!out || !write_file(path, out, n)) { snprintf(err, en, "cannot write %s", path); free(out); lmq_json_free(ev); lmq_json_free(root); free(text); free(path); return false; }
+        free(out); fprintf(stderr, "launch: added the lmq provider to %s\n", path);
+    }
+    lmq_json_free(ev); lmq_json_free(root); free(text); free(path); return true;
+}
+
+/* opencode: a config file of our own, selected through OPENCODE_CONFIG; the user's config is not touched. */
+static bool setup_opencode(int port, char *cfg_path, size_t cap, char *err, size_t en) {
+    char *d = home_path(".config/lmq"); char *p = home_path(".config/lmq/opencode.json"); if (!d || !p) { snprintf(err, en, "HOME is not set"); free(d); free(p); return false; }
+    mkdirs(d);
+    char buf[1500]; const int k = snprintf(buf, sizeof buf,
+        "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"model\": \"lmq/%s\",\n  \"provider\": {\n    \"lmq\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"LM-QWENT\",\n"
+        "      \"options\": { \"baseURL\": \"http://127.0.0.1:%d/v1\", \"apiKey\": \"none\" },\n      \"models\": {\n        \"%s\": { \"name\": \"%s\", \"tool_call\": true, \"reasoning\": true, \"limit\": { \"context\": 131072, \"output\": 8192 } }\n      }\n    }\n  }\n}\n",
+        OPENCODE_ID, port, OPENCODE_ID, MODEL_ID);
+    const bool ok = write_file(p, buf, (size_t)k);
+    if (!ok) snprintf(err, en, "cannot write %s", p); else snprintf(cfg_path, cap, "%s", p);
+    free(d); free(p); return ok;
+}
+
+static void usage(void) {
+    fprintf(stderr, "usage: lmq launch CLIENT [--model DIR] [--port N] [--serve-arg ARG]... [-- CLIENT ARGS...]\n"
+                    "       lmq launch --list\n"
+                    "CLIENT is pi or opencode. --model DIR is the folder with the GGUF shards (remembered after the first use; LMQ_MODEL_DIR also works).\n"
+                    "--serve-arg passes one option on to `lmq serve` (repeat for a value, e.g. --serve-arg --context --serve-arg 65536).\n");
+}
+
+int lmq_launch(int argc, char **argv) {
+    const char *client = NULL, *model_dir = getenv("LMQ_MODEL_DIR"); int port = 8080; bool list = false;
+    const char *serve_args[32]; int nsa = 0; int cargc = 0; char **cargv = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) { cargv = argv + i + 1; cargc = argc - i - 1; break; }
+        else if (!strcmp(argv[i], "--list")) list = true;
+        else if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
+        else if (argv[i][0] != '-' && !client) client = argv[i];
+        else { usage(); return 2; }
+    }
+    if (list) {
+        printf("server on port %d: %s\n", port, server_up(port) ? "running" : "not running");
+        for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) printf("  %-9s %s%s%s\n", CLIENTS[i].name, on_path(CLIENTS[i].bin) ? "installed" : "not installed", CLIENTS[i].needs ? "; " : "", CLIENTS[i].needs ? CLIENTS[i].needs : "");
+        return 0;
+    }
+    if (!client) { usage(); return 2; }
+    const client_info *ci = NULL; for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) if (!strcmp(client, CLIENTS[i].name)) ci = &CLIENTS[i];
+    if (!ci) { fprintf(stderr, "launch: unknown client '%s' (pi, opencode)\n", client); return 2; }
+    if (ci->needs) { fprintf(stderr, "launch: %s is not available yet: %s\n", ci->name, ci->needs); return 1; }
+    if (!on_path(ci->bin)) { fprintf(stderr, "launch: '%s' is not installed or not on PATH\n", ci->bin); return 1; }
+
+    char err[400] = ""; char occfg[PATH_MAX] = "";
+    if (!strcmp(ci->name, "pi") ? !setup_pi(port, err, sizeof err) : !setup_opencode(port, occfg, sizeof occfg, err, sizeof err)) { fprintf(stderr, "launch: %s\n", err); return 1; }
+
+    pid_t server = 0;
+    if (server_up(port)) fprintf(stderr, "launch: using the server already running on port %d\n", port);
+    else {
+        char *remembered = model_dir ? NULL : remembered_model(); if (!model_dir) model_dir = remembered;
+        if (!model_dir) { fprintf(stderr, "launch: pass --model DIR (the folder with the GGUF shards) once; it is remembered afterwards\n"); return 2; }
+        char self[PATH_MAX]; uint32_t sz = sizeof self; if (_NSGetExecutablePath(self, &sz)) { fprintf(stderr, "launch: cannot find my own path\n"); return 1; }
+        char *logp = home_path(".cache/lmq/serve.log"), *logd = home_path(".cache/lmq"); if (logd) mkdirs(logd);
+        char pstr[16]; snprintf(pstr, sizeof pstr, "%d", port);
+        char *args[48]; int n = 0; args[n++] = self; args[n++] = "serve"; args[n++] = (char *)model_dir; args[n++] = "--port"; args[n++] = pstr;
+        for (int i = 0; i < nsa; i++) args[n++] = (char *)serve_args[i];
+        args[n] = NULL;
+        server = fork();
+        if (server < 0) { perror("fork"); return 1; }
+        if (!server) {
+            if (logp) { FILE *f = freopen(logp, "w", stderr); (void)f; freopen("/dev/null", "w", stdout); }
+            freopen("/dev/null", "r", stdin);
+            execv(self, args); _exit(127);
+        }
+        fprintf(stderr, "launch: starting the server (log: %s); loading takes a few seconds\n", logp ? logp : "none");
+        const double t0 = now(); bool up = false;
+        while (now() - t0 < 180) {
+            int st; if (waitpid(server, &st, WNOHANG) == server) { fprintf(stderr, "launch: the server exited; see %s\n", logp ? logp : "its log"); free(logp); free(logd); free(remembered); return 1; }
+            if (server_up(port)) { up = true; break; }
+            usleep(500000);
+        }
+        free(logp); free(logd);
+        if (!up) { fprintf(stderr, "launch: the server did not come up in 180 s\n"); kill(server, SIGINT); waitpid(server, NULL, 0); free(remembered); return 1; }
+        if (!remembered || strcmp(remembered, model_dir)) remember_model(model_dir);
+        fprintf(stderr, "launch: server ready in %.0f s\n", now() - t0); free(remembered);
+    }
+
+    /* the client */
+    char *args[64]; int n = 0; args[n++] = (char *)ci->bin;
+    if (!strcmp(ci->name, "pi")) { args[n++] = "--provider"; args[n++] = "lmq"; args[n++] = "--model"; args[n++] = MODEL_ID; }
+    for (int i = 0; i < cargc && n < 62; i++) args[n++] = cargv[i];
+    args[n] = NULL;
+    if (occfg[0]) setenv("OPENCODE_CONFIG", occfg, 1);
+    fprintf(stderr, "launch: %s -> lmq serve on port %d\n", ci->name, port);
+    int status = 0;
+    const pid_t child = fork();
+    if (child < 0) { perror("fork"); status = 1; }
+    else if (!child) { execvp(ci->bin, args); perror(ci->bin); _exit(127); }
+    else {
+        signal(SIGINT, SIG_IGN); signal(SIGQUIT, SIG_IGN);       /* Ctrl-C belongs to the client while it runs */
+        int ws; while (waitpid(child, &ws, 0) < 0 && errno == EINTR) {}
+        status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 1;
+    }
+    if (server) { fprintf(stderr, "launch: stopping the server\n"); kill(server, SIGINT); waitpid(server, NULL, 0); }
+    return status;
+}
