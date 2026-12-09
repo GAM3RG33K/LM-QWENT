@@ -135,6 +135,25 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
     return f;
 }
 
+/* Bytes of the GPU decode and prefill-block scratch buffers (mirrors the allocations in lmq_model_open_ex) */
+static uint64_t gpu_scratch_bytes(const lmq_model *m, uint32_t bind_layers) {
+    const lmq_qwen4_config *c = &m->cfg; const uint32_t NB = LMQ_PREFILL_BLOCK, U = c->n_expert_used, E = c->n_embd, HC = c->hc_count;
+    const size_t HD = (size_t)E * HC;
+    size_t hcn = lmq_mtl_hc_scratch_floats_n(&m->head_mix, NB), gdnn = 0, attnn = 0, moen = 0, hcs = lmq_mtl_hc_scratch_floats(&m->head_mix), gdns = 0, attns = 0, moes = 0;
+    for (uint32_t il = 0; il < bind_layers; il++) {
+        const layer_t *L = &m->layer[il]; size_t t;
+        t = lmq_mtl_hc_scratch_floats_n(&L->attn_mix, NB); if (t > hcn) hcn = t;
+        t = lmq_mtl_hc_scratch_floats(&L->attn_mix); if (t > hcs) hcs = t;
+        if (L->recurrent) { t = lmq_mtl_gdn_scratch_floats_n(&L->gdn, NB); if (t > gdnn) gdnn = t; t = lmq_mtl_gdn_scratch_floats(&L->gdn); if (t > gdns) gdns = t; }
+        else { t = lmq_mtl_attn_scratch_floats_n(&L->attn, NB); if (t > attnn) attnn = t; t = lmq_mtl_attn_scratch_floats(&L->attn); if (t > attns) attns = t; }
+        t = lmq_mtl_moe_scratch_floats_n(&L->moe, NB); if (t > moen) moen = t;
+        t = lmq_mtl_moe_scratch_floats(&L->moe); if (t > moes) moes = t;
+    }
+    uint64_t f = HD + 3 * (uint64_t)E + 32 + c->n_expert + c->vocab + hcs + gdns + attns + moes + 64;                    /* decode buffers (floats) */
+    f += (uint64_t)NB * (HD + 3 * (uint64_t)E + 2 * (uint64_t)HC + c->n_expert + U) + hcn + gdnn + attnn + moen;          /* prefill block buffers (floats) */
+    return f * 4 + (uint64_t)NB * (12 + 2 * U * 4) + 3 * 16384;                                                          /* + rotary positions and token/destination lists */
+}
+
 static double g_t_gwait, g_t_ghost, g_t_gcpu_total; static unsigned long g_n_gpu_tokens;
 static double g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
@@ -372,7 +391,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->session_bytes = sess;
         uint64_t fixed = hot + lmq_tokenizer_bytes(m->tok) + sess;
         for (size_t i = 0; i < m->n_owned; i++) fixed += 0; /* converted vectors are tiny (F16 conv weights); counted in the slack below */
-        fixed += (m->gpu ? 256ull : 64ull) << 20; /* scratch buffers (GPU prefill blocks included), converted vectors and allocator slack */
+        fixed += (m->gpu ? gpu_scratch_bytes(m, bind_layers) : 0) + (64ull << 20); /* scratch buffers (GPU prefill blocks included), converted vectors and allocator slack */
         if (!lmq_budget_reserve(&m->ledger, fixed)) {
             if (msg && msg_size) snprintf(msg, msg_size, "capacity error: working weights %.2f GB + tokenizer + one session %.2f GB exceed the %.2f GB usable under the engine cap (headroom %.2f GB)",
                 (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(m->ledger.capacity_bytes - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
