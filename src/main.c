@@ -30,6 +30,7 @@
 #include "budget.h"
 #include "mtl.h"
 #include "vision.h"
+#include "tui.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -120,18 +121,21 @@ static bool tool_is_dangerous(const char *tool) {
 static bool approve_tool(void *ctx, const char *tool, const char *args) {
     const int perm = ctx ? *(const int *)ctx : PERM_ASK;
     if (perm == PERM_YOLO || (perm == PERM_DANGEROUS && !tool_is_dangerous(tool))) return true;
+    if (tui_active()) return tui_approve(tool, args);
     fprintf(stderr, "\nThe model wants to run %s %s\nAllow? [y/N] ", tool, args); fflush(stderr);
     char line[16]; if (!fgets(line, sizeof line, stdin)) return false;
     return line[0] == 'y' || line[0] == 'Y';
 }
 static void show_tool(void *ctx, const char *tool, const char *args, const char *result, bool bad) {
-    (void)ctx; char shown[301]; snprintf(shown, sizeof shown, "%s", result);
+    (void)ctx; if (tui_active()) { tui_tool_result(tool, args, result, bad); return; }
+    char shown[301]; snprintf(shown, sizeof shown, "%s", result);
     fprintf(stderr, "[tool %s%s] %s -> %s%s\n", tool, bad ? " failed" : "", args, shown, strlen(result) > 300 ? "..." : "");
 }
 
 /* One-line live status on stderr: phase, bar, count, rate, ETA, memory, expert-cache hit rate. */
 static void status(const lmq_model *m, const char *phase, long done, long total, double t0, bool final_line) {
     const double el = now() - t0, rate = el > 0 ? (double)done / el : 0, eta = rate > 0 && total > done ? (double)(total - done) / rate : 0;
+    if (tui_active()) { if (total > 8) tui_progress("reading the prompt · %ld/%ld tokens · %ld%% · %.0f tok/s · %dm%02ds left", done, total, total ? 100 * done / total : 0, rate, (int)eta / 60, (int)eta % 60); return; }
     lmq_model_stats st = lmq_model_get_stats(m);
     const double hit = st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0;
     char bar[25]; const int fill = total > 0 ? (int)(24 * done / total) : 0;
@@ -211,94 +215,6 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
 }
 
 
-/* ---- full-screen terminal UI: alternate screen, header and status bars, scrolling conversation area, input line at the bottom ---- */
-
-static struct { bool on; int rows, cols; struct termios cooked, noecho; char left[200], right[120], status[300]; char hist[40][2048]; int nhist; } T;
-static volatile sig_atomic_t g_stop;      /* Ctrl-C while the model is writing */
-
-static void tui_restore(void) {
-    if (!T.on) return; T.on = false;
-    fprintf(stderr, "\033[?2004l\033[r\033[?25h\033[?1049l"); fflush(stderr);
-    tcsetattr(0, TCSANOW, &T.cooked);
-}
-static void tui_signal(int sig) { if (sig == SIGINT) { g_stop = 1; return; } tui_restore(); _exit(128 + sig); }
-
-static void tui_bars(void) {          /* header (row 1) and status (row rows-1); the cursor stays where it was */
-    char line[600];
-    fflush(stdout);
-    int lw = (int)strlen(T.left), rw = (int)strlen(T.right), gap = T.cols - 2 - lw - rw; if (gap < 1) gap = 1;
-    snprintf(line, sizeof line, " %s%*s%s ", T.left, gap, "", T.right);
-    fprintf(stderr, "\0337\033[1;1H\033[7m%-*.*s\033[0m\033[%d;1H\033[2m%-*.*s\033[0m\0338", T.cols, T.cols, line, T.rows - 1, T.cols, T.cols, T.status);
-}
-static void tui_layout(void) {
-    struct winsize w;
-    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row >= 8 && w.ws_col >= 40) { T.rows = w.ws_row; T.cols = w.ws_col; } else { T.rows = 24; T.cols = 80; }
-    fprintf(stderr, "\0337\033[2;%dr\0338", T.rows - 2);       /* the conversation scrolls between the bars and the input line (setting the region homes the cursor, so keep it) */
-    tui_bars();
-}
-static void tui_start(const char *model_name, uint32_t window) {
-    tcgetattr(0, &T.cooked); T.noecho = T.cooked; T.noecho.c_lflag &= ~ECHO;
-    snprintf(T.left, sizeof T.left, "lmq  Qwen4 35B-A3B  %s", model_name);
-    snprintf(T.right, sizeof T.right, "ctx 0/%u", window);
-    T.on = true; atexit(tui_restore);
-    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = tui_signal; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
-    fprintf(stderr, "\033[?1049h\033[2J\033[?2004h"); tcsetattr(0, TCSANOW, &T.noecho);
-    tui_layout(); fprintf(stderr, "\033[2;1H");
-}
-static void tui_stats(size_t used, uint32_t window, double tok_s) {
-    snprintf(T.right, sizeof T.right, "ctx %zu/%u  %.1f tok/s  mem %.1f GB", used, window, tok_s, (double)phys_footprint() / 1e9);
-    tui_bars();
-}
-
-/* One line of input at the bottom row with editing (arrows, Home/End, Ctrl-A/E/U/K/W, history, bracketed paste). Returns 1 for a line, 2 for an empty one, 0 to quit. */
-static int tui_read_line(char *out, size_t cap) {
-    tui_layout();
-    struct termios raw = T.cooked; raw.c_lflag &= ~(ICANON | ISIG | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw);
-    fprintf(stderr, "\0337");                         /* remember the end of the conversation */
-    size_t len = 0, cur = 0; int hi = T.nhist; bool paste = false; int rc = 0;
-    if (cap > 65536) cap = 65536;
-    out[0] = 0;
-    for (;;) {
-        /* redraw the input row */
-        const size_t room = (size_t)T.cols - 5; size_t start = cur > room ? cur - room : 0;
-        char shown[512]; size_t k = 0; for (size_t i = start; i < len && k < sizeof shown - 4 && k < (size_t)T.cols - 4; i++) shown[k++] = out[i] == '\n' ? ' ' : out[i]; shown[k] = 0;
-        fprintf(stderr, "\033[%d;1H\033[K\033[1m>\033[0m %s\033[%d;%zuH", T.rows, shown, T.rows, 3 + (cur - start));
-        unsigned char c; if (read(0, &c, 1) != 1) { rc = 0; break; }
-        if (c == 27) {                                  /* escape sequence */
-            unsigned char sq[8]; int n = 0; fd_set fs; struct timeval tv;
-            while (n < 6) { FD_ZERO(&fs); FD_SET(0, &fs); tv.tv_sec = 0; tv.tv_usec = 30000; if (select(1, &fs, NULL, NULL, &tv) <= 0 || read(0, &sq[n], 1) != 1) break; n++; if (n >= 2 && ((sq[n - 1] >= 'A' && sq[n - 1] <= 'Z') || sq[n - 1] == '~')) break; }
-            if (n >= 2 && sq[0] == '[') {
-                if (sq[1] == 'D' && cur) { do cur--; while (cur && (out[cur] & 0xC0) == 0x80); }
-                else if (sq[1] == 'C' && cur < len) { do cur++; while (cur < len && (out[cur] & 0xC0) == 0x80); }
-                else if (sq[1] == 'H' || (sq[1] == '1' && n > 2 && sq[2] == '~')) cur = 0;
-                else if (sq[1] == 'F' || (sq[1] == '4' && n > 2 && sq[2] == '~')) cur = len;
-                else if (sq[1] == 'A' && hi > 0) { hi--; snprintf(out, cap, "%s", T.hist[hi]); len = cur = strlen(out); }
-                else if (sq[1] == 'B') { if (hi < T.nhist) hi++; if (hi < T.nhist) snprintf(out, cap, "%s", T.hist[hi]); else out[0] = 0; len = cur = strlen(out); }
-                else if (sq[1] == '3' && n > 2 && sq[2] == '~' && cur < len) { memmove(out + cur, out + cur + 1, len - cur); len--; }
-                else if (sq[1] == '2' && n > 3 && sq[2] == '0' && sq[3] == '0') paste = true;
-                else if (sq[1] == '2' && n > 3 && sq[2] == '0' && sq[3] == '1') paste = false;
-            }
-            continue;
-        }
-        if (c == '\r' || c == '\n') {
-            if (paste) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = '\n'; len++; } continue; }
-            rc = len ? 1 : 2; break;
-        }
-        if (c == 4) { if (!len) { rc = 0; break; } continue; }                      /* Ctrl-D: quit on an empty line */
-        if (c == 3) { len = cur = 0; out[0] = 0; continue; }                         /* Ctrl-C: clear the line */
-        if (c == 1) { cur = 0; continue; } if (c == 5) { cur = len; continue; }       /* Ctrl-A, Ctrl-E */
-        if (c == 21) { memmove(out, out + cur, len - cur + 1); len -= cur; cur = 0; continue; }          /* Ctrl-U */
-        if (c == 11) { out[cur] = 0; len = cur; continue; }                         /* Ctrl-K */
-        if (c == 23) { size_t e = cur; while (e && out[e - 1] == ' ') e--; while (e && out[e - 1] != ' ') e--; memmove(out + e, out + cur, len - cur + 1); len -= cur - e; cur = e; continue; }   /* Ctrl-W */
-        if (c == 127 || c == 8) { if (cur) { size_t e = cur; do e--; while (e && (out[e] & 0xC0) == 0x80); memmove(out + e, out + cur, len - cur + 1); len -= cur - e; cur = e; } continue; }
-        if (c >= 32 || c >= 0x80) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = (char)c; len++; } }
-    }
-    tcsetattr(0, TCSANOW, &T.noecho);
-    fprintf(stderr, "\033[%d;1H\033[K\0338", T.rows);          /* clear the input row, back to the end of the conversation */
-    if (rc == 1) { if (T.nhist < 40) T.nhist++; else memmove(T.hist, T.hist + 1, sizeof T.hist - sizeof T.hist[0]); snprintf(T.hist[T.nhist - 1], sizeof T.hist[0], "%s", out); }
-    return rc;
-}
-
 typedef struct {
     sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
     char queue[8][1024]; int nq; uint64_t *rng; int *perm;
@@ -313,7 +229,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
         "  /think on|off        thinking before the answer (next message)\n  /effort xhigh|high|low|off|default\n  /temp T   /top-k K   /top-p P   /seed S   /max N (reply tokens)\n"
         "  /system TEXT|default|none   new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
         "  /vision PATH|off     image encoder file (loaded only while an image is read)\n  /image PATH          attach an image to your next message\n"
-        "  /permissions ask|dangerous|yolo   tool approval level\n  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
+        "  /permissions ask|dangerous|yolo   tool approval level\n  /thinking show|hide  show the model's thinking text or only a summary line\n  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
     if (!strcmp(cmd, "/think")) { if (!strcmp(arg, "on")) *c->think = 1; else if (!strcmp(arg, "off")) *c->think = 0; else { fprintf(stderr, "  /think on|off\n"); return 0; } fprintf(stderr, "  thinking %s\n", arg); return 0; }
     if (!strcmp(cmd, "/effort")) { if (!strcmp(arg, "default") || !arg[0]) *c->effort = NULL; else if (!strcmp(arg, "xhigh") || !strcmp(arg, "high") || !strcmp(arg, "low") || !strcmp(arg, "off")) { static char eb[16]; snprintf(eb, sizeof eb, "%s", arg); *c->effort = eb; } else { fprintf(stderr, "  /effort xhigh|high|low|off|default\n"); return 0; } fprintf(stderr, "  effort %s%s\n", *c->effort ? *c->effort : "default", *c->think == 0 ? " (used when thinking is on)" : ""); return 0; }
     if (!strcmp(cmd, "/temp")) { c->sm->temp = (float)atof(arg); fprintf(stderr, "  temperature %.2f\n", c->sm->temp); return 0; }
@@ -322,6 +238,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/seed")) { *c->rng ^= strtoull(arg, NULL, 10) * 0x9E3779B97F4A7C15ull; fprintf(stderr, "  seed set\n"); return 0; }
     if (!strcmp(cmd, "/max")) { if (atoi(arg) > 0) *c->max_tokens = atoi(arg); fprintf(stderr, "  max reply tokens %d\n", *c->max_tokens); return 0; }
     if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = NULL; if (!arg[0] || !strcmp(arg, "default")) *c->system = k_default_system; else if (!strcmp(arg, "none")) *c->system = NULL; else { *c->system_own = strdup(arg); *c->system = *c->system_own; } *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", !*c->system ? "removed" : *c->system == k_default_system ? "set to the default" : "set"); return 0; }
+    if (!strcmp(cmd, "/thinking")) { if (!strcmp(arg, "show")) tui_set_show_thinking(true); else if (!strcmp(arg, "hide")) tui_set_show_thinking(false); else { fprintf(stderr, "  /thinking show|hide   (now: %s)\n", tui_show_thinking() ? "shown" : "hidden"); return 0; } fprintf(stderr, "  thinking text %s\n", tui_show_thinking() ? "shown" : "hidden (a one-line summary stays)"); return 0; }
     if (!strcmp(cmd, "/permissions")) { const int p = perm_parse(arg); if (!p) { fprintf(stderr, "  /permissions ask|dangerous|yolo   (now: %s)\n", perm_name(*c->perm)); return 0; } *c->perm = p; fprintf(stderr, "  tool permissions: %s%s\n", perm_name(p), p == PERM_YOLO ? " -- every tool call runs without asking" : ""); return 0; }
     if (!strcmp(cmd, "/reset")) { *c->reset = 1; fprintf(stderr, "  the conversation is cleared at your next message\n"); return 0; }
     if (!strcmp(cmd, "/vision")) { static char mb[512]; if (!strcmp(arg, "off") || !arg[0]) { *c->mmproj = NULL; fprintf(stderr, "  vision off (no image encoder is loaded)\n"); } else { FILE *f = fopen(arg, "rb"); if (!f) { fprintf(stderr, "  cannot open %s\n", arg); return 0; } fclose(f); snprintf(mb, sizeof mb, "%s", arg); *c->mmproj = mb; fprintf(stderr, "  vision on: %s\n", mb); } return 0; }
@@ -345,21 +262,27 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
 static int next_user_line(chat_cs *c, lmq_model *m, uint32_t window, size_t used, char *line, size_t cap) {
     for (;;) {
         size_t l;
-        if (T.on) {
-            snprintf(T.status, sizeof T.status, " thinking %s  effort %s  temp %.2f  max %d  vision %s  tools: %s   /help  Ctrl-C stops a reply  Ctrl-D quits",
-                     *c->think == 0 ? "off" : "on", *c->effort ? *c->effort : "default", c->sm->temp, *c->max_tokens, *c->mmproj ? "on" : "off", *c->perm == PERM_YOLO ? "YOLO" : *c->perm == PERM_DANGEROUS ? "ask if dangerous" : "always ask");
+        if (tui_active()) {
+            char st[400]; snprintf(st, sizeof st, "thinking %s · effort %s · temp %.2f · vision %s · tools: %s · /help",
+                     *c->think == 0 ? "off" : "on", *c->effort ? *c->effort : "default", c->sm->temp, *c->mmproj ? "on" : "off", *c->perm == PERM_YOLO ? "YOLO" : *c->perm == PERM_DANGEROUS ? "ask if dangerous" : "always ask"); tui_set_status(st);
             int r = tui_read_line(line, cap);
             if (r == 0) return 0;
             if (r == 2) continue;
             l = strlen(line);
-            if (line[0] != '/') { printf("\n\033[1m> \033[0m%s\n\n", line); fflush(stdout); }
+            if (line[0] != '/') tui_user(line, c->nq);
         } else {
             fprintf(stderr, "\n> "); fflush(stderr);
             if (!fgets(line, (int)cap, stdin)) return 0;
             l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
             if (!l) continue;                            /* an empty line is ignored; /quit or end of input leaves */
         }
-        if (line[0] == '/') { if (T.on) { printf("\n\033[2m%s\033[0m\n", line); fflush(stdout); } if (chat_command(c, line, m, window, used)) return 0; continue; }
+        if (line[0] == '/') {
+            if (tui_active()) { tui_command_echo(line); tui_command_output_begin(); }
+            const int q = chat_command(c, line, m, window, used);
+            if (tui_active()) tui_command_output_end();
+            if (q) return 0;
+            continue;
+        }
         return 1;
     }
 }
@@ -559,17 +482,12 @@ int main(int argc, char **argv) {
     if (mt.set) {                                   /* what the setup menu chose */
         if (mt.set & 128) perm = mt.perm; if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
     }
-    if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) tui_start(strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m));
+    if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) tui_start("Qwen4 35B-A3B", NULL, lmq_model_window(m));
     else if (mt.set && isatty(2) && isatty(0)) {      /* plain screen: the setup menu and the loading feed give way to a header */
         fprintf(stderr, "\033[2J\033[H");
         fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
     }
     chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state, &perm };
-    if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
-        if (!next_user_line(&cs, m, lmq_model_window(m), 0, first_line, sizeof first_line)) return 0;
-        prompt = first_line; reset_flag = 0;
-    }
-    if (!prompt || max_tokens < 1 || max_rounds < 1) { usage(); return 2; }
 
     lmq_toolset *ts = NULL; char **schemas = NULL; size_t ns = 0;
     if (use_tools) {
@@ -585,8 +503,25 @@ int main(int argc, char **argv) {
         if (!ts) { fprintf(stderr, "tools: %s\n", terr); return 1; }
         if (warn) { fprintf(stderr, "tools: warning: %s", warn); free(warn); }
         schemas = lmq_toolset_schemas(ts, &ns);
-        fprintf(stderr, "tools: %zu available", lmq_toolset_count(ts)); for (size_t i = 0; i < lmq_toolset_count(ts); i++) fprintf(stderr, "%s%s", i ? ", " : " (", lmq_toolset_name(ts, i)); fprintf(stderr, ")\n");
+        if (!(interactive && !no_tui && isatty(0) && isatty(1) && isatty(2))) fprintf(stderr, "tools: %zu available", lmq_toolset_count(ts)); if (!(interactive && !no_tui && isatty(0) && isatty(1) && isatty(2))) { for (size_t i = 0; i < lmq_toolset_count(ts); i++) fprintf(stderr, "%s%s", i ? ", " : " (", lmq_toolset_name(ts, i)); fprintf(stderr, ")\n"); }
     }
+
+    if (tui_active()) {                       /* who, where, what is available */
+        char l0[200], l1[1200], l2[1400], l3[200], l4[200]; char cwd2[PATH_MAX]; const char *ws = workspace ? workspace : getcwd(cwd2, sizeof cwd2);
+        snprintf(l0, sizeof l0, "lmq · Qwen4 35B-A3B (%s) · running locally", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
+        snprintf(l1, sizeof l1, "workspace    %s", ws ? ws : "?");
+        size_t k = (size_t)snprintf(l2, sizeof l2, "tools        ");
+        if (ts) { for (size_t i = 0; i < lmq_toolset_count(ts) && k < sizeof l2 - 40; i++) k += (size_t)snprintf(l2 + k, sizeof l2 - k, "%s%s", i ? ", " : "", lmq_toolset_name(ts, i)); snprintf(l2 + k, sizeof l2 - k, "  (%s)", perm == PERM_YOLO ? "full access: no questions" : perm == PERM_DANGEROUS ? "asks before writing, running or going online" : "asks before every call"); }
+        else snprintf(l2 + k, sizeof l2 - k, "off");
+        snprintf(l3, sizeof l3, "context      %u tokens · KV %s · thinking %s, effort %s", lmq_model_window(m), lmq_attn_kv_q8() ? "8-bit" : "16-bit", think == 0 ? "off" : "on", effort ? effort : "default");
+        snprintf(l4, sizeof l4, "type a message · /help for commands · Ctrl-C stops a reply · Ctrl-D quits");
+        const char *wl[] = { l0, l1, l2, l3, l4 }; tui_welcome(wl, 5);
+    }
+    if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
+        if (!next_user_line(&cs, m, lmq_model_window(m), 0, first_line, sizeof first_line)) return 0;
+        prompt = first_line; reset_flag = 0;
+    }
+    if (!prompt || max_tokens < 1 || max_rounds < 1) { usage(); return 2; }
 
     /* images: decode and encode up front, each becomes a block of embeddings fed in place of one <|image_pad|> */
     lmq_vision_image imgs[128]; memset(imgs, 0, sizeof imgs); char labels[128][40]; const char *label_ptr[128] = { 0 }; int n_imgs = 0; uint32_t img_extra = 0;
@@ -682,7 +617,7 @@ int main(int argc, char **argv) {
                 snprintf(snap_path, sizeof snap_path, "%s/%016llx.lmqsnap", sdir, (unsigned long long)hh);
                 double ts = now(); FILE *tf = fopen(snap_path, "rb");
                 if (tf) { fclose(tf);
-                    if (lmq_session_load(s, snap_path)) { memcpy(fed, ids, (size_t)pfx_n * sizeof *fed); nfed = (size_t)pfx_n; fprintf(stderr, "[snapshot restored: the first %lld tokens (system prompt and tools) in %.2f s]\n", (long long)pfx_n, now() - ts); utimes(snap_path, NULL); }
+                    if (lmq_session_load(s, snap_path)) { memcpy(fed, ids, (size_t)pfx_n * sizeof *fed); nfed = (size_t)pfx_n; if (tui_active()) tui_progress("system prompt and tools restored from a snapshot in %.2f s", now() - ts); else fprintf(stderr, "[snapshot restored: the first %lld tokens (system prompt and tools) in %.2f s]\n", (long long)pfx_n, now() - ts); utimes(snap_path, NULL); }
                     else { fprintf(stderr, "[snapshot unusable, reading the prompt instead]\n"); lmq_session_free(s); s = lmq_session_new(m); if (!s) { fprintf(stderr, "out of memory\n"); if (interactive) goto turn_recover; exit_code = 1; break; } }
                 } else want_save = true;
             }
@@ -729,41 +664,40 @@ int main(int argc, char **argv) {
         if (exit_code) break;
         if (stage == 0) {
             double ts = now();
-            if (lmq_session_save(s, snap_path)) { fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); snap_prune(sdir, 4); }
-            else fprintf(stderr, "\r\033[K[snapshot not saved]\n");
+            if (lmq_session_save(s, snap_path)) { if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); snap_prune(sdir, 4); }
+            else if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot not saved]\n");
             continue;
         }
-        if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
+        if (todo > 0 && tui_active()) tui_progress_clear();
+        else if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
         else { fprintf(stderr, "no new prompt tokens\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
         }       /* stages */
         if (exit_code) break;
 
         utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
-        g_stop = 0; bool dimmed = T.on && think != 0; if (dimmed) { printf("\033[2m"); fflush(stdout); }
+        tui_stop = 0; bool stopped = false; const bool tui = tui_active();
+        if (tui) tui_reply_begin(think != 0);
         for (; gen < budget; gen++) {
-            if (g_stop) { g_stop = 0; printf("\n\033[2m[stopped]\033[0m"); break; }
+            if (tui_stop) { tui_stop = 0; stopped = true; if (!tui) printf("\n[stopped]"); break; }
             uint32_t next = sample(&sm, logits, V, scratch, idx);
             if ((int32_t)next == stop || (int32_t)next == eos) break;
             char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
-            const bool think_end = T.on && pn == 8 && !memcmp(piece, "</think>", 8);
-            if (think_end && dimmed) { printf("\033[0m\n"); fflush(stdout); dimmed = false; }
-            if (pn > 0 && !think_end) emit(&u, piece, (size_t)pn);
+            if (pn > 0) { if (tui) tui_reply_text(piece, (size_t)pn); else emit(&u, piece, (size_t)pn); }
             if (pn > 0) { /* the reply text keeps the tag for the tool-call parser */ if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
             fflush(stdout);
             if (!isatty(1) && isatty(2)) status(m, "generate", gen + 1, budget, tg, false);   /* text goes elsewhere: show a live bar */
             if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
             fed[nfed++] = (int32_t)next;
         }
-        reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
+        reply[rl] = 0; if (!tui) { printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n"); }
         if (getenv("LMQ_PROF")) lmq_prof_report();
-        if (T.on) fprintf(stderr, "\033[0m\033[2m[%d tokens, %.1f tok/s]\033[0m\n", gen, gen / (now() - tg)); else { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
-        if (T.on) tui_stats(nfed, window, gen / (now() - tg));
+        if (tui) tui_reply_end(gen, now() - tg, stopped); else { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
+        if (tui) tui_stats(nfed, window, gen / (now() - tg), (double)phys_footprint() / 1e9);
         if (exit_code) break;
         bool asst_added = false; int tk = 0;
         if (use_tools) {                            /* run the reply's tool calls (the assistant message and the results join the conversation) */
-            char perr[300] = ""; if (T.on) tcsetattr(0, TCSANOW, &T.cooked);      /* approval questions need a visible, line-edited answer */
+            char perr[300] = "";
             tk = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr); asst_added = true;
-            if (T.on) tcsetattr(0, TCSANOW, &T.noecho);
             if (tk < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); kept as text\n", perr); if (!interactive) break; }
             if (tk > 0) {
                 if (!interactive) { if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds); continue; }
@@ -794,16 +728,15 @@ int main(int argc, char **argv) {
                 pq_n = 0;
                 if (!okc) { fprintf(stderr, "compaction failed\n"); lmq_conv_free(nc); goto turn_recover; }
                 lmq_conv_free(conv); conv = nc; phase = 0; budget_cap = 0; free(pending_user); pending_user = NULL; pending_n = 0;
-                fprintf(stderr, "\n[context compressed: the conversation was replaced by a summary and the last messages]\n");
+                if (tui_active()) tui_note(1, "context compressed: the conversation was replaced by a summary and the last messages"); else fprintf(stderr, "\n[context compressed: the conversation was replaced by a summary and the last messages]\n");
                 continue;                           /* the next round renders the rebuilt conversation (a new session: it is read once) and answers the waiting message */
             }
             if (!asst_added) lmq_conv_add(conv, "assistant", ans);
             tool_rounds = 0;
             if (0) {
         turn_recover:                           /* a failed turn does not end the chat: drop the session state, the next message re-reads the conversation */
-                lmq_session_free(s); s = NULL; nfed = 0; no_inplace = true; phase = 0; budget_cap = 0; pending_n = 0; tool_rounds = 0; g_stop = 0;
-                if (T.on) { printf("\033[0m"); fflush(stdout); }
-                fprintf(stderr, "\n[that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)]\n");
+                lmq_session_free(s); s = NULL; nfed = 0; no_inplace = true; phase = 0; budget_cap = 0; pending_n = 0; tool_rounds = 0; tui_stop = 0;
+                if (tui_active()) { tui_progress_clear(); tui_note(2, "that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)"); } else fprintf(stderr, "\n[that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)]\n");
             }
             static char line[65536];
             if (!next_user_line(&cs, m, window, nfed, line, sizeof line)) break;
@@ -816,7 +749,7 @@ int main(int argc, char **argv) {
                 if (okc && system) okc = lmq_conv_add(nc, "system", system);
                 if (okc) okc = lmq_conv_add_images(nc, "user", line, (size_t)got, NULL);
                 if (!okc) { fprintf(stderr, "cannot start a new conversation\n"); lmq_conv_free(nc); goto turn_recover; }
-                lmq_conv_free(conv); conv = nc; pending_n = 0; fprintf(stderr, "[new conversation]\n");
+                lmq_conv_free(conv); conv = nc; pending_n = 0; if (tui_active()) tui_note(0, "new conversation"); else fprintf(stderr, "[new conversation]\n");
                 continue;
             }
             /* the template text with a marker where the user's words go; only the template parts may carry special tokens, the user's text is encoded as plain text */
@@ -834,7 +767,7 @@ int main(int argc, char **argv) {
             const char *utext = line; size_t ulen = l;
             if (compact) { free(pending_user); pending_user = strdup(line); utext = ask; ulen = sizeof ask - 1; phase = 1; budget_cap = (int)(window - (uint32_t)nfed - 128 > 700 ? 700 : (int)(window - (uint32_t)nfed) - 128); if (budget_cap < 64) { fprintf(stderr, "no room left to compress; /reset starts a new conversation\n"); goto turn_recover; }
                        memcpy(pq, cs.queue, sizeof pq); pq_n = cs.nq; cs.nq = 0;
-                       fprintf(stderr, "[the next message would fill the context (%.0f%% used): compressing the conversation first]\n", 100.0 * (double)nfed / (double)window); }
+                       if (tui_active()) tui_note(1, "the next message would fill the context (%.0f%% used): compressing the conversation first", 100.0 * (double)nfed / (double)window); else fprintf(stderr, "[the next message would fill the context (%.0f%% used): compressing the conversation first]\n", 100.0 * (double)nfed / (double)window); }
             else lmq_conv_add_images(conv, "user", line, (size_t)nq, NULL);
             free(pending); pending = malloc(window * sizeof *pending);
             if (!pending) { fprintf(stderr, "out of memory\n"); goto turn_recover; }

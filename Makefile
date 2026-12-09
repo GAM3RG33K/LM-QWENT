@@ -127,8 +127,8 @@ test-chat: $(BUILD)/test-chat
 # defined before the rules that list it: prerequisites are expanded when a rule is read
 TOOLS_SRC := src/tools.c src/tools_net.m src/http.m src/mcp.c src/tools_config.c src/json.c
 
-$(BUILD)/lmq: src/main.c src/agent.c src/vision.c src/image.m $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
+$(BUILD)/lmq: src/main.c src/tui.c src/tui.h src/agent.c src/vision.c src/image.m $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/tui.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/compare.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
