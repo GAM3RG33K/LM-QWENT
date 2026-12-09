@@ -120,10 +120,17 @@ static void status(const lmq_model *m, const char *phase, long done, long total,
     fflush(stderr);
 }
 
+/* the part of a reply after its thinking block */
+static const char *answer_of(const char *reply) {
+    const char *e = strstr(reply, "</think>"); const char *a = e ? e + 8 : reply;
+    while (*a == '\n' || *a == ' ') a++;
+    return a;
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -168,7 +175,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -179,6 +186,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
+        else if (!strcmp(argv[i], "--interactive") || !strcmp(argv[i], "-i")) interactive = 1;
         else if (!strcmp(argv[i], "--tools")) use_tools = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
         else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
@@ -193,6 +201,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot") || !strcmp(argv[i], "--cpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
+    }
+    static char first_line[65536];
+    if (interactive && use_tools) { fprintf(stderr, "--interactive does not support --tools yet\n"); return 2; }
+    if (interactive && !prompt) {            /* the first message comes from the terminal */
+        fprintf(stderr, "> "); if (!fgets(first_line, sizeof first_line, stdin)) return 0;
+        size_t l = strlen(first_line); while (l && (first_line[l - 1] == '\n' || first_line[l - 1] == '\r')) first_line[--l] = 0;
+        if (!l) return 0; prompt = first_line;
     }
     if (!prompt || max_tokens < 1 || max_rounds < 1) { usage(); return 2; }
 
@@ -275,11 +290,15 @@ int main(int argc, char **argv) {
     const int32_t pad = lmq_tokenizer_find(tok, "<|image_pad|>", 13), stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
     int exit_code = 0;
 
-    for (int round = 0; round < max_rounds; round++) {
-        size_t nm; const lmq_chat_msg *msgs = lmq_conv_messages(conv, &nm);
-        int64_t np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window);
+    char *pending_user = NULL; int phase = 0, budget_cap = 0;      /* phase 1: the model is writing a summary to compress the conversation; pending_user: the message that triggered it */
+    int32_t *pending = NULL; size_t pending_n = 0;       /* interactive: the next turn's tokens, appended to what the session already holds */
+    for (int round = 0; round < max_rounds || interactive; round++) {
+        int64_t np_;
+        if (pending_n) { memcpy(ids, fed, nfed * sizeof *ids); memcpy(ids + nfed, pending, pending_n * sizeof *ids); np_ = (int64_t)(nfed + pending_n); pending_n = 0; }
+        else { size_t nm; const lmq_chat_msg *msgs = lmq_conv_messages(conv, &nm); np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window); }
         if (np_ < 0) { fprintf(stderr, "cannot render the conversation (error %lld; too long for the %u-token window?)\n", (long long)np_, window); exit_code = 1; break; }
         int budget = max_tokens; if ((uint32_t)np_ + img_extra + (uint32_t)budget > window) budget = (int)(window - (uint32_t)np_ - img_extra);
+        if (budget_cap > 0) budget = budget_cap;          /* the summary may be longer than a normal reply limit */
         if ((uint32_t)np_ + img_extra >= window) budget = 0;
         if (budget < 1) { fprintf(stderr, "the conversation fills the context window\n"); exit_code = 1; break; }
         /* continue the session when what it already processed is a prefix of the new prompt, otherwise start over */
@@ -341,6 +360,51 @@ int main(int argc, char **argv) {
         if (getenv("LMQ_PROF")) lmq_prof_report();
         { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
         if (exit_code) break;
+        if (!use_tools && interactive) {
+            const char *ans = answer_of(reply);
+            if (phase == 1) {                       /* the summary is written: rebuild the conversation as system + summary + the last few messages + the waiting user message */
+                size_t nm0; const lmq_chat_msg *om = lmq_conv_messages(conv, &nm0);
+                lmq_conv *nc = lmq_conv_new(); size_t keep_from = nm0 > 4 ? nm0 - 4 : 0; while (keep_from < nm0 && strcmp(om[keep_from].role, "user")) keep_from++;
+                bool okc = nc != NULL;
+                if (okc && system) okc = lmq_conv_add(nc, "system", system);
+                char *note = malloc(strlen(ans) + 200);
+                if (okc && note) { snprintf(note, strlen(ans) + 200, "Summary of our conversation so far (older messages were removed to free context):\n%s", ans); okc = lmq_conv_add(nc, "user", note) && lmq_conv_add(nc, "assistant", "Understood. I will continue from this summary."); } else okc = false;
+                for (size_t q = keep_from; okc && q < nm0; q++) if (strcmp(om[q].role, "system")) okc = lmq_conv_add(nc, om[q].role, om[q].content);
+                if (okc) okc = lmq_conv_add(nc, "user", pending_user);
+                free(note);
+                if (!okc) { fprintf(stderr, "compaction failed\n"); lmq_conv_free(nc); break; }
+                lmq_conv_free(conv); conv = nc; phase = 0; budget_cap = 0; free(pending_user); pending_user = NULL; pending_n = 0;
+                fprintf(stderr, "\n[context compressed: the conversation was replaced by a summary and the last messages]\n");
+                continue;                           /* the next round renders the rebuilt conversation (a new session: it is read once) and answers the waiting message */
+            }
+            lmq_conv_add(conv, "assistant", ans);
+            static char line[65536]; fprintf(stderr, "\n> "); fflush(stderr);
+            if (!fgets(line, sizeof line, stdin)) break;
+            size_t l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+            if (!l || !strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+            /* the template text with a marker where the user's words go; only the template parts may carry special tokens, the user's text is encoded as plain text */
+            static const char marker[] = "@@LMQ_USER_TEXT@@";
+            const bool compact = window >= 4096 && (double)nfed + (double)l / 2.0 + 96.0 + (double)max_tokens >= 0.9 * (double)window;
+            lmq_chat_opts topt = opts; if (compact) topt.enable_thinking = 0;
+            lmq_chat_msg um = LMQ_MSG("user", marker);
+            char tail[4096]; int64_t tl = lmq_chat_render_text(&um, 1, &topt, tail, sizeof tail);
+            char *at = tl > 0 && (size_t)tl < sizeof tail ? strstr(tail, marker) : NULL;
+            if (!at) { fprintf(stderr, "cannot render the message\n"); break; }
+            char before[4200], after[4200]; snprintf(before, sizeof before, "<|im_end|>\n%.*s", (int)(at - tail), tail); snprintf(after, sizeof after, "%s", at + sizeof marker - 1);
+            static const char ask[] = "Summarize our conversation so far for your own later use. Keep every fact, decision, name, number, file path and open task. Be concise (under 400 words). Output only the summary.";
+            const char *utext = line; size_t ulen = l;
+            if (compact) { free(pending_user); pending_user = strdup(line); utext = ask; ulen = sizeof ask - 1; phase = 1; budget_cap = (int)(window - (uint32_t)nfed - 128 > 700 ? 700 : (int)(window - (uint32_t)nfed) - 128); if (budget_cap < 64) { fprintf(stderr, "no room left to compress; start a new conversation\n"); break; }
+                       fprintf(stderr, "[the next message would fill the context (%.0f%% used): compressing the conversation first]\n", 100.0 * (double)nfed / (double)window); }
+            else lmq_conv_add(conv, "user", line);
+            free(pending); pending = malloc(window * sizeof *pending);
+            if (!pending) { fprintf(stderr, "out of memory\n"); break; }
+            int64_t n1 = lmq_tokenizer_encode(tok, before, strlen(before), true, pending, window);
+            int64_t n2 = n1 < 0 ? n1 : lmq_tokenizer_encode_plain(tok, utext, ulen, pending + n1, window - (size_t)n1);
+            int64_t n3 = n2 < 0 ? n2 : lmq_tokenizer_encode(tok, after, strlen(after), true, pending + n1 + n2, window - (size_t)(n1 + n2));
+            if (n3 < 0) { fprintf(stderr, "cannot tokenize the message\n"); break; }
+            int64_t pn = n1 + n2 + n3;
+            pending_n = (size_t)pn; continue;
+        }
         if (!use_tools) break;
         char perr[300] = ""; int k = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr);
         if (k < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); stopping\n", perr); break; }
