@@ -9,6 +9,7 @@
  * GPU-visible memory allocated as shared buffers (the CPU pointer and the GPU buffer are the same memory),
  * and command buffers that record many dispatches before one commit. */
 
+uint64_t lmq_mtl_recommended_bytes(void);            /* Metal's recommended maximum working set of the device (0 without a device) */
 bool lmq_mtl_available(void);                        /* device present and library compiled */
 bool lmq_mtl_supports_mv(uint32_t gguf_type);
 

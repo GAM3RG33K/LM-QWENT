@@ -40,6 +40,8 @@ static void init_once(void) {
     }
 }
 
+uint64_t lmq_mtl_recommended_bytes(void) { return g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0; }
+
 bool lmq_mtl_available(void) { init_once(); return g_inited == 1; }
 
 void *lmq_mtl_alloc(size_t bytes) {
