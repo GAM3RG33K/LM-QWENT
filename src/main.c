@@ -122,7 +122,7 @@ static void status(const lmq_model *m, const char *phase, long done, long total,
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--ram-fraction 0.25..0.5] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--context N] [--ram-fraction 0.45..0.5] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 int main(int argc, char **argv) {
@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
-        if (!strcmp(argv[i], "--ram-fraction") && i + 1 < argc) { uint64_t cap = lmq_budget_cap_from_fraction(strtod(argv[i + 1], NULL)); if (!cap) { fprintf(stderr, "--ram-fraction must be between 0.25 and 0.5\n"); return 2; } lmq_budget_set_cap(cap); }
+        if (!strcmp(argv[i], "--ram-fraction") && i + 1 < argc) { uint64_t cap = lmq_budget_cap_from_fraction(strtod(argv[i + 1], NULL)); if (!cap) { fprintf(stderr, "--ram-fraction must be between 0.45 and 0.5\n"); return 2; } lmq_budget_set_cap(cap); }
         if (!strcmp(argv[i], "--gpu")) mopt.use_gpu = true;
         if (!strcmp(argv[i], "--cpu")) cpu_only = true;
         if (!strcmp(argv[i], "--expert-cache-mb") && i + 1 < argc) mopt.expert_cache_bytes = strtoull(argv[i + 1], NULL, 10) << 20;

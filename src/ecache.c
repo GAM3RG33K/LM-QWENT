@@ -118,7 +118,7 @@ lmq_prefetch *lmq_ecache_prefetch_begin(lmq_ecache *c, size_t n, const uint32_t 
         const uint32_t key = keys[i];
         if (key >= c->n_keys || nbytes[i] > c->slot_bytes || nbytes[i] == 0) continue;
         int32_t s = c->slot_of_key[key];
-        if (s >= 0) { c->st.hits++; if (c->head != s) { unlink_slot(c, s); push_front(c, s); } continue; }
+        if (s >= 0) { c->st.hits++; c->fresh[s] = 1; /* the get that follows must not count this hit again */ if (c->head != s) { unlink_slot(c, s); push_front(c, s); } continue; }
         s = c->tail;
         int32_t old = c->key_of_slot[s];
         if (old >= 0) { c->slot_of_key[old] = -1; c->key_of_slot[s] = -1; c->used--; c->st.evictions++; }

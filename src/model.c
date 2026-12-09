@@ -240,6 +240,11 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         if (!lmq_mtl_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
         if (opts->kv_ssd_dir) FAIL("the GPU path keeps the attention cache in memory: do not combine --gpu with --kv-dir");
         m->gpu = true;
+        for (size_t i = 0; i < n_shards; i++) for (uint64_t ti = 0; ti < m->g[i]->tensor_count; ti++) {   /* refuse at open, not at the first forward */
+            const lmq_gguf_tensor *t = &m->g[i]->tensors[ti];
+            if (t->n_dims < 2 || t->dims[0] < 32 || !strncmp(t->name, "token_embd", 10) || !strncmp(t->name, "per_layer_token_embd", 20)) continue;
+            if (!lmq_mtl_supports_mv(t->type)) FAIL("tensor %s uses codec type %u that the Metal engine does not implement yet; run with --cpu", t->name, (unsigned)t->type);
+        }
         lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
     }
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
@@ -729,9 +734,11 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
             start[0] = 0; for (uint32_t e = 0; e < NE; e++) start[e + 1] = start[e] + cnt[e];
             for (uint32_t t = 0; t < n; t++) for (uint32_t k = 0; k < U; k++) { const uint32_t e = (uint32_t)ids[(size_t)t * U + k], i = start[e] + fill[e]++; g->tok_n[i] = t; g->dst_n[i] = t * U + k; }
         }
-        /* make the chosen slices resident, 16 experts per batch of parallel reads */
+        /* make the chosen slices resident, 16 experts per batch of parallel reads. A layer touches 3 slices per expert; when the cache has fewer slots than that,
+         * a later batch would evict an earlier batch's slots before the GPU used them, so each batch is then run and finished before the next is read. */
         uint32_t used[256], nused = 0; uint32_t slots[256][3]; uint32_t types[3] = { 0, 0, 0 };
         for (uint32_t e = 0; ok && e < NE; e++) if (cnt[e]) used[nused++] = e;
+        const bool small = lmq_ecache_stats_get(m->ecache).slots < 3 * nused + 3;
         for (uint32_t b0 = 0; ok && b0 < nused; b0 += 16) {
             const uint32_t nb = nused - b0 < 16 ? nused - b0 : 16;
             int jobs[3 * 16]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, used + b0, nb, jobs);
@@ -742,12 +749,19 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
                 slots[b0 + i][k] = (uint32_t)(((const uint8_t *)w.data - g->slab) / g->slot_bytes); types[k] = w.type;
             }
             if (!L->moe.prefetch_end(pf)) ok = false;
+            if (ok && small) {
+                lmq_mtl_moe_slab sl = { types[0], types[1], types[2], g->slab, g->slot_bytes };
+                lmq_mtl_cmd *cb = lmq_mtl_begin(); lmq_mtl_set_tag(cb, 2);
+                ok = cb != NULL;
+                for (uint32_t i = b0; ok && i < b0 + nb; i++) ok = lmq_mtl_enc_moe_expert_n(cb, &L->moe, &sl, slots[i][0], slots[i][1], slots[i][2], g->cur2_n, g->tok_n + start[used[i]], g->dst_n + start[used[i]], cnt[used[i]], g->sm_n, n);
+                if (!ok) { if (cb) lmq_mtl_commit(cb, false); } else { ok = lmq_mtl_commit(cb, true); }
+            }
         }
         if (ok) {
             lmq_mtl_moe_slab sl = { types[0], types[1], types[2], g->slab, g->slot_bytes };
             lmq_mtl_cmd *c2 = lmq_mtl_begin(); lmq_mtl_set_tag(c2, 2);
             ok = c2 != NULL;
-            for (uint32_t i = 0; ok && i < nused; i++) ok = lmq_mtl_enc_moe_expert_n(c2, &L->moe, &sl, slots[i][0], slots[i][1], slots[i][2], g->cur2_n, g->tok_n + start[used[i]], g->dst_n + start[used[i]], cnt[used[i]], g->sm_n, n);
+            for (uint32_t i = 0; ok && !small && i < nused; i++) ok = lmq_mtl_enc_moe_expert_n(c2, &L->moe, &sl, slots[i][0], slots[i][1], slots[i][2], g->cur2_n, g->tok_n + start[used[i]], g->dst_n + start[used[i]], cnt[used[i]], g->sm_n, n);
             if (ok) ok = lmq_mtl_enc_moe_shared_n(c2, &L->moe, g->cur2_n, g->sm_n, n) && lmq_mtl_enc_moe_combine_n(c2, &L->moe, g->wts_n, g->streams_n, g->inj2_n, HC, g->sm_n, n);
             if (!ok) { if (c2) lmq_mtl_commit(c2, false); }
             else ok = lmq_mtl_commit(c2, false);

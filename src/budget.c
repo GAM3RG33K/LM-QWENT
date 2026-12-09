@@ -6,7 +6,7 @@ void lmq_budget_set_cap(uint64_t bytes) { g_cap = bytes ? bytes : LMQ_ENGINE_BYT
 uint64_t lmq_budget_cap(void) { return g_cap; }
 uint64_t lmq_budget_cap_from_fraction(double f) {
     uint64_t mem = 0; size_t n = sizeof mem;
-    if (f < 0.25 || f > 0.5 || sysctlbyname("hw.memsize", &mem, &n, NULL, 0) || !mem) return 0;
+    if (f < 0.45 || f > 0.5 || sysctlbyname("hw.memsize", &mem, &n, NULL, 0) || !mem) return 0;
     return (uint64_t)((double)mem * f);
 }
 
