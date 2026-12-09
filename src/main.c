@@ -294,7 +294,7 @@ typedef struct {
 static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, size_t used) {
     char *arg = strchr(line, ' '); if (arg) { *arg++ = 0; while (*arg == ' ') arg++; } else arg = line + strlen(line);
     const char *cmd = line;
-    if (!strcmp(cmd, "/quit") || !strcmp(cmd, "/exit")) return 1;
+    if (!strcmp(cmd, "/quit")) return 1;
     if (!strcmp(cmd, "/help")) { fprintf(stderr,
         "  /think on|off        thinking before the answer (next message)\n  /effort xhigh|high|low|off|default\n  /temp T   /top-k K   /top-p P   /seed S   /max N (reply tokens)\n"
         "  /system TEXT|default|none   new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
@@ -639,14 +639,14 @@ int main(int argc, char **argv) {
         int64_t np_;
         if (pending_n) { memcpy(ids, fed, nfed * sizeof *ids); memcpy(ids + nfed, pending, pending_n * sizeof *ids); np_ = (int64_t)(nfed + pending_n); pending_n = 0; }
         else { size_t nm; const lmq_chat_msg *msgs = lmq_conv_messages(conv, &nm); np_ = lmq_chat_render(tok, msgs, nm, &opts, ids, window); }
-        if (np_ < 0) { fprintf(stderr, "cannot render the conversation (error %lld; too long for the %u-token window?)\n", (long long)np_, window); exit_code = 1; break; }
+        if (np_ < 0) { fprintf(stderr, "cannot render the conversation (error %lld; too long for the %u-token window?)\n", (long long)np_, window); if (interactive) goto turn_recover; exit_code = 1; break; }
         int budget = max_tokens; if ((uint32_t)np_ + img_extra + (uint32_t)budget > window) budget = (int)(window - (uint32_t)np_ - img_extra);
         if (budget_cap > 0) budget = budget_cap;          /* the summary may be longer than a normal reply limit */
         if ((uint32_t)np_ + img_extra >= window) budget = 0;
-        if (budget < 1) { fprintf(stderr, "the conversation fills the context window\n"); exit_code = 1; break; }
+        if (budget < 1) { fprintf(stderr, "the conversation fills the context window\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
         /* continue the session when what it already processed is a prefix of the new prompt, otherwise start over */
         size_t cp = 0; while (cp < nfed && cp < (size_t)np_ && fed[cp] == ids[cp]) cp++;
-        if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
+        if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); if (interactive) goto turn_recover; exit_code = 1; break; } }
         /* a snapshot of the state after the system prompt and tools (everything before the first user turn), when there is one */
         int64_t pfx_n = 0; char snap_path[1500] = "", sdir[1100] = ""; bool want_save = false;
         if (snap_on && nfed == 0 && (system || ns > 0) && !no_batch && lmq_model_snapshot_id(m) && snap_dir_path(snap_dir, sdir, sizeof sdir)) {
@@ -658,7 +658,7 @@ int main(int argc, char **argv) {
                 double ts = now(); FILE *tf = fopen(snap_path, "rb");
                 if (tf) { fclose(tf);
                     if (lmq_session_load(s, snap_path)) { memcpy(fed, ids, (size_t)pfx_n * sizeof *fed); nfed = (size_t)pfx_n; fprintf(stderr, "[snapshot restored: the first %lld tokens (system prompt and tools) in %.2f s]\n", (long long)pfx_n, now() - ts); utimes(snap_path, NULL); }
-                    else { fprintf(stderr, "[snapshot unusable, reading the prompt instead]\n"); lmq_session_free(s); s = lmq_session_new(m); if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
+                    else { fprintf(stderr, "[snapshot unusable, reading the prompt instead]\n"); lmq_session_free(s); s = lmq_session_new(m); if (!s) { fprintf(stderr, "out of memory\n"); if (interactive) goto turn_recover; exit_code = 1; break; } }
                 } else want_save = true;
             }
         }
@@ -671,13 +671,13 @@ int main(int argc, char **argv) {
         for (int64_t i = 0; i < todo && !exit_code;) {
             if (pad >= 0 && ids[nfed] == pad) {
                 size_t which = 0; for (size_t q = 0; q < nfed; q++) if (ids[q] == pad) which++;
-                if ((int)which >= n_imgs) { fprintf(stderr, "image placeholder without an image\n"); exit_code = 1; break; }
+                if ((int)which >= n_imgs) { fprintf(stderr, "image placeholder without an image\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
                 const lmq_vision_image *im = &imgs[which]; const uint32_t base = lmq_session_next_position(s);
                 for (int k = 0; k < im->n_tokens && !exit_code;) {
                     const int B = no_batch ? 1 : (im->n_tokens - k < LMQ_PREFILL_BLOCK ? im->n_tokens - k : LMQ_PREFILL_BLOCK);
                     lmq_prefill_item items[LMQ_PREFILL_BLOCK];
                     for (int b = 0; b < B; b++) { const int r = (k + b) / im->grid_w, c = (k + b) % im->grid_w; items[b] = (lmq_prefill_item){ 0, im->embd + (size_t)(k + b) * D, true, { base, base + (uint32_t)r, base + (uint32_t)c } }; }
-                    if (!lmq_prefill(m, s, items, (size_t)B)) { fprintf(stderr, "\nforward failed in image %zu\n", which); exit_code = 1; break; }
+                    if (!lmq_prefill(m, s, items, (size_t)B)) { fprintf(stderr, "\nforward failed in image %zu\n", which); if (interactive) goto turn_recover; exit_code = 1; break; }
                     k += B; done_slots += B;
                     status(m, "prefill", done_slots, total_slots, tp, false);
                 }
@@ -692,10 +692,10 @@ int main(int argc, char **argv) {
             if (run > 0) {
                 lmq_prefill_item items[LMQ_PREFILL_BLOCK];
                 for (int64_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[nfed + (size_t)b], NULL, false, { 0, 0, 0 } };
-                if (!lmq_prefill(m, s, items, (size_t)run)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+                if (!lmq_prefill(m, s, items, (size_t)run)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); if (interactive) goto turn_recover; exit_code = 1; break; }
             } else {
                 run = 1;
-                if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); exit_code = 1; break; }
+                if (!lmq_forward(m, s, (uint32_t)ids[nfed], full, i + 1 == todo ? logits : NULL)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); if (interactive) goto turn_recover; exit_code = 1; break; }
             }
             for (int64_t b = 0; b < run; b++) fed[nfed + (size_t)b] = ids[nfed + (size_t)b];
             nfed += (size_t)run; i += run; done_slots += (long)run;
@@ -709,7 +709,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
-        else { fprintf(stderr, "no new prompt tokens\n"); exit_code = 1; break; }
+        else { fprintf(stderr, "no new prompt tokens\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
         }       /* stages */
         if (exit_code) break;
 
@@ -726,7 +726,7 @@ int main(int argc, char **argv) {
             if (pn > 0) { /* the reply text keeps the tag for the tool-call parser */ if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
             fflush(stdout);
             if (!isatty(1) && isatty(2)) status(m, "generate", gen + 1, budget, tg, false);   /* text goes elsewhere: show a live bar */
-            if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); exit_code = 1; break; }
+            if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
             fed[nfed++] = (int32_t)next;
         }
         reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
@@ -767,13 +767,19 @@ int main(int argc, char **argv) {
                 int got = 0; if (okc && pq_n) { got = encode_images(mmproj, pq, pq_n, image_tokens, (uint32_t)lmq_model_embd(m), imgs, &img_extra, 128); if (got < 0) { okc = false; } else n_imgs = got; }
                 if (okc) okc = lmq_conv_add_images(nc, "user", pending_user, (size_t)(got > 0 ? got : 0), NULL);
                 pq_n = 0;
-                if (!okc) { fprintf(stderr, "compaction failed\n"); lmq_conv_free(nc); break; }
+                if (!okc) { fprintf(stderr, "compaction failed\n"); lmq_conv_free(nc); goto turn_recover; }
                 lmq_conv_free(conv); conv = nc; phase = 0; budget_cap = 0; free(pending_user); pending_user = NULL; pending_n = 0;
                 fprintf(stderr, "\n[context compressed: the conversation was replaced by a summary and the last messages]\n");
                 continue;                           /* the next round renders the rebuilt conversation (a new session: it is read once) and answers the waiting message */
             }
             if (!asst_added) lmq_conv_add(conv, "assistant", ans);
             tool_rounds = 0;
+            if (0) {
+        turn_recover:                           /* a failed turn does not end the chat: drop the session state, the next message re-reads the conversation */
+                lmq_session_free(s); s = NULL; nfed = 0; no_inplace = true; phase = 0; budget_cap = 0; pending_n = 0; tool_rounds = 0; g_stop = 0;
+                if (T.on) { printf("\033[0m"); fflush(stdout); }
+                fprintf(stderr, "\n[that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)]\n");
+            }
             static char line[65536];
             if (!next_user_line(&cs, m, window, nfed, line, sizeof line)) break;
             size_t l = strlen(line);
@@ -784,7 +790,7 @@ int main(int argc, char **argv) {
                 lmq_conv *nc = lmq_conv_new(); bool okc = nc != NULL;
                 if (okc && system) okc = lmq_conv_add(nc, "system", system);
                 if (okc) okc = lmq_conv_add_images(nc, "user", line, (size_t)got, NULL);
-                if (!okc) { fprintf(stderr, "cannot start a new conversation\n"); lmq_conv_free(nc); break; }
+                if (!okc) { fprintf(stderr, "cannot start a new conversation\n"); lmq_conv_free(nc); goto turn_recover; }
                 lmq_conv_free(conv); conv = nc; pending_n = 0; fprintf(stderr, "[new conversation]\n");
                 continue;
             }
@@ -797,20 +803,20 @@ int main(int argc, char **argv) {
             lmq_chat_msg um = LMQ_MSG("user", marker); um.n_images = compact ? 0 : (size_t)nq;
             char tail[4096]; int64_t tl = lmq_chat_render_text(&um, 1, &topt, tail, sizeof tail);
             char *at = tl > 0 && (size_t)tl < sizeof tail ? strstr(tail, marker) : NULL;
-            if (!at) { fprintf(stderr, "cannot render the message\n"); break; }
+            if (!at) { fprintf(stderr, "cannot render the message\n"); goto turn_recover; }
             char before[4200], after[4200]; snprintf(before, sizeof before, "<|im_end|>\n%.*s", (int)(at - tail), tail); snprintf(after, sizeof after, "%s", at + sizeof marker - 1);
             static const char ask[] = "Summarize our conversation so far for your own later use. Keep every fact, decision, name, number, file path and open task. Be concise (under 400 words). Output only the summary.";
             const char *utext = line; size_t ulen = l;
-            if (compact) { free(pending_user); pending_user = strdup(line); utext = ask; ulen = sizeof ask - 1; phase = 1; budget_cap = (int)(window - (uint32_t)nfed - 128 > 700 ? 700 : (int)(window - (uint32_t)nfed) - 128); if (budget_cap < 64) { fprintf(stderr, "no room left to compress; start a new conversation\n"); break; }
+            if (compact) { free(pending_user); pending_user = strdup(line); utext = ask; ulen = sizeof ask - 1; phase = 1; budget_cap = (int)(window - (uint32_t)nfed - 128 > 700 ? 700 : (int)(window - (uint32_t)nfed) - 128); if (budget_cap < 64) { fprintf(stderr, "no room left to compress; /reset starts a new conversation\n"); goto turn_recover; }
                        memcpy(pq, cs.queue, sizeof pq); pq_n = cs.nq; cs.nq = 0;
                        fprintf(stderr, "[the next message would fill the context (%.0f%% used): compressing the conversation first]\n", 100.0 * (double)nfed / (double)window); }
             else lmq_conv_add_images(conv, "user", line, (size_t)nq, NULL);
             free(pending); pending = malloc(window * sizeof *pending);
-            if (!pending) { fprintf(stderr, "out of memory\n"); break; }
+            if (!pending) { fprintf(stderr, "out of memory\n"); goto turn_recover; }
             int64_t n1 = lmq_tokenizer_encode(tok, before, strlen(before), true, pending, window);
             int64_t n2 = n1 < 0 ? n1 : lmq_tokenizer_encode_plain(tok, utext, ulen, pending + n1, window - (size_t)n1);
             int64_t n3 = n2 < 0 ? n2 : lmq_tokenizer_encode(tok, after, strlen(after), true, pending + n1 + n2, window - (size_t)(n1 + n2));
-            if (n3 < 0) { fprintf(stderr, "cannot tokenize the message\n"); break; }
+            if (n3 < 0) { fprintf(stderr, "cannot tokenize the message\n"); goto turn_recover; }
             int64_t pn = n1 + n2 + n3;
             pending_n = no_inplace ? 0 : (size_t)pn; no_inplace = false; continue;   /* after unanswered tool results the next round renders the whole conversation instead */
         }

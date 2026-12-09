@@ -2,7 +2,7 @@
 
     build/lmq chat /path/to/UD-IQ1_S -i [--context N] [--max-tokens N] [--temp T] [--no-think] [--effort xhigh|high|low|off]
 
-`-i` keeps one session alive: each message is appended to what the model already holds, so a follow-up only reads the new tokens ("earlier tokens reused" in the status line). Type `/quit` (or an empty line) to leave. Default context is 8192; use `--context 131072` for long conversations (and `--ram-gb` for larger windows, see PERFORMANCE.md).
+`-i` keeps one session alive: each message is appended to what the model already holds, so a follow-up only reads the new tokens ("earlier tokens reused" in the status line). Leave with `/quit` or Ctrl-D (on an empty input line); nothing else ends the chat. Default context is 8192; use `--context 131072` for long conversations (and `--ram-gb` for larger windows, see PERFORMANCE.md).
 
 Context compression: when the next message plus the reply limit would pass 90% of the window (windows of 4096 tokens or more), the model first writes a summary of the conversation (up to 700 tokens, thinking off). The conversation is then rebuilt as the system prompt, the summary and the last messages, read once into a fresh session, and your message is answered from there. Checked 2026-12-09 with `--context 4096`: a codeword given in the first message was kept in the summary and recalled after the compression.
 
@@ -47,3 +47,7 @@ For `lmq chat`: thinking on, effort low, temperature 0.70, max reply 32768 token
 In a terminal, `-i` runs a full-screen interface on the alternate screen (your shell history is restored on exit; `--no-tui` keeps the plain scrolling mode, which is also used when input or output is piped). Layout: a header bar (model, context used/total, tokens per second, memory), the conversation scrolling in the middle (thinking is shown dimmed and the `</think>` marker hidden), a status bar (thinking, effort, temperature, max reply, vision and key hints) and the input line at the bottom.
 
 Keys: Enter sends (an empty line is ignored), Ctrl-C clears the line while typing and stops a reply while the model is writing, Ctrl-D on an empty line quits, arrows / Home / End / Ctrl-A / Ctrl-E move, Ctrl-U / Ctrl-K / Ctrl-W delete, Up / Down walk the last 40 messages, pasted text may contain newlines (bracketed paste). Slash commands (`/help`) work as before. The setup menu and the loading feed run first on the normal screen; the chat screen replaces them when the model is ready. Checked 2026-12-09 in a 100x30 pseudo-terminal rendered with a virtual screen: header, scrolling feed, status bar and input row in place, a tool call answered, Ctrl-C stopped a long reply, Ctrl-D restored the screen.
+
+## Leaving the chat
+
+Only the user ends a chat: `/quit`, or Ctrl-D on an empty input line. An empty Enter is ignored, `/exit` is not a command, Ctrl-C clears the line or stops a reply, and a failed turn (a message that does not fit the window, a read or render error) is reported and the chat continues; the next message re-reads the conversation, `/reset` starts a new one. When input is piped from a file instead of a terminal, the end of that file also ends the chat (there is no user to wait for). Cmd-D cannot be used: macOS terminals keep Command shortcuts for themselves (Cmd-D splits the window in Terminal and iTerm2) and never pass them to the program.
