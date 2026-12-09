@@ -44,12 +44,13 @@ typedef struct {
     float *logits, *scratch; uint32_t *idx;
     char sdir[1100]; bool have_sdir;
     unsigned long n_requests;
+    bool loopback;                  /* bound to this machine only: refuse requests whose Host header is not a loopback name (DNS rebinding) */
     const char *model_name;
 } server;
 
 /* ---- HTTP plumbing ---- */
 typedef struct {
-    char method[16], path[300], auth[600];
+    char method[16], path[300], auth[600], host[200];
     char *body; size_t body_len;
 } request;
 
@@ -59,11 +60,12 @@ static bool send_all(int fd, const char *p, size_t n) {
 }
 
 static const char *status_text(int s) {
-    switch (s) { case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request"; case 401: return "Unauthorized"; case 404: return "Not Found";
+    switch (s) { case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found";
                  case 405: return "Method Not Allowed"; case 411: return "Length Required"; case 413: return "Payload Too Large"; case 500: return "Internal Server Error"; default: return "Error"; }
 }
 
-static const char *CORS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: authorization, content-type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+/* No CORS headers on purpose: command-line agents do not need them, and without them a web page in the browser cannot read answers from this server. */
+static const char *CORS = "";
 
 static void send_response(int fd, int status, const char *ctype, const char *body, size_t n) {
     char head[512];
@@ -122,6 +124,7 @@ static int read_request(int fd, request *rq) {
                 eol = strstr(line, "\r\n"); if (!eol) break;
                 if (!strncasecmp(line, "content-length:", 15)) { clen = (size_t)strtoull(line + 15, NULL, 10); }
                 else if (!strncasecmp(line, "authorization:", 14)) { const char *v = line + 14; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl >= sizeof rq->auth) vl = sizeof rq->auth - 1; memcpy(rq->auth, v, vl); rq->auth[vl] = 0; }
+                else if (!strncasecmp(line, "host:", 5)) { const char *v = line + 5; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl >= sizeof rq->host) vl = sizeof rq->host - 1; memcpy(rq->host, v, vl); rq->host[vl] = 0; }
                 else if (!strncasecmp(line, "x-api-key:", 10)) { const char *v = line + 10; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl > sizeof rq->auth - 8) vl = sizeof rq->auth - 8; memcpy(rq->auth, "Bearer ", 7); memcpy(rq->auth + 7, v, vl); rq->auth[7 + vl] = 0; }
                 else if (!strncasecmp(line, "transfer-encoding:", 18) && strcasestr(line, "chunked") && strcasestr(line, "chunked") < eol) chunked = true;
                 else if (!strncasecmp(line, "expect:", 7) && strcasestr(line, "100-continue") && strcasestr(line, "100-continue") < eol) expect = true;
@@ -903,6 +906,10 @@ static void handle_connection(server *S, int fd) {
     request rq; const int rc = read_request(fd, &rq);
     if (rc < 0) return;
     if (rc > 0) { send_error(fd, rc, "invalid_request_error", NULL, rc == 411 ? "chunked request bodies are not supported; send Content-Length" : rc == 413 ? "request body too large" : "bad request"); return; }
+    if (S->loopback && rq.host[0]) {
+        char h[200]; snprintf(h, sizeof h, "%s", rq.host); char *colon = h[0] == '[' ? strchr(h, ']') : strrchr(h, ':'); if (colon) { if (*colon == ']') colon[1] = 0; else *colon = 0; }
+        if (strcmp(h, "127.0.0.1") && strcmp(h, "localhost") && strcmp(h, "[::1]")) { send_error(fd, 403, "invalid_request_error", NULL, "this server only answers requests addressed to localhost or 127.0.0.1"); free(rq.body); return; }
+    }
     const char *path = rq.path; char *q = strchr(rq.path, '?'); if (q) *q = 0;
     if (!strcmp(rq.method, "OPTIONS")) { send_response(fd, 204, "text/plain", "", 0); goto done; }
     if (!strcmp(path, "/health") || !strcmp(path, "/")) {
@@ -954,7 +961,7 @@ int lmq_serve(lmq_model *m, const lmq_serve_config *cfg) {
     const bool loopback = !strcmp(host, "127.0.0.1") || !strcmp(host, "localhost") || !strcmp(host, "::1");
     if (!loopback && !cfg->api_key) { fprintf(stderr, "serve: binding to %s exposes the model to the network; pass --api-key KEY\n", host); return 2; }
     server S; memset(&S, 0, sizeof S);
-    S.m = m; S.cfg = cfg; S.tok = lmq_model_tokenizer(m); S.window = lmq_model_window(m); S.full = lmq_model_layers(m); S.vocab = lmq_model_vocab(m);
+    S.m = m; S.cfg = cfg; S.loopback = loopback; S.tok = lmq_model_tokenizer(m); S.window = lmq_model_window(m); S.full = lmq_model_layers(m); S.vocab = lmq_model_vocab(m);
     S.stop_id = lmq_tokenizer_find(S.tok, "<|im_end|>", 10); S.eos_id = lmq_tokenizer_find(S.tok, "<|endoftext|>", 13); S.model_name = lmq_model_name(m);
     if (!S.model_name || !S.model_name[0]) S.model_name = "qwen4";
     S.fed = malloc(S.window * sizeof *S.fed); S.ids = malloc(S.window * sizeof *S.ids); S.ck_ids = malloc(S.window * sizeof *S.ck_ids);

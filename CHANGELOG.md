@@ -4,7 +4,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+### Release policy
+- Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
+
 ### Server
+- The server sends no CORS headers and, when bound to loopback, rejects requests whose Host header is not localhost (DNS-rebinding guard).
 - `lmq serve`: OpenAI-compatible `/v1/chat/completions` with streaming, tool calls, reasoning content, usage with cached-token counts, stop sequences and per-request sampling and effort. One live session with prefix reuse, a rolling checkpoint and the shared system-prompt snapshot. Works with opencode and pi; see docs/SERVER.md.
 - Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`) endpoints.
 - `lmq launch pi|opencode|claude|codex` starts the server and runs the agent against it.

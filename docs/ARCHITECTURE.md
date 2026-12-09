@@ -30,7 +30,6 @@ Headers are included by name (`#include "model.h"`); the Makefile adds every mod
 | `scripts/` | generators (IQ tables, Unicode tables, Metal source), route capture and replay, cache simulator, the watchdog for heavy runs |
 | `docs/` | plan, checklist, benchmarks, performance log, development notes, research notes, review, chat guide, tool design, this file |
 | `assets/` | logo |
-| `.github/` | issue and pull request templates |
 
 ## Data flow of one chat turn
 

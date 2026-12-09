@@ -1,6 +1,6 @@
 # Implementation checklist
 
-See [the plan](PLAN.md) for scope. Feasibility tools are under development. Full-model gates remain open. Check an item only with dated reproducible evidence.
+Original verification checklist written alongside [the plan](PLAN.md); it was not kept up to date item by item. Measured results are in [BENCHMARKS.md](BENCHMARKS.md) and [PERFORMANCE.md](PERFORMANCE.md).
 
 ## 1. Feasibility and budget
 

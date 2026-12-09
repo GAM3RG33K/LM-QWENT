@@ -15,6 +15,13 @@ LM-QWENT Chat gives a language model tools that act on your machine:
 
 The default permission level (`--permissions ask`) asks before every tool call. `dangerous` lets read-only tools run without asking. `yolo` (full access) runs everything without asking; use it only in a disposable workspace.
 
+## The server (`lmq serve`)
+
+- It binds to 127.0.0.1 by default and refuses requests whose `Host` header is not `localhost` or `127.0.0.1`, and sends no CORS headers, so a web page in your browser cannot use it.
+- Any program on your machine can still call it; there is no login by default. `--api-key KEY` requires a bearer token, and binding to another address (`--host`) is refused without a key.
+- The server only generates text; the tools run in the agent you connect (opencode, pi, Claude Code, Codex), with that agent's permissions and prompts.
+- `lmq launch` edits `~/.pi/agent/models.json` (adds a provider, keeps a one-time backup) and writes files under `~/.config/lmq`; it does not change other agents' own configs.
+
 ## Reporting a vulnerability
 
-Please do not open a public issue for security problems. Use GitHub's private vulnerability reporting ("Report a vulnerability" on the repository's Security tab). Include the command line, the permission level, the steps to reproduce and the impact. We aim to acknowledge reports within a week.
+Please do not open a public issue for security problems. If private vulnerability reporting is enabled on the repository, use it ("Report a vulnerability" on the repository's Security tab). Include the command line, the permission level, the steps to reproduce and the impact. This is a personal project; there is no response-time commitment.

@@ -16,7 +16,7 @@ Estimates are not measurements unless taken from the sweep in PERFORMANCE.md. It
 
 ## Ranked fixes
 1. Measured-footprint ledger (smaller guard, real scratch): about +0.7 GB cache at 25%.
-2. A/B the OS page cache as L2 for expert misses (drop `F_NOCACHE`); flash-moe measured +38%; needs an owner ruling on whether it counts against the RAM rule.
+2. A/B the OS page cache as L2 for expert misses (drop `F_NOCACHE`); flash-moe measured +38%; the page cache is now a user setting, default on.
 3. Packed expert slots plus scan-resistant eviction and a pinned hot set: about +1.5 to 3.5 tok/s at 1 to 2 GB.
 4. Attention beyond 2048 positions per layer on the CPU while the rest stays on the GPU; raise default context to 8K.
 5. Prefill: bigger chunks, overlap reads with compute, bypass the LRU: 2K prompt from about 60 s to 10 to 16 s.

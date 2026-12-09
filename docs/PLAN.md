@@ -1,6 +1,6 @@
 # LM-QWENT implementation plan
 
-Design for review · 2026-12-08. Implementation and hardware validation are pending. Use [the release checklist](CHECKLIST.md) to track evidence.
+Original design plan (2026-12-08), kept for context. It describes intent, not current status: for what exists and what was measured, see [BENCHMARKS.md](BENCHMARKS.md), [PERFORMANCE.md](PERFORMANCE.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Product contract
 

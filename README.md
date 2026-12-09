@@ -128,6 +128,6 @@ Source layout, module dependencies and the data flow of a chat turn are in [docs
 - 1-bit weights cost some quality; long-range answers were checked with a needle test, not with full benchmarks.
 - The shell tool can do anything your user account can in full-access mode; the default asks before every tool call.
 
-## Contributing, security, license
+## Using the code, security, license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). LM-QWENT is released under the [MIT License](LICENSE); third-party code and data are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Model weights are not part of this repository and carry their own licenses.
+LM-QWENT is open for cloning and forking; it does not take pull requests or issues ([CONTRIBUTING.md](CONTRIBUTING.md)). Security reports: [SECURITY.md](SECURITY.md). LM-QWENT is released under the [MIT License](LICENSE); third-party code and data are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Model weights are not part of this repository and carry their own licenses.
