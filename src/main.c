@@ -137,7 +137,8 @@ static void usage(void) {
 /* ---- interactive setup menu and in-chat commands ---- */
 
 typedef struct {
-    int set;                    /* bit flags of what the menu changed: 1 think, 2 effort, 4 temp, 8 max tokens, 16 mmproj, 32 system */
+    int set;                    /* bit flags of what the menu changed: 1 think, 2 effort, 4 temp, 8 max tokens, 16 mmproj, 32 system, 64 tools */
+    int tools;
     int think; char effort[16]; float temp; int max_tokens; char mmproj[512]; char system[2048];
 } menu_t;
 
@@ -149,13 +150,13 @@ static void read_text(const char *prompt, char *out, size_t cap) {
 
 /* Text menu shown before the model loads (the settings that decide what is loaded and reserved). Enter on an empty line starts. */
 static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
-    int think = 1; char effort[16] = "default"; float temp = 0.7f; int maxt = 256; uint32_t ctx = mopt->max_context ? mopt->max_context : 8192; char mm[512] = ""; char sys[2048] = ""; double ram = 0;
+    int think = 1; char effort[16] = "default"; float temp = 0.7f; int maxt = 256; uint32_t ctx = mopt->max_context ? mopt->max_context : 8192; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 0;
     for (;;) {
         fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
-                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n",
-                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none");
+                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n  10) tools             %s   (built-in tools; each call asks you first)\n",
+                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off");
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
         char v[2048];
@@ -173,11 +174,12 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
         case 7: read_text("  path of the vision projector (mmproj .gguf), empty = off: ", mm, sizeof mm); mt->set |= 16; break;
         case 8: fprintf(stderr, "  audio input is not supported by this checkpoint\n"); break;
         case 9: read_text("  system prompt (empty = none): ", sys, sizeof sys); mt->set |= 32; break;
+        case 10: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
         default: fprintf(stderr, "  unknown choice\n");
         }
     }
-    mopt->max_context = ctx; mt->think = think; snprintf(mt->effort, sizeof mt->effort, "%s", effort); mt->temp = temp; mt->max_tokens = maxt; snprintf(mt->mmproj, sizeof mt->mmproj, "%s", mm); snprintf(mt->system, sizeof mt->system, "%s", sys);
-    mt->set |= 1 | 2 | 4 | 8 | 16 | 32;      /* the menu's values win over command-line defaults */
+    mopt->max_context = ctx; mt->tools = tools; mt->think = think; snprintf(mt->effort, sizeof mt->effort, "%s", effort); mt->temp = temp; mt->max_tokens = maxt; snprintf(mt->mmproj, sizeof mt->mmproj, "%s", mm); snprintf(mt->system, sizeof mt->system, "%s", sys);
+    mt->set |= 1 | 2 | 4 | 8 | 16 | 32 | 64;      /* the menu's values win over command-line defaults */
 }
 
 typedef struct {
@@ -261,6 +263,42 @@ fail:
     lmq_vision_free(vis); return -1;
 }
 
+
+/* Tokens that continue a session after tool results, without re-rendering history: the template text for [conversation + results] minus the text for
+ * [conversation], with a marker in place of each result so that result text is encoded as plain text (a tool result can never inject special tokens).
+ * Returns the token count, or -1 when the template output is not a plain extension (the caller then renders the whole conversation). */
+static int64_t build_tool_tail(const lmq_tokenizer *tok, const lmq_chat_msg *msgs, size_t n, size_t ntools, const lmq_chat_opts *opts, int32_t *out, size_t cap) {
+    if (!ntools || ntools >= n || ntools > 16) return -1;
+    const size_t base = n - ntools; int64_t ret = -1;
+    size_t tcap = 8u << 20; char *A = malloc(tcap), *B = malloc(tcap); lmq_chat_msg *tmp = malloc(n * sizeof *tmp); char mk[16][32]; char *plain_res[16];
+    if (!A || !B || !tmp) goto done;
+    memcpy(tmp, msgs, n * sizeof *tmp);
+    for (size_t i = 0; i < ntools; i++) { snprintf(mk[i], sizeof mk[i], "@@LMQ_TOOL_%zu@@", i); plain_res[i] = (char *)(uintptr_t)msgs[base + i].content; tmp[base + i].content = mk[i]; }
+    lmq_chat_opts oa = *opts, ob = *opts; oa.add_generation_prompt = false; ob.add_generation_prompt = true;
+    int64_t la = lmq_chat_render_text(msgs, base, &oa, A, tcap), lb = lmq_chat_render_text(tmp, n, &ob, B, tcap);
+    if (la < 0 || lb < la || (size_t)lb >= tcap || memcmp(A, B, (size_t)la)) goto done;
+    {
+        const char *t = B + la; const char *pre = (la >= 11 && !memcmp(A + la - 11, "<|im_end|>\n", 11)) ? "<|im_end|>\n" : "";
+        char *text = malloc(strlen(pre) + strlen(t) + 1); if (!text) goto done; sprintf(text, "%s%s", pre, t);
+        size_t used = 0; const char *cur = text;
+        for (size_t i = 0; i <= ntools; i++) {
+            const char *at = i < ntools ? strstr(cur, mk[i]) : cur + strlen(cur);
+            if (!at) { free(text); goto done; }
+            int64_t k = lmq_tokenizer_encode(tok, cur, (size_t)(at - cur), true, out + used, cap - used);
+            if (k < 0) { free(text); goto done; }
+            used += (size_t)k;
+            if (i < ntools) {
+                const char *res = plain_res[i] ? plain_res[i] : ""; k = lmq_tokenizer_encode_plain(tok, res, strlen(res), out + used, cap - used);
+                if (k < 0) { free(text); goto done; }
+                used += (size_t)k; cur = at + strlen(mk[i]);
+            }
+        }
+        free(text); ret = (int64_t)used;
+    }
+done:
+    free(A); free(B); free(tmp); return ret;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { usage(); return 2; }
     const char *cmd = argv[1], *dir = argv[2];
@@ -337,9 +375,8 @@ int main(int argc, char **argv) {
     static char first_line[65536];
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
     if (mt.set) {                                   /* what the setup menu chose */
-        think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
+        if (mt.set & 64) use_tools = mt.tools; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
     }
-    if (interactive && use_tools) { fprintf(stderr, "--interactive does not support --tools yet\n"); return 2; }
     chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state };
     if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
         if (!next_user_line(&cs, m, lmq_model_window(m), 0, first_line, sizeof first_line)) return 0;
@@ -427,7 +464,7 @@ int main(int argc, char **argv) {
     const int32_t pad = lmq_tokenizer_find(tok, "<|image_pad|>", 13), stop = lmq_tokenizer_find(tok, "<|im_end|>", 10), eos = lmq_tokenizer_find(tok, "<|endoftext|>", 13);
     int exit_code = 0;
 
-    char *pending_user = NULL; int phase = 0, budget_cap = 0; static char pq[8][1024]; int pq_n = 0;      /* phase 1: the model is writing a summary to compress the conversation; pending_user: the message that triggered it */
+    char *pending_user = NULL; int phase = 0, budget_cap = 0, tool_rounds = 0; bool no_inplace = false; static char pq[8][1024]; int pq_n = 0;      /* phase 1: the model is writing a summary to compress the conversation; pending_user: the message that triggered it */
     int32_t *pending = NULL; size_t pending_n = 0;       /* interactive: the next turn's tokens, appended to what the session already holds */
     for (int round = 0; round < max_rounds || interactive; round++) {
         opts.reasoning_effort = think == 0 ? NULL : effort; opts.enable_thinking = think;     /* an effort needs thinking on */
@@ -498,7 +535,23 @@ int main(int argc, char **argv) {
         if (getenv("LMQ_PROF")) lmq_prof_report();
         { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
         if (exit_code) break;
-        if (!use_tools && interactive) {
+        bool asst_added = false; int tk = 0;
+        if (use_tools) {                            /* run the reply's tool calls (the assistant message and the results join the conversation) */
+            char perr[300] = ""; tk = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr); asst_added = true;
+            if (tk < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); kept as text\n", perr); if (!interactive) break; }
+            if (tk > 0) {
+                if (!interactive) { if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds); continue; }
+                if (++tool_rounds < max_rounds) {       /* the model reads the results and goes on: the results are appended to the session, history is not rendered again */
+                    size_t nm1; const lmq_chat_msg *mm1 = lmq_conv_messages(conv, &nm1);
+                    free(pending); pending = malloc(window * sizeof *pending);
+                    int64_t tn = pending ? build_tool_tail(tok, mm1, nm1, (size_t)tk, &opts, pending, window) : -1;
+                    pending_n = tn > 0 ? (size_t)tn : 0;
+                    continue;
+                }
+                fprintf(stderr, "tools: reached the limit of %d rounds for this message\n", max_rounds); tool_rounds = 0; no_inplace = true;
+            }
+        }
+        if (interactive) {
             const char *ans = answer_of(reply);
             if (phase == 1) {                       /* the summary is written: rebuild the conversation as system + summary + the last few messages + the waiting user message */
                 size_t nm0; const lmq_chat_msg *om = lmq_conv_messages(conv, &nm0);
@@ -507,7 +560,7 @@ int main(int argc, char **argv) {
                 if (okc && system) okc = lmq_conv_add(nc, "system", system);
                 char *note = malloc(strlen(ans) + 200);
                 if (okc && note) { snprintf(note, strlen(ans) + 200, "Summary of our conversation so far (older messages were removed to free context):\n%s", ans); okc = lmq_conv_add(nc, "user", note) && lmq_conv_add(nc, "assistant", "Understood. I will continue from this summary."); } else okc = false;
-                for (size_t q = keep_from; okc && q < nm0; q++) if (strcmp(om[q].role, "system")) okc = lmq_conv_add(nc, om[q].role, om[q].content);
+                for (size_t q = keep_from; okc && q < nm0; q++) if ((!strcmp(om[q].role, "user") || !strcmp(om[q].role, "assistant")) && om[q].n_tool_calls == 0 && om[q].content && om[q].content[0]) okc = lmq_conv_add(nc, om[q].role, om[q].content);
                 free(note);
                 if (okc) { for (int k = 0; k < n_imgs; k++) lmq_vision_image_free(&imgs[k]); n_imgs = 0; img_extra = 0; }      /* earlier images are not carried over */
                 int got = 0; if (okc && pq_n) { got = encode_images(mmproj, pq, pq_n, image_tokens, (uint32_t)lmq_model_embd(m), imgs, &img_extra, 128); if (got < 0) { okc = false; } else n_imgs = got; }
@@ -518,7 +571,8 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "\n[context compressed: the conversation was replaced by a summary and the last messages]\n");
                 continue;                           /* the next round renders the rebuilt conversation (a new session: it is read once) and answers the waiting message */
             }
-            lmq_conv_add(conv, "assistant", ans);
+            if (!asst_added) lmq_conv_add(conv, "assistant", ans);
+            tool_rounds = 0;
             static char line[65536];
             if (!next_user_line(&cs, m, window, nfed, line, sizeof line)) break;
             size_t l = strlen(line);
@@ -538,7 +592,7 @@ int main(int argc, char **argv) {
             const bool compact = window >= 4096 && (double)nfed + (double)l / 2.0 + 96.0 + (double)max_tokens >= 0.9 * (double)window;
             int nq = 0;
             if (!compact && cs.nq) { int got = encode_images(mmproj, cs.queue, cs.nq, image_tokens, (uint32_t)lmq_model_embd(m), imgs + n_imgs, &img_extra, 128 - n_imgs); cs.nq = 0; if (got > 0) { n_imgs += got; nq = got; } }
-            lmq_chat_opts topt = opts; if (compact) topt.enable_thinking = 0;
+            lmq_chat_opts topt = opts; topt.tools = NULL; topt.n_tools = 0; if (compact) topt.enable_thinking = 0;       /* the tool block is already in the session */
             lmq_chat_msg um = LMQ_MSG("user", marker); um.n_images = compact ? 0 : (size_t)nq;
             char tail[4096]; int64_t tl = lmq_chat_render_text(&um, 1, &topt, tail, sizeof tail);
             char *at = tl > 0 && (size_t)tl < sizeof tail ? strstr(tail, marker) : NULL;
@@ -557,13 +611,9 @@ int main(int argc, char **argv) {
             int64_t n3 = n2 < 0 ? n2 : lmq_tokenizer_encode(tok, after, strlen(after), true, pending + n1 + n2, window - (size_t)(n1 + n2));
             if (n3 < 0) { fprintf(stderr, "cannot tokenize the message\n"); break; }
             int64_t pn = n1 + n2 + n3;
-            pending_n = (size_t)pn; continue;
+            pending_n = no_inplace ? 0 : (size_t)pn; no_inplace = false; continue;   /* after unanswered tool results the next round renders the whole conversation instead */
         }
-        if (!use_tools) break;
-        char perr[300] = ""; int k = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr);
-        if (k < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); stopping\n", perr); break; }
-        if (k == 0) break;
-        if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds);
+        break;
     }
     for (int k = 0; k < n_imgs; k++) lmq_vision_image_free(&imgs[k]);
     lmq_session_free(s); lmq_conv_free(conv); lmq_toolset_free_schemas(schemas, ns); lmq_toolset_free(ts); lmq_model_close(m);
