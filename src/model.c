@@ -353,7 +353,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
         lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false, NULL, 0 };
-        m->max_context = o.max_context ? o.max_context : 2048;
+        m->max_context = o.max_context ? o.max_context : 8192;
         if (!o.headroom_bytes) o.headroom_bytes = 250000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
         uint64_t hot = 0, expert_total = 0; uint32_t slot = 0;
@@ -535,6 +535,21 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
 static lmq_mtl_cmd *gpu_encode_dense(const lmq_model *m, lmq_session *s, uint32_t il, const uint32_t *rp) {
     gpu_ctx *g = m->gx; const layer_t *L = &m->layer[il];
     const uint32_t E = m->cfg.n_embd, HC = m->cfg.hc_count;
+    if (!L->recurrent && s->pos >= 2048) {
+        /* beyond the GPU attention kernel's range (sparse indexer): the layer's attention block runs on the CPU on the shared KV pages, the rest stays on the GPU */
+        lmq_mtl_cmd *c1 = lmq_mtl_begin();
+        if (!c1) return NULL;
+        lmq_mtl_set_tag(c1, 1);
+        if (!lmq_mtl_enc_hc_mix(c1, &L->attn_mix, g->streams, g->cur, g->inj1, g->s_hc)) { lmq_mtl_commit(c1, false); return NULL; }
+        if (!lmq_mtl_commit(c1, true)) return NULL;
+        if (!lmq_attn_forward_pos(&L->attn, &s->acache[il], s->pos, rp, g->cur, g->blk)) return NULL;
+        lmq_mtl_cmd *c2 = lmq_mtl_begin();
+        if (!c2) return NULL;
+        lmq_mtl_set_tag(c2, 1);
+        if (!lmq_mtl_enc_hc_combine(c2, g->streams, g->blk, g->inj1, E, HC) || !lmq_mtl_enc_hc_mix(c2, &L->ffn_mix, g->streams, g->cur2, g->inj2, g->s_hc) ||
+            !lmq_mtl_enc_moe_router(c2, &L->moe, g->cur2, g->logits_r)) { lmq_mtl_commit(c2, false); return NULL; }
+        return c2;
+    }
     lmq_mtl_cmd *cb = lmq_mtl_begin();
     if (!cb) return NULL;
     lmq_mtl_set_tag(cb, L->recurrent ? 0 : 1);
@@ -641,7 +656,7 @@ static bool forward_core(const lmq_model *m, lmq_session *s, uint32_t token, con
     const uint32_t E = c->n_embd, HC = c->hc_count;
     const size_t HD = (size_t)E * HC;
     if (token >= c->vocab || n_layers > m->run_layers || s->pos >= m->max_context) return false;
-    const bool gpu_path = m->gx && n_layers == m->run_layers && !g_hook && !g_rhook && !lmq_debug_enabled() && s->pos < 2048;
+    const bool gpu_path = m->gx && n_layers == m->run_layers && !g_hook && !g_rhook && !lmq_debug_enabled();
     if (m->gx && !gpu_path) lmq_mtl_sync();
     float *emb = malloc(E * 4), *streams = m->gx ? m->gx->streams : malloc(HD * 4), *cur = malloc(E * 4), *blk = malloc(E * 4), *ffn = malloc(E * 4);
     float *ple_emb = malloc((size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS * 4);
@@ -727,7 +742,14 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
         }
         if (ok && dense) {      /* dense half of layer il */
             ok = lmq_mtl_enc_hc_mix_n(dense, &L->attn_mix, g->streams_n, g->cur_n, g->inj1_n, g->shc_n, n);
-            if (ok) ok = L->recurrent ? lmq_mtl_enc_gdn_n(dense, &L->gdn, s->gdn_state[il], g->cur_n, g->blk_n, g->sg_n, n)
+            const bool cpu_attn = !L->recurrent && s->pos + n > 2048;     /* beyond the GPU kernel's range: attention blocks on the CPU, token by token (causal), rest on the GPU */
+            if (ok && cpu_attn) {
+                ok = lmq_mtl_commit(dense, true);
+                for (uint32_t t = 0; ok && t < n; t++) ok = lmq_attn_forward_pos(&L->attn, &s->acache[il], s->pos + t, g->rps_n + (size_t)t * 3, g->cur_n + (size_t)t * E, g->blk_n + (size_t)t * E);
+                dense = ok ? lmq_mtl_begin() : NULL; ok = ok && dense != NULL;
+                if (!ok) break;
+            }
+            if (ok && !cpu_attn) ok = L->recurrent ? lmq_mtl_enc_gdn_n(dense, &L->gdn, s->gdn_state[il], g->cur_n, g->blk_n, g->sg_n, n)
                                       : lmq_mtl_enc_attn_n(dense, &L->attn, &s->acache[il], s->pos, g->rps_n, g->cur_n, g->blk_n, g->sa_n, n);
             if (ok) ok = lmq_mtl_enc_hc_combine_n(dense, g->streams_n, g->blk_n, g->inj1_n, E, HC, n) &&
                          lmq_mtl_enc_hc_mix_n(dense, &L->ffn_mix, g->streams_n, g->cur2_n, g->inj2_n, g->shc_n, n) &&
@@ -801,8 +823,8 @@ bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it,
         while (n) {
             const size_t B = n < LMQ_PREFILL_BLOCK ? n : LMQ_PREFILL_BLOCK;
             if (s->pos + B > m->max_context) return false;
-            if (s->pos + B <= 2048) { if (!gpu_prefill_block(m, s, it, B)) return false; it += B; n -= B; continue; }
-            break;            /* past the GPU kernels' window: the CPU path below handles the rest */
+            if (!gpu_prefill_block(m, s, it, B)) return false;
+            it += B; n -= B;
         }
         if (!n) return true;
     }

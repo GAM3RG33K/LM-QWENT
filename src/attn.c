@@ -1,6 +1,7 @@
 #include "debug.h"
 #include "attn.h"
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,7 +144,44 @@ static uint8_t *page_get(lmq_attn_cache *c, uint32_t pi, bool create) {
 static inline float load_el(const uint8_t *p, bool half, size_t i) { if (half) { _Float16 h; memcpy(&h, p + i * 2, 2); return (float)h; } float f; memcpy(&f, p + i * 4, 4); return f; }
 static inline void store_el(uint8_t *p, bool half, size_t i, float v) { if (half) { _Float16 h = (_Float16)v; memcpy(p + i * 2, &h, 2); } else memcpy(p + i * 4, &v, 4); }
 
+/* float dot with four partial sums (vectorizes); the attention and indexer loops below use it */
+static inline float dotf(const float *a, const float *b, uint32_t n) {
+    float s0 = 0, s1 = 0, s2 = 0, s3 = 0; uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) { s0 += a[i] * b[i]; s1 += a[i + 1] * b[i + 1]; s2 += a[i + 2] * b[i + 2]; s3 += a[i + 3] * b[i + 3]; }
+    for (; i < n; i++) s0 += a[i] * b[i];
+    return (s0 + s1) + (s2 + s3);
+}
+
 typedef struct { float score; uint32_t pool; } scored;
+
+/* indexer scores of blocks [0, nv) split over threads */
+typedef struct { const float *iq, *pooled; scored *sc; uint32_t nv, ID, IH, chunk; float w; } score_job;
+static void run_score(void *ctx, size_t c) {
+    const score_job *j = ctx; const uint32_t lo = (uint32_t)c * j->chunk, hi = lo + j->chunk < j->nv ? lo + j->chunk : j->nv;
+    for (uint32_t b = lo; b < hi; b++) {
+        const float *pk = j->pooled + (size_t)b * j->ID; float s = 0;
+        for (uint32_t h = 0; h < j->IH; h++) { const float d = dotf(j->iq + (size_t)h * j->ID, pk, j->ID); if (d > 0) s += d * j->w; }
+        j->sc[b] = (scored){ s, b };
+    }
+}
+
+/* attention of one KV head group over the selected positions (pages already resolved); groups are independent */
+typedef struct { uint8_t *const *pages; const uint32_t *sel; uint32_t n_sel, D, PG, group; size_t row; bool half; const float *q; float *att, *mx, *lsum; float scale; } attn_job;
+static void run_kh(void *ctx, size_t kh) {
+    const attn_job *j = ctx; const uint32_t D = j->D; float kb[1024], vb[1024];
+    for (uint32_t i = 0; i < j->n_sel; i++) {
+        const uint8_t *pg = j->pages[j->sel[i] / j->PG]; const size_t off = (size_t)(j->sel[i] % j->PG) * j->row;
+        for (uint32_t d = 0; d < D; d++) { kb[d] = load_el(pg, j->half, off + kh * D + d); vb[d] = load_el(pg, j->half, (size_t)j->PG * j->row + off + kh * D + d); }
+        for (uint32_t g = 0; g < j->group; g++) {
+            const uint32_t h = (uint32_t)kh * j->group + g; const float *qh = j->q + (size_t)h * D;
+            const float sc = dotf(qh, kb, D) * j->scale, m2 = sc > j->mx[h] ? sc : j->mx[h];
+            const float corr = expf(j->mx[h] - m2), wgt = expf(sc - m2);
+            float *ah = j->att + (size_t)h * D;
+            for (uint32_t d = 0; d < D; d++) ah[d] = ah[d] * corr + wgt * vb[d];
+            j->lsum[h] = j->lsum[h] * corr + wgt; j->mx[h] = m2;
+        }
+    }
+}
 /* best first; equal scores prefer the lower block index so selection is deterministic */
 static int cmp_scored(const void *x, const void *y) {
     const scored *a = x, *b = y;
@@ -221,11 +259,8 @@ bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos
             if (ok) {
                 for (uint32_t h = 0; h < IH; h++) { rms_norm_inplace(iq + (size_t)h * ID, ID, a->idx_q_norm, a->eps); rope(iq + (size_t)h * ID, a->rope_dims, rp[0], a->rope_base); }
                 const float w = 1.0f / sqrtf((float)ID);
-                for (uint32_t j = 0; j < nv; j++) {
-                    const float *pk = cache->pooled + (size_t)j * ID; float s = 0;
-                    for (uint32_t h = 0; h < IH; h++) { const float *qh = iq + (size_t)h * ID; double d = 0; for (uint32_t i = 0; i < ID; i++) d += (double)qh[i] * pk[i]; if (d > 0) s += (float)d * w; }
-                    sc[j] = (scored){ s, j };
-                }
+                { score_job sj = { iq, cache->pooled, sc, nv, ID, IH, 0, w }; const uint32_t nchunk = nv >= 256 ? 8 : 1; sj.chunk = (nv + nchunk - 1) / nchunk;
+                  if (nchunk > 1) dispatch_apply_f(nchunk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &sj, run_score); else run_score(&sj, 0); }
                 qsort(sc, nv, sizeof *sc, cmp_scored);
                 for (uint32_t r = 0; r < a->top_pools; r++) for (uint32_t m = 0; m < KP; m++) sel[n_sel++] = sc[r].pool * KP + m;
                 const uint32_t n_tail = (pos + 1) % KP;
@@ -241,6 +276,17 @@ bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos
         const uint32_t group = H / KH;
         for (uint32_t h = 0; h < H; h++) { mx[h] = -INFINITY; lsum[h] = 0; for (uint32_t d = 0; d < D; d++) att[(size_t)h * D + d] = 0; }
         uint32_t i = 0;
+        if (!cache->paged && D <= 1024 && n_sel >= 64) {         /* all pages are in memory: the KV head groups run in parallel */
+            uint8_t **pp = calloc(cache->n_pages, sizeof *pp);
+            ok = pp != NULL;
+            for (uint32_t k = 0; ok && k < n_sel; k++) { const uint32_t pi = sel[k] / (uint32_t)PG; if (!pp[pi]) { pp[pi] = page_get(cache, pi, false); if (!pp[pi]) ok = false; } }
+            if (ok) {
+                attn_job aj = { pp, sel, n_sel, D, (uint32_t)PG, group, row, cache->half, q, att, mx, lsum, scale };
+                if (KH > 1) dispatch_apply_f(KH, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &aj, run_kh); else run_kh(&aj, 0);
+                i = n_sel;
+            }
+            free(pp);
+        }
         while (i < n_sel && ok) {
             const uint32_t pi = sel[i] / (uint32_t)PG;
             const uint8_t *pg = page_get(cache, pi, false);
