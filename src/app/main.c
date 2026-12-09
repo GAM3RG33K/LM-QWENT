@@ -32,6 +32,9 @@
 #include "vision.h"
 #include "tui.h"
 #include "sessions.h"
+#include "sampler.h"
+#include "snapshots.h"
+#include "serve.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -58,36 +61,6 @@ static size_t find_shards(const char *dir, char **paths, size_t max) {
     closedir(d);
     qsort(paths, n, sizeof *paths, cmp_str);
     return n;
-}
-
-static uint64_t rng_state = 88172645463325252ull;
-static double urand(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return (double)(rng_state >> 11) / 9007199254740992.0; }
-
-typedef struct { float temp; int top_k; float top_p; } sampler;
-
-static uint32_t sample(const sampler *s, const float *logits, uint32_t vocab, float *scratch, uint32_t *idx) {
-    if (s->temp <= 0) { uint32_t b = 0; for (uint32_t i = 1; i < vocab; i++) if (logits[i] > logits[b]) b = i; return b; }
-    uint32_t k = s->top_k > 0 && (uint32_t)s->top_k < vocab ? (uint32_t)s->top_k : 64;
-    /* partial selection of the k largest */
-    for (uint32_t i = 0; i < k; i++) { idx[i] = i; }
-    uint32_t worst = 0;
-    for (uint32_t i = 0; i < k; i++) if (logits[idx[i]] < logits[idx[worst]]) worst = i;
-    for (uint32_t i = k; i < vocab; i++) {
-        if (logits[i] > logits[idx[worst]]) {
-            idx[worst] = i; worst = 0;
-            for (uint32_t j = 1; j < k; j++) if (logits[idx[j]] < logits[idx[worst]]) worst = j;
-        }
-    }
-    for (uint32_t i = 0; i + 1 < k; i++) for (uint32_t j = i + 1; j < k; j++) if (logits[idx[j]] > logits[idx[i]]) { uint32_t t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
-    double z = 0, mx = logits[idx[0]];
-    for (uint32_t i = 0; i < k; i++) { scratch[i] = expf((logits[idx[i]] - (float)mx) / s->temp); z += scratch[i]; }
-    double cum = 0, r = urand(), limit = s->top_p > 0 && s->top_p < 1 ? s->top_p : 1.0;
-    uint32_t keep = k;
-    for (uint32_t i = 0; i < k; i++) { cum += scratch[i] / z; if (cum >= limit) { keep = i + 1; break; } }
-    double zz = 0; for (uint32_t i = 0; i < keep; i++) zz += scratch[i];
-    r *= zz; cum = 0;
-    for (uint32_t i = 0; i < keep; i++) { cum += scratch[i]; if (r <= cum) return idx[i]; }
-    return idx[keep - 1];
 }
 
 /* prints complete UTF-8 sequences only; keeps an incomplete tail for the next token */
@@ -155,6 +128,7 @@ static const char *answer_of(const char *reply) {
 
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
+                    "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
                     "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
@@ -224,8 +198,8 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
 
 
 typedef struct {
-    sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
-    char queue[8][1024]; int nq; uint64_t *rng; int *perm;
+    lmq_sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
+    char queue[8][1024]; int nq; int *perm;
     char resume[64]; const char *sid;              /* /resume ID waiting for the next message; the current session id */
 } chat_cs;
 
@@ -244,7 +218,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/temp")) { c->sm->temp = (float)atof(arg); fprintf(stderr, "  temperature %.2f\n", c->sm->temp); return 0; }
     if (!strcmp(cmd, "/top-k")) { c->sm->top_k = atoi(arg); fprintf(stderr, "  top-k %d\n", c->sm->top_k); return 0; }
     if (!strcmp(cmd, "/top-p")) { c->sm->top_p = (float)atof(arg); fprintf(stderr, "  top-p %.2f\n", c->sm->top_p); return 0; }
-    if (!strcmp(cmd, "/seed")) { *c->rng ^= strtoull(arg, NULL, 10) * 0x9E3779B97F4A7C15ull; fprintf(stderr, "  seed set\n"); return 0; }
+    if (!strcmp(cmd, "/seed")) { lmq_rng_seed(strtoull(arg, NULL, 10)); fprintf(stderr, "  seed set\n"); return 0; }
     if (!strcmp(cmd, "/max")) { if (atoi(arg) > 0) *c->max_tokens = atoi(arg); fprintf(stderr, "  max reply tokens %d\n", *c->max_tokens); return 0; }
     if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = NULL; if (!arg[0] || !strcmp(arg, "default")) *c->system = k_default_system; else if (!strcmp(arg, "none")) *c->system = NULL; else { *c->system_own = strdup(arg); *c->system = *c->system_own; } *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", !*c->system ? "removed" : *c->system == k_default_system ? "set to the default" : "set"); return 0; }
     if (!strcmp(cmd, "/sessions")) {
@@ -378,24 +352,6 @@ done:
 
 
 /* ---- prompt-prefix snapshots on disk: the state after the system prompt and tool block, restored instead of re-read ---- */
-static bool snap_dir_path(const char *dir, char *out, size_t cap) {
-    const char *h = getenv("HOME");
-    if (dir) snprintf(out, cap, "%s", dir); else if (h) snprintf(out, cap, "%s/.cache/lmq", h); else return false;
-    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s", out);
-    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
-}
-/* keep the newest few snapshots (each is tens to hundreds of MB) */
-static void snap_prune(const char *dir, int keep) {
-    DIR *d = opendir(dir); if (!d) return;
-    typedef struct { char name[300]; time_t t; } snap_ent; snap_ent e[256]; int n = 0; struct dirent *de;
-    while ((de = readdir(d)) && n < 256) { size_t l = strlen(de->d_name); if (l > 9 && !strcmp(de->d_name + l - 8, ".lmqsnap")) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, de->d_name); struct stat sb; if (!stat(p, &sb)) { snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n++].t = sb.st_mtime; } } }
-    closedir(d);
-    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (e[j].t > e[i].t) { snap_ent x = e[i]; e[i] = e[j]; e[j] = x; }
-    for (int i = keep; i < n; i++) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, e[i].name); remove(p); }
-}
-
-
 /* ---- loading feed ---- */
 typedef struct { double t0; } load_ui;
 static void load_progress(void *ctx, const char *stage, uint64_t done, uint64_t total) {
@@ -423,7 +379,8 @@ int main(int argc, char **argv) {
     double t0 = now();
     bool exact = false, cpu_only = false;
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
-    if (!strcmp(cmd, "chat")) lmq_attn_set_kv_q8(true);          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
+    const bool is_serve = !strcmp(cmd, "serve");
+    if (!strcmp(cmd, "chat") || is_serve) lmq_attn_set_kv_q8(true);          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--ram-fraction") && i + 1 < argc) { uint64_t cap = lmq_budget_cap_from_fraction(strtod(argv[i + 1], NULL)); if (!cap) { fprintf(stderr, "--ram-fraction must be between 0.45 and 0.5\n"); return 2; } lmq_budget_set_cap(cap); }
@@ -443,14 +400,14 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
         if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
-    if (!strcmp(cmd, "chat") && !mopt.max_context) mopt.max_context = 131072;
+    if ((!strcmp(cmd, "chat") || is_serve) && !mopt.max_context) mopt.max_context = 131072;
     menu_t mt; memset(&mt, 0, sizeof mt);
     { int is_i = 0, no_menu = 0; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) is_i = 1; if (!strcmp(argv[i], "--no-menu")) no_menu = 1; }
       if (!strcmp(cmd, "chat") && is_i && !no_menu && isatty(0)) startup_menu(&mopt, &mt); }
     lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
     if (!cpu_only && !mopt.kv_ssd_dir && !exact && !mopt.ggml_compat && !mopt.use_mtp) mopt.use_gpu = true;      /* Metal is the default engine; --cpu, --kv-dir, --mtp and --exact-dot use the CPU path */
     load_ui lui = { now() };
-    const bool live_ui = !strcmp(cmd, "chat") && isatty(2);
+    const bool live_ui = (!strcmp(cmd, "chat") || is_serve) && isatty(2);
     if (live_ui) { memory_preflight(); lmq_model_set_progress(load_progress, &lui); }
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     lmq_model_set_progress(NULL, NULL); if (live_ui) fprintf(stderr, "\r\033[K");
@@ -464,18 +421,40 @@ int main(int argc, char **argv) {
         lmq_session_free(s); lmq_model_close(m);
         return 0;
     }
+    if (is_serve) {
+        lmq_serve_config sc = { "127.0.0.1", 8080, NULL, { 0.7f, 20, 0.95f }, 32768, 1, "low", true, true, NULL };
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--host") && i + 1 < argc) sc.host = argv[++i];
+            else if (!strcmp(argv[i], "--port") && i + 1 < argc) sc.port = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--api-key") && i + 1 < argc) sc.api_key = argv[++i];
+            else if (!strcmp(argv[i], "--temp") && i + 1 < argc) sc.sampler.temp = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) sc.sampler.top_k = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) sc.sampler.top_p = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--seed") && i + 1 < argc) lmq_rng_seed(strtoull(argv[++i], NULL, 10));
+            else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) sc.max_tokens = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--effort") && i + 1 < argc) sc.effort = argv[++i];
+            else if (!strcmp(argv[i], "--no-think")) sc.think = 0;
+            else if (!strcmp(argv[i], "--no-snap")) sc.snapshots = false;
+            else if (!strcmp(argv[i], "--no-checkpoint")) sc.checkpoints = false;
+            else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) sc.snap_dir = argv[++i];
+            else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++;     /* read before the model opened */
+            else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--cpu")) { }
+            else { fprintf(stderr, "serve: unknown option %s\n", argv[i]); usage(); return 2; }
+        }
+        const int rc = lmq_serve(m, &sc); lmq_model_close(m); return rc;
+    }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
     const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL;
     static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;
-    const char *resume_arg = NULL; int continue_last = 0, no_save = 0; static char sid[64] = "";      /* saved-session id of this chat */      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *resume_arg = NULL; int continue_last = 0, no_save = 0; static char sid[64] = "";      /* saved-session id of this chat */      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; lmq_sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) sm.temp = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) sm.top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) sm.top_p = (float)atof(argv[++i]);
-        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) rng_state ^= strtoull(argv[++i], NULL, 10) * 0x9E3779B97F4A7C15ull;
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) lmq_rng_seed(strtoull(argv[++i], NULL, 10));
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) { effort = argv[++i]; if (!strcmp(effort, "default")) effort = NULL; }
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
@@ -523,7 +502,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\033[2J\033[H");
         fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
     }
-    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state, &perm, "", NULL };
+    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &perm, "", NULL };
 
     lmq_toolset *ts = NULL; char **schemas = NULL; size_t ns = 0;
     if (use_tools) {
@@ -673,7 +652,7 @@ int main(int argc, char **argv) {
         if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); if (interactive) goto turn_recover; exit_code = 1; break; } }
         /* a snapshot of the state after the system prompt and tools (everything before the first user turn), when there is one */
         int64_t pfx_n = 0; char snap_path[1500] = "", sdir[1100] = ""; bool want_save = false;
-        if (snap_on && nfed == 0 && (system || ns > 0) && !no_batch && lmq_model_snapshot_id(m) && snap_dir_path(snap_dir, sdir, sizeof sdir)) {
+        if (snap_on && nfed == 0 && (system || ns > 0) && !no_batch && lmq_model_snapshot_id(m) && lmq_snap_dir_path(snap_dir, sdir, sizeof sdir)) {
             const int32_t im_start = lmq_tokenizer_find(tok, "<|im_start|>", 12); int32_t uid[4]; const int64_t un = lmq_tokenizer_encode_plain(tok, "user", 4, uid, 4);
             for (int64_t q = 1; q + 1 < np_ && un > 0; q++) if (ids[q] == im_start && ids[q + 1] == uid[0]) { pfx_n = q; break; }
             if (pfx_n >= 32 && pfx_n < np_) {
@@ -728,7 +707,7 @@ int main(int argc, char **argv) {
         if (exit_code) break;
         if (stage == 0) {
             double ts = now();
-            if (lmq_session_save(s, snap_path)) { if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); snap_prune(sdir, 4); }
+            if (lmq_session_save(s, snap_path)) { if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); lmq_snap_prune(sdir, 4); }
             else if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot not saved]\n");
             continue;
         }
@@ -743,7 +722,7 @@ int main(int argc, char **argv) {
         if (tui) tui_reply_begin(think != 0);
         for (; gen < budget; gen++) {
             if (tui_stop) { tui_stop = 0; stopped = true; if (!tui) printf("\n[stopped]"); break; }
-            uint32_t next = sample(&sm, logits, V, scratch, idx);
+            uint32_t next = lmq_sample(&sm, logits, V, scratch, idx);
             if ((int32_t)next == stop || (int32_t)next == eos) break;
             char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
             if (pn > 0) { if (tui) tui_reply_text(piece, (size_t)pn); else emit(&u, piece, (size_t)pn); }
