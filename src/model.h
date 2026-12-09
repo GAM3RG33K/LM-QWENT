@@ -10,6 +10,9 @@
 typedef struct lmq_model lmq_model;
 typedef struct lmq_session lmq_session;
 
+/* Expert reads through the OS page cache (default on): reclaimable memory outside the engine ledger that acts as a second cache level. Call before opening a model. */
+void lmq_model_set_os_cache(bool on);
+
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 250 MB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */

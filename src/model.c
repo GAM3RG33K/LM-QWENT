@@ -32,6 +32,9 @@
 
 typedef struct { const lmq_model *m; uint32_t layer; } expert_ctx;
 
+static bool g_os_cache = true;      /* expert reads go through the OS page cache (second level behind the engine's cache); off: F_NOCACHE */
+void lmq_model_set_os_cache(bool on) { g_os_cache = on; }
+
 /* GPU decode state: activations and scratch in shared memory (one token at a time). */
 typedef struct {
     float *streams, *cur, *cur2, *blk, *inj1, *inj2, *mixed, *logits_r, *logits;
@@ -222,7 +225,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->fd[i] = open(paths[i], O_RDONLY);
         if (m->fd[i] < 0) FAIL("cannot open %s", paths[i]);
         m->nfd[i] = open(paths[i], O_RDONLY);
-        if (m->nfd[i] < 0 || (!getenv("LMQ_PAGECACHE") && fcntl(m->nfd[i], F_NOCACHE, 1) != 0)) FAIL("cannot open %s uncached", paths[i]);
+        if (m->nfd[i] < 0 || (!g_os_cache && fcntl(m->nfd[i], F_NOCACHE, 1) != 0)) FAIL("cannot open %s uncached", paths[i]);
         m->n = i + 1;
         m->g[i] = lmq_gguf_open_fd(m->fd[i], &err);
         if (!m->g[i]) FAIL("%s: %s", paths[i], err ? err : "parse error");
