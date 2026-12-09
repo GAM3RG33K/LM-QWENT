@@ -89,8 +89,8 @@ typedef struct { const char *name; const char *bin; const char *needs; } client_
 static const client_info CLIENTS[] = {
     { "pi", "pi", NULL },
     { "opencode", "opencode", NULL },
-    { "claude", "claude", "needs the Anthropic /v1/messages endpoint (not built yet)" },
-    { "codex", "codex", "needs the OpenAI /v1/responses endpoint (not built yet)" },
+    { "claude", "claude", NULL },
+    { "codex", "codex", NULL },
 };
 
 /* pi reads providers from ~/.pi/agent/models.json: add or refresh the lmq entry, keeping everything else and a one-time backup. */
@@ -136,7 +136,7 @@ static bool setup_opencode(int port, char *cfg_path, size_t cap, char *err, size
 static void usage(void) {
     fprintf(stderr, "usage: lmq launch CLIENT [--model DIR] [--port N] [--serve-arg ARG]... [-- CLIENT ARGS...]\n"
                     "       lmq launch --list\n"
-                    "CLIENT is pi or opencode. --model DIR is the folder with the GGUF shards (remembered after the first use; LMQ_MODEL_DIR also works).\n"
+                    "CLIENT is pi, opencode, claude or codex. --model DIR is the folder with the GGUF shards (remembered after the first use; LMQ_MODEL_DIR also works).\n"
                     "--serve-arg passes one option on to `lmq serve` (repeat for a value, e.g. --serve-arg --context --serve-arg 65536).\n");
 }
 
@@ -159,7 +159,7 @@ int lmq_launch(int argc, char **argv) {
     }
     if (!client) { usage(); return 2; }
     const client_info *ci = NULL; for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) if (!strcmp(client, CLIENTS[i].name)) ci = &CLIENTS[i];
-    if (!ci) { fprintf(stderr, "launch: unknown client '%s' (pi, opencode)\n", client); return 2; }
+    if (!ci) { fprintf(stderr, "launch: unknown client '%s' (pi, opencode, claude, codex)\n", client); return 2; }
     if (ci->needs) { fprintf(stderr, "launch: %s is not available yet: %s\n", ci->name, ci->needs); return 1; }
     if (!on_path(ci->bin)) { fprintf(stderr, "launch: '%s' is not installed or not on PATH\n", ci->bin); return 1; }
 
@@ -199,7 +199,22 @@ int lmq_launch(int argc, char **argv) {
 
     /* the client */
     char *args[64]; int n = 0; args[n++] = (char *)ci->bin;
+    char codex_provider[400], codex_url[64];
     if (!strcmp(ci->name, "pi")) { args[n++] = "--provider"; args[n++] = "lmq"; args[n++] = "--model"; args[n++] = MODEL_ID; }
+    if (!strcmp(ci->name, "codex")) {
+        snprintf(codex_provider, sizeof codex_provider, "model_providers.lmq={ name = \"LM-QWENT\", base_url = \"http://127.0.0.1:%d/v1\", wire_api = \"responses\", requires_openai_auth = false }", port);
+        snprintf(codex_url, sizeof codex_url, "model=\"%s\"", MODEL_ID);
+        args[n++] = "-c"; args[n++] = codex_provider; args[n++] = "-c"; args[n++] = "model_provider=\"lmq\""; args[n++] = "-c"; args[n++] = codex_url;
+        args[n++] = "-c"; args[n++] = "model_context_window=131072";
+    }
+    if (!strcmp(ci->name, "claude")) {
+        char base[64]; snprintf(base, sizeof base, "http://127.0.0.1:%d", port);
+        setenv("ANTHROPIC_BASE_URL", base, 1); setenv("ANTHROPIC_AUTH_TOKEN", "lmq", 1); unsetenv("ANTHROPIC_API_KEY");
+        setenv("ANTHROPIC_MODEL", MODEL_ID, 1); setenv("ANTHROPIC_SMALL_FAST_MODEL", MODEL_ID, 1);
+        setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", MODEL_ID, 1); setenv("ANTHROPIC_DEFAULT_SONNET_MODEL", MODEL_ID, 1); setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", MODEL_ID, 1);
+        setenv("API_TIMEOUT_MS", "3600000", 1);                  /* the first request reads a prompt of about 20,000 tokens */
+        setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1", 1); setenv("DISABLE_TELEMETRY", "1", 1);
+    }
     for (int i = 0; i < cargc && n < 62; i++) args[n++] = cargv[i];
     args[n] = NULL;
     if (occfg[0]) setenv("OPENCODE_CONFIG", occfg, 1);

@@ -291,7 +291,10 @@ typedef struct {
     int fd; bool stream, alive; const char *id, *model; long created; bool sent_role;
     size_t reasoning_bytes;
     int api;                 /* 0 OpenAI, 1 Anthropic */
-    int blk, blk_kind;       /* Anthropic: index of the open content block (-1 none) and its kind (0 thinking, 1 text) */
+    int blk, blk_kind;       /* Anthropic and Responses: index of the open block (-1 none) and its kind (0 thinking/reasoning, 1 text; 2 tool call) */
+    /* Responses API */
+    lmq_json *items;         /* finished output items */
+    int seq; char bid[48]; char *btxt; size_t bl, bcap;
 } out_ctx;
 
 /* Anthropic server-sent event */
@@ -320,8 +323,10 @@ static bool sse(out_ctx *o, const char *data, size_t n) {
     if (!send_all(o->fd, "data: ", 6) || !send_all(o->fd, data, n) || !send_all(o->fd, "\n\n", 2)) o->alive = false;
     return o->alive;
 }
+static void r_text(out_ctx *o, int kind, const char *p, size_t n);
 static void emit_delta(void *ctx, int kind, const char *p, size_t n) {
     out_ctx *o = ctx; if (!o->stream || !o->alive) return;
+    if (o->api == 2) { r_text(o, kind, p, n); if (kind == 0) o->reasoning_bytes += n; return; }
     if (o->api == 1) {
         if (o->blk_kind != kind) {
             a_close_block(o);
@@ -383,6 +388,165 @@ static uint64_t prefix_hash(const lmq_model *m, const int32_t *ids, size_t n) {
 }
 
 static void gen_id(char *out, size_t cap, const char *prefix, unsigned long n) { snprintf(out, cap, "%s%08lx%08lx", prefix, (unsigned long)time(NULL), n * 2654435761ul); }
+
+
+/* ---- OpenAI Responses API (Codex): events and request translation ---- */
+static lmq_json *json_clone(const lmq_json *j) { char *d = lmq_json_dump_compact(j, NULL); lmq_json *c = d ? lmq_json_parse(d, strlen(d), NULL, 0) : NULL; free(d); return c; }
+static void jset_s(lmq_json *o, const char *k, const char *v) { lmq_json_object_set(o, k, lmq_json_new_string(v, strlen(v))); }
+static void jset_i(lmq_json *o, const char *k, int64_t v) { lmq_json_object_set(o, k, lmq_json_new_int(v)); }
+
+static bool revent(out_ctx *o, const char *type, lmq_json *data) {
+    jset_s(data, "type", type); jset_i(data, "sequence_number", o->seq++);
+    return aevent(o, type, data);
+}
+static lmq_json *r_response(out_ctx *o, const char *status, lmq_json *output, lmq_json *usage) {
+    lmq_json *r = lmq_json_new_object();
+    jset_s(r, "id", o->id); jset_s(r, "object", "response"); jset_i(r, "created_at", o->created); jset_s(r, "status", status); jset_s(r, "model", o->model);
+    lmq_json_object_set(r, "output", output ? output : lmq_json_new_array());
+    if (usage) lmq_json_object_set(r, "usage", usage);
+    return r;
+}
+static lmq_json *r_usage(size_t in, size_t out, size_t cached) {
+    lmq_json *u = lmq_json_new_object(), *d = lmq_json_new_object(), *od = lmq_json_new_object();
+    jset_i(u, "input_tokens", (int64_t)in); jset_i(d, "cached_tokens", (int64_t)cached); lmq_json_object_set(u, "input_tokens_details", d);
+    jset_i(u, "output_tokens", (int64_t)out); jset_i(od, "reasoning_tokens", 0); lmq_json_object_set(u, "output_tokens_details", od); jset_i(u, "total_tokens", (int64_t)(in + out));
+    return u;
+}
+static lmq_json *r_item_text(const char *kind, const char *id, const char *text, size_t n, bool done) {
+    lmq_json *it = lmq_json_new_object(), *arr = lmq_json_new_array();
+    jset_s(it, "id", id);
+    if (!strcmp(kind, "message")) {
+        jset_s(it, "type", "message"); jset_s(it, "status", done ? "completed" : "in_progress"); jset_s(it, "role", "assistant");
+        if (done) { lmq_json *p = lmq_json_new_object(); jset_s(p, "type", "output_text"); lmq_json_object_set(p, "text", lmq_json_new_string(text, n)); lmq_json_object_set(p, "annotations", lmq_json_new_array()); lmq_json_array_push(arr, p); }
+        lmq_json_object_set(it, "content", arr);
+    } else {
+        jset_s(it, "type", "reasoning"); lmq_json_object_set(it, "summary", arr);
+        if (done) { lmq_json *c = lmq_json_new_array(), *p = lmq_json_new_object(); jset_s(p, "type", "reasoning_text"); lmq_json_object_set(p, "text", lmq_json_new_string(text, n)); lmq_json_array_push(c, p); lmq_json_object_set(it, "content", c); }
+    }
+    return it;
+}
+static lmq_json *r_item_call(const char *id, const char *call_id, const char *name, const char *args, bool done) {
+    lmq_json *it = lmq_json_new_object();
+    jset_s(it, "type", "function_call"); jset_s(it, "id", id); jset_s(it, "call_id", call_id); jset_s(it, "name", name); jset_s(it, "arguments", args); jset_s(it, "status", done ? "completed" : "in_progress");
+    return it;
+}
+static void r_open(out_ctx *o, int kind) {
+    o->bl = 0; o->blk++; o->blk_kind = kind;
+    snprintf(o->bid, sizeof o->bid, "%s_%s%d", kind == 0 ? "rs" : "msg", o->id + (strlen(o->id) > 6 ? strlen(o->id) - 6 : 0), o->blk);
+    lmq_json *e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", r_item_text(kind == 0 ? "reasoning" : "message", o->bid, "", 0, false));
+    revent(o, "response.output_item.added", e);
+    if (kind == 1) {
+        lmq_json *c = lmq_json_new_object(), *p = lmq_json_new_object(); jset_s(c, "item_id", o->bid); jset_i(c, "output_index", o->blk); jset_i(c, "content_index", 0);
+        jset_s(p, "type", "output_text"); jset_s(p, "text", ""); lmq_json_object_set(p, "annotations", lmq_json_new_array()); lmq_json_object_set(c, "part", p);
+        revent(o, "response.content_part.added", c);
+    }
+}
+static void r_close(out_ctx *o) {
+    if (o->blk_kind != 0 && o->blk_kind != 1) return;
+    const int kind = o->blk_kind; const char *txt = o->btxt ? o->btxt : "";
+    lmq_json *e = lmq_json_new_object(); jset_s(e, "item_id", o->bid); jset_i(e, "output_index", o->blk); jset_i(e, "content_index", 0); lmq_json_object_set(e, "text", lmq_json_new_string(txt, o->bl));
+    revent(o, kind == 1 ? "response.output_text.done" : "response.reasoning_text.done", e);
+    if (kind == 1) {
+        lmq_json *c = lmq_json_new_object(), *p = lmq_json_new_object(); jset_s(c, "item_id", o->bid); jset_i(c, "output_index", o->blk); jset_i(c, "content_index", 0);
+        jset_s(p, "type", "output_text"); lmq_json_object_set(p, "text", lmq_json_new_string(txt, o->bl)); lmq_json_object_set(p, "annotations", lmq_json_new_array()); lmq_json_object_set(c, "part", p);
+        revent(o, "response.content_part.done", c);
+    }
+    lmq_json *item = r_item_text(kind == 1 ? "message" : "reasoning", o->bid, txt, o->bl, true);
+    if (!o->items) o->items = lmq_json_new_array();
+    lmq_json_array_push(o->items, json_clone(item));
+    lmq_json *d = lmq_json_new_object(); jset_i(d, "output_index", o->blk); lmq_json_object_set(d, "item", item); revent(o, "response.output_item.done", d);
+    o->blk_kind = -1; o->bl = 0;
+}
+static void r_text(out_ctx *o, int kind, const char *p, size_t n) {
+    if (o->blk_kind != kind) { r_close(o); r_open(o, kind); }
+    if (o->bl + n + 1 > o->bcap) { o->bcap = (o->bl + n + 1) * 2; o->btxt = realloc(o->btxt, o->bcap); }
+    memcpy(o->btxt + o->bl, p, n); o->bl += n; o->btxt[o->bl] = 0;
+    lmq_json *e = lmq_json_new_object(); jset_s(e, "item_id", o->bid); jset_i(e, "output_index", o->blk); jset_i(e, "content_index", 0); lmq_json_object_set(e, "delta", lmq_json_new_string(p, n));
+    revent(o, kind == 1 ? "response.output_text.delta" : "response.reasoning_text.delta", e);
+}
+static void r_call(out_ctx *o, const char *id, const char *call_id, const char *name, const char *args) {
+    r_close(o); o->blk++;
+    lmq_json *e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", r_item_call(id, call_id, name, "", false)); revent(o, "response.output_item.added", e);
+    e = lmq_json_new_object(); jset_s(e, "item_id", id); jset_i(e, "output_index", o->blk); jset_s(e, "delta", args); revent(o, "response.function_call_arguments.delta", e);
+    e = lmq_json_new_object(); jset_s(e, "item_id", id); jset_i(e, "output_index", o->blk); jset_s(e, "name", name); jset_s(e, "arguments", args); revent(o, "response.function_call_arguments.done", e);
+    lmq_json *item = r_item_call(id, call_id, name, args, true);
+    if (!o->items) o->items = lmq_json_new_array();
+    lmq_json_array_push(o->items, json_clone(item));
+    e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", item); revent(o, "response.output_item.done", e);
+}
+
+/* Responses request -> OpenAI-format request */
+static void msg_push(lmq_json *msgs, const char *role, const char *content, size_t n) {
+    lmq_json *m = lmq_json_new_object(); jset_s(m, "role", role); lmq_json_object_set(m, "content", lmq_json_new_string(content, n)); lmq_json_array_push(msgs, m);
+}
+static lmq_json *responses_to_openai(const lmq_json *a, char *err, size_t en) {
+    lmq_json *o = lmq_json_new_object(), *msgs = lmq_json_new_array(); const lmq_json *v;
+    if ((v = lmq_json_get(a, "instructions")) && lmq_json_get_type(v) == LMQ_JSON_STRING) { size_t n; const char *t = lmq_json_string(v, &n); if (n) msg_push(msgs, "system", t, n); }
+    const lmq_json *in = lmq_json_get(a, "input"); char *pending_reasoning = NULL;
+    if (in && lmq_json_get_type(in) == LMQ_JSON_STRING) { size_t n; const char *t = lmq_json_string(in, &n); msg_push(msgs, "user", t, n); }
+    else if (in && lmq_json_get_type(in) == LMQ_JSON_ARRAY) {
+        for (size_t i = 0; i < lmq_json_size(in); i++) {
+            const lmq_json *it = lmq_json_at(in, i), *ty = lmq_json_get(it, "type"), *ro = lmq_json_get(it, "role");
+            const char *t = ty && lmq_json_get_type(ty) == LMQ_JSON_STRING ? lmq_json_string(ty, NULL) : (ro ? "message" : "");
+            lmq_json *last = lmq_json_size(msgs) ? (lmq_json *)lmq_json_at(msgs, lmq_json_size(msgs) - 1) : NULL;
+            const lmq_json *lrole = last ? lmq_json_get(last, "role") : NULL; const bool last_asst = lrole && !strcmp(lmq_json_string(lrole, NULL), "assistant");
+            if (!strcmp(t, "message")) {
+                const char *role = ro && lmq_json_get_type(ro) == LMQ_JSON_STRING ? lmq_json_string(ro, NULL) : "user";
+                char *txt = flatten_content(lmq_json_get(it, "content")); if (!txt) continue;
+                lmq_json *m = lmq_json_new_object(); jset_s(m, "role", role); lmq_json_object_set(m, "content", lmq_json_new_string(txt, strlen(txt))); free(txt);
+                if (!strcmp(role, "assistant") && pending_reasoning) { jset_s(m, "reasoning_content", pending_reasoning); free(pending_reasoning); pending_reasoning = NULL; }
+                lmq_json_array_push(msgs, m);
+            } else if (!strcmp(t, "reasoning")) {
+                const lmq_json *c = lmq_json_get(it, "content"); if (!c || lmq_json_get_type(c) != LMQ_JSON_ARRAY) c = lmq_json_get(it, "summary");
+                char *txt = c ? flatten_content(c) : NULL; if (txt && txt[0]) { free(pending_reasoning); pending_reasoning = txt; } else free(txt);
+            } else if (!strcmp(t, "function_call")) {
+                const lmq_json *id = lmq_json_get(it, "call_id"), *nm = lmq_json_get(it, "name"), *ar = lmq_json_get(it, "arguments");
+                lmq_json *tc = lmq_json_new_object(), *fn = lmq_json_new_object();
+                if (id && lmq_json_get_type(id) == LMQ_JSON_STRING) jset_s(tc, "id", lmq_json_string(id, NULL));
+                jset_s(tc, "type", "function");
+                jset_s(fn, "name", nm && lmq_json_get_type(nm) == LMQ_JSON_STRING ? lmq_json_string(nm, NULL) : "");
+                jset_s(fn, "arguments", ar && lmq_json_get_type(ar) == LMQ_JSON_STRING ? lmq_json_string(ar, NULL) : "{}");
+                lmq_json_object_set(tc, "function", fn);
+                lmq_json *m;
+                if (last_asst) m = last;                                  /* parallel calls and a reply's text and calls form one assistant message */
+                else { m = lmq_json_new_object(); jset_s(m, "role", "assistant"); lmq_json_object_set(m, "content", lmq_json_new_string("", 0)); if (pending_reasoning) { jset_s(m, "reasoning_content", pending_reasoning); free(pending_reasoning); pending_reasoning = NULL; } lmq_json_array_push(msgs, m); m = (lmq_json *)lmq_json_at(msgs, lmq_json_size(msgs) - 1); }
+                lmq_json *calls = (lmq_json *)lmq_json_get(m, "tool_calls");
+                if (!calls) { lmq_json_object_set(m, "tool_calls", lmq_json_new_array()); calls = (lmq_json *)lmq_json_get(m, "tool_calls"); }
+                lmq_json_array_push(calls, tc);
+            } else if (!strcmp(t, "function_call_output")) {
+                const lmq_json *id = lmq_json_get(it, "call_id"), *out = lmq_json_get(it, "output");
+                char *txt = NULL;
+                if (out && lmq_json_get_type(out) == LMQ_JSON_STRING) txt = strdup(lmq_json_string(out, NULL));
+                else if (out && lmq_json_get_type(out) == LMQ_JSON_ARRAY) txt = flatten_content(out);
+                else if (out) { const lmq_json *c = lmq_json_get(out, "content"); txt = c && lmq_json_get_type(c) == LMQ_JSON_STRING ? strdup(lmq_json_string(c, NULL)) : lmq_json_dump_compact(out, NULL); }
+                lmq_json *m = lmq_json_new_object(); jset_s(m, "role", "tool");
+                if (id && lmq_json_get_type(id) == LMQ_JSON_STRING) jset_s(m, "tool_call_id", lmq_json_string(id, NULL));
+                lmq_json_object_set(m, "content", lmq_json_new_string(txt ? txt : "", txt ? strlen(txt) : 0)); free(txt); lmq_json_array_push(msgs, m);
+            }
+        }
+    } else { snprintf(err, en, "input must be a string or an array"); lmq_json_free(o); lmq_json_free(msgs); free(pending_reasoning); return NULL; }
+    free(pending_reasoning);
+    lmq_json_object_set(o, "messages", msgs);
+    const lmq_json *at = lmq_json_get(a, "tools");
+    if (at && lmq_json_get_type(at) == LMQ_JSON_ARRAY) {
+        lmq_json *ts = lmq_json_new_array();
+        for (size_t i = 0; i < lmq_json_size(at); i++) {
+            const lmq_json *t = lmq_json_at(at, i), *ty = lmq_json_get(t, "type"), *nm = lmq_json_get(t, "name"), *ds = lmq_json_get(t, "description"), *pa = lmq_json_get(t, "parameters");
+            if (!ty || strcmp(lmq_json_string(ty, NULL), "function") || !nm || lmq_json_get_type(nm) != LMQ_JSON_STRING) continue;
+            lmq_json *w = lmq_json_new_object(), *fn = lmq_json_new_object();
+            jset_s(fn, "name", lmq_json_string(nm, NULL)); jset_s(fn, "description", ds && lmq_json_get_type(ds) == LMQ_JSON_STRING ? lmq_json_string(ds, NULL) : "");
+            if (pa) { lmq_json *cp = json_clone(pa); if (cp) lmq_json_object_set(fn, "parameters", cp); }
+            jset_s(w, "type", "function"); lmq_json_object_set(w, "function", fn); lmq_json_array_push(ts, w);
+        }
+        if (lmq_json_size(ts)) lmq_json_object_set(o, "tools", ts); else lmq_json_free(ts);
+    }
+    if ((v = lmq_json_get(a, "tool_choice")) && lmq_json_get_type(v) == LMQ_JSON_STRING && !strcmp(lmq_json_string(v, NULL), "none")) jset_s(o, "tool_choice", "none");
+    if ((v = lmq_json_get(a, "max_output_tokens")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) jset_i(o, "max_tokens", (int64_t)lmq_json_number(v));
+    static const char *copy[] = { "stream", "temperature", "top_p" };
+    for (size_t i = 0; i < sizeof copy / sizeof *copy; i++) if ((v = lmq_json_get(a, copy[i]))) { lmq_json *cp = json_clone(v); if (cp) lmq_json_object_set(o, copy[i], cp); }
+    if ((v = lmq_json_get(a, "reasoning")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT && (v = lmq_json_get(v, "effort")) && lmq_json_get_type(v) == LMQ_JSON_STRING) jset_s(o, "reasoning_effort", lmq_json_string(v, NULL));
+    return o;
+}
 
 /* ---- Anthropic Messages request -> the OpenAI-format request the rest of the server handles ---- */
 static char *blocks_text(const lmq_json *c) {      /* tool_result content: a string or text blocks */
@@ -468,6 +632,7 @@ static lmq_json *anthropic_to_openai(const lmq_json *a, char *err, size_t en) {
 static void handle_chat(server *S, int fd, const request *rq, int api, bool count_only) {
     char err[400] = "";
     lmq_json *req = lmq_json_parse(rq->body, rq->body_len, err, sizeof err);
+    if (req && api == 2 && lmq_json_get_type(req) == LMQ_JSON_OBJECT) { lmq_json *oa = responses_to_openai(req, err, sizeof err); lmq_json_free(req); req = oa; if (!req) { send_error(fd, 400, "invalid_request_error", NULL, err); return; } }
     if (req && api == 1 && lmq_json_get_type(req) == LMQ_JSON_OBJECT) { lmq_json *oa = anthropic_to_openai(req, err, sizeof err); lmq_json_free(req); req = oa; if (!req) { send_error(fd, 400, "invalid_request_error", NULL, err); return; } }
     if (!req || lmq_json_get_type(req) != LMQ_JSON_OBJECT) { send_error(fd, 400, "invalid_request_error", NULL, req ? "the body must be a JSON object" : err); lmq_json_free(req); return; }
     const lmq_json *msgs = lmq_json_get(req, "messages");
@@ -531,12 +696,15 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     if (count_only) { lmq_json *r = lmq_json_new_object(); lmq_json_object_set(r, "input_tokens", lmq_json_new_int((int64_t)npr)); send_json_obj(fd, 200, r); goto cleanup; }
     int budget = max_tokens; if ((size_t)budget > S->window - npr) budget = (int)(S->window - npr);
 
-    char id[64]; gen_id(id, sizeof id, api == 1 ? "msg_" : "chatcmpl-", ++S->n_requests);
-    out_ctx o = { fd, stream, true, id, S->model_name, (long)time(NULL), false, 0, api, -1, -1 };
+    char id[64]; gen_id(id, sizeof id, api == 1 ? "msg_" : api == 2 ? "resp_" : "chatcmpl-", ++S->n_requests);
+    out_ctx o = { fd, stream, true, id, S->model_name, (long)time(NULL), false, 0, api, -1, -1, NULL, 0, "", NULL, 0, 0 };
     if (stream) {
         char head[400]; int k = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\n%sContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", CORS);
         if (!send_all(fd, head, (size_t)k)) goto cleanup;
-        if (api == 1) {
+        if (api == 2) {
+            lmq_json *e = lmq_json_new_object(); lmq_json_object_set(e, "response", r_response(&o, "in_progress", NULL, NULL)); revent(&o, "response.created", e);
+            e = lmq_json_new_object(); lmq_json_object_set(e, "response", r_response(&o, "in_progress", NULL, NULL)); revent(&o, "response.in_progress", e);
+        } else if (api == 1) {
             lmq_json *j = jobj_type("message_start"), *m = lmq_json_new_object(), *u = lmq_json_new_object();
             lmq_json_object_set(m, "id", jstr(id)); lmq_json_object_set(m, "type", jstr("message")); lmq_json_object_set(m, "role", jstr("assistant")); lmq_json_object_set(m, "model", jstr(o.model));
             lmq_json_object_set(m, "content", lmq_json_new_array()); lmq_json_object_set(m, "stop_reason", lmq_json_new_null()); lmq_json_object_set(m, "stop_sequence", lmq_json_new_null());
@@ -645,7 +813,24 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             lmq_json_object_set(f, "name", jstr(calls[i].name)); lmq_json_object_set(f, "arguments", jstr(calls[i].arguments));
             lmq_json_object_set(t, "function", f); lmq_json_array_push(tcj, t);
         }
-        if (api == 1) {
+        if (api == 2) {
+            char (*cids)[40] = nc > 0 ? calloc((size_t)nc, sizeof *cids) : NULL;
+            for (int i = 0; i < nc; i++) gen_id(cids[i], sizeof cids[i], "call_", S->n_requests * 64 + (unsigned long)i);
+            if (stream) {
+                split_poll(&sp, reply, rl, true, emit_delta, &o);
+                r_close(&o);
+                for (int i = 0; i < nc; i++) { char fid[48]; snprintf(fid, sizeof fid, "fc_%s", cids[i] + 5); r_call(&o, fid, cids[i], calls[i].name, calls[i].arguments); }
+                lmq_json *e = lmq_json_new_object(); lmq_json_object_set(e, "response", r_response(&o, "completed", o.items ? o.items : NULL, r_usage(npr, (size_t)gen, reused))); o.items = NULL;
+                revent(&o, "response.completed", e);
+            } else {
+                lmq_json *out = lmq_json_new_array();
+                if (reasoning && reasoning[0]) lmq_json_array_push(out, r_item_text("reasoning", "rs_0", reasoning, strlen(reasoning), true));
+                if (cb > ca) lmq_json_array_push(out, r_item_text("message", "msg_0", content_src + ca, cb - ca, true));
+                for (int i = 0; i < nc; i++) { char fid[48]; snprintf(fid, sizeof fid, "fc_%s", cids[i] + 5); lmq_json_array_push(out, r_item_call(fid, cids[i], calls[i].name, calls[i].arguments, true)); }
+                send_json_obj(fd, 200, r_response(&o, "completed", out, r_usage(npr, (size_t)gen, reused)));
+            }
+            free(cids);
+        } else if (api == 1) {
             const char *stop_reason = nc > 0 ? "tool_use" : length ? "max_tokens" : hit_stop ? "stop_sequence" : "end_turn";
             char (*tids)[40] = nc > 0 ? calloc((size_t)nc, sizeof *tids) : NULL;
             for (int i = 0; i < nc; i++) gen_id(tids[i], sizeof tids[i], "toolu_", S->n_requests * 64 + (unsigned long)i);
@@ -707,7 +892,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     }
     fprintf(stderr, "\r  %s %s: prompt %zu tokens (%zu reused, %s), read %zu in %.1f s; reply %d tokens in %.1f s (%.1f tok/s)%s\n",
             id, stream ? "stream" : "json", npr, reused, how, npr - reused, prefill_s, gen, gen_s, gen_s > 0 ? gen / gen_s : 0.0, gone ? " [client gone or stopped]" : "");
-    free(reply);
+    free(reply); free(o.btxt); lmq_json_free(o.items);
 cleanup:
     for (size_t i = 0; i < n_stops; i++) free(stops[i]);
     if (schemas) { for (size_t i = 0; i < ns; i++) free(schemas[i]); free(schemas); }
@@ -740,13 +925,18 @@ static void handle_connection(server *S, int fd) {
         if (strcmp(rq.method, "POST")) { send_error(fd, 405, "invalid_request_error", NULL, "use POST"); goto done; }
         handle_chat(S, fd, &rq, 0, false); goto done;
     }
+    if (!strcmp(path, "/v1/responses") || !strcmp(path, "/responses")) {
+        if (strcmp(rq.method, "POST")) send_error(fd, 405, "invalid_request_error", NULL, "use POST");
+        else handle_chat(S, fd, &rq, 2, false);
+        goto done;
+    }
     if (!strcmp(path, "/v1/messages") || !strcmp(path, "/v1/messages/count_tokens")) {
         cur_api = 1;
         if (strcmp(rq.method, "POST")) send_error(fd, 405, "invalid_request_error", NULL, "use POST");
         else handle_chat(S, fd, &rq, 1, !strcmp(path, "/v1/messages/count_tokens"));
         cur_api = 0; goto done;
     }
-    send_error(fd, 404, "invalid_request_error", NULL, "unknown endpoint; this server offers /v1/chat/completions, /v1/messages, /v1/models and /health");
+    send_error(fd, 404, "invalid_request_error", NULL, "unknown endpoint; this server offers /v1/chat/completions, /v1/messages, /v1/responses, /v1/models and /health");
 done:
     free(rq.body);
 }
