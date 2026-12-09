@@ -343,6 +343,70 @@ static int tool_edit_file(void *ctx, const lmq_json *args, char **res, char *err
     char m[PATH_MAX + 120]; snprintf(m, sizeof m, "edited %s: replaced %zu occurrence%s (first at line %ld)", real, done, done == 1 ? "" : "s", line); *res = strdup(m); return 0;
 }
 
+
+/* ---- ripgrep, when installed: faster, respects .gitignore, does not follow symlinks ---- */
+static const char *rg_path(void) {
+    static int done; static char path[PATH_MAX];
+    if (getenv("LMQ_NO_RG")) return NULL;          /* tests: the built-in search */
+    if (done) return path[0] ? path : NULL;
+    done = 1;
+    const char *fixed[] = { "/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg" };
+    for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++) if (access(fixed[i], X_OK) == 0) { snprintf(path, sizeof path, "%s", fixed[i]); return path; }
+    const char *env = getenv("PATH"); if (!env) return NULL;
+    char buf[4096]; snprintf(buf, sizeof buf, "%s", env);
+    for (char *dir = strtok(buf, ":"); dir; dir = strtok(NULL, ":")) { char c[PATH_MAX]; snprintf(c, sizeof c, "%s/rg", dir); if (access(c, X_OK) == 0) { snprintf(path, sizeof path, "%s", c); return path; } }
+    return NULL;
+}
+
+/* runs argv in dir without a shell; stdout (and stderr when merge) up to cap bytes, the rest dropped; returns the exit code or -1 */
+static int run_argv(const char *dir, char *const argv[], bool merge, size_t cap, char **out, size_t *outn, char *errbuf, size_t errcap) {
+    int po[2], pe[2]; if (pipe(po) != 0) return -1; if (pipe(pe) != 0) { close(po[0]); close(po[1]); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { close(po[0]); close(po[1]); close(pe[0]); close(pe[1]); return -1; }
+    if (pid == 0) {
+        if (chdir(dir) != 0) _exit(126);
+        int nul = open("/dev/null", O_RDONLY); if (nul >= 0) { dup2(nul, 0); close(nul); }
+        dup2(po[1], 1); dup2(merge ? po[1] : pe[1], 2); close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
+        execv(argv[0], argv); _exit(127);
+    }
+    close(po[1]); close(pe[1]);
+    char *b = malloc(cap + 1); size_t n = 0; char tmp[8192]; ssize_t k;
+    while ((k = read(po[0], tmp, sizeof tmp)) > 0) { size_t c = (size_t)k; if (b && n < cap) { size_t take = c < cap - n ? c : cap - n; memcpy(b + n, tmp, take); n += take; } }
+    size_t en = 0; while (errcap && (k = read(pe[0], tmp, sizeof tmp)) > 0) { size_t take = (size_t)k < errcap - 1 - en ? (size_t)k : errcap - 1 - en; memcpy(errbuf + en, tmp, take); en += take; }
+    if (errcap) errbuf[en] = 0;
+    close(po[0]); close(pe[0]);
+    int st = 0; waitpid(pid, &st, 0);
+    if (b) b[n] = 0; *out = b; *outn = n;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static const char *rel_to_root(lmq_toolset *t, const char *real) { size_t rl = strlen(t->roots[0]); return !strncmp(real, t->roots[0], rl) ? (real[rl] == '/' ? real + rl + 1 : real[rl] == 0 ? "." : real) : real; }
+
+static int rg_search(lmq_toolset *t, const char *real, const lmq_json *args, bool files_mode, char **res, char *err, size_t en) {
+    size_t l; const char *rg = rg_path(); char *argv[24]; int a = 0;
+    argv[a++] = (char *)rg;
+    if (files_mode) { argv[a++] = "--files"; argv[a++] = "-g"; argv[a++] = (char *)lmq_json_string(lmq_json_get(args, "pattern"), &l); }
+    else {
+        argv[a++] = "--line-number"; argv[a++] = "--no-heading"; argv[a++] = "--color=never"; argv[a++] = "--max-columns=300"; argv[a++] = "--max-columns-preview"; argv[a++] = "--max-count=50";
+        const lmq_json *cj = lmq_json_get(args, "ignore_case"), *ij = lmq_json_get(args, "include");
+        if (cj && lmq_json_get_type(cj) == LMQ_JSON_BOOL && lmq_json_bool(cj)) argv[a++] = "-i";
+        if (ij) { argv[a++] = "-g"; argv[a++] = (char *)lmq_json_string(ij, &l); }
+        argv[a++] = "-e"; argv[a++] = (char *)lmq_json_string(lmq_json_get(args, "pattern"), &l);
+    }
+    const char *rel = rel_to_root(t, real);
+    argv[a++] = "--"; if (strcmp(rel, ".")) argv[a++] = (char *)rel; argv[a] = NULL;       /* no path: ripgrep searches the workspace and prints paths without ./ */
+    char *o = NULL; size_t on = 0; char eb[400];
+    int rc = run_argv(t->roots[0], argv, false, 24000, &o, &on, eb, sizeof eb);
+    if (rc < 0 || rc >= 2) { free(o); char *nl = strchr(eb, '\n'); if (nl && nl[1]) { char *n2 = strchr(nl + 1, '\n'); if (n2) *n2 = 0; } snprintf(err, en, "%s: %s", files_mode ? "file search failed" : "bad regular expression or search error", eb[0] ? eb : "ripgrep failed"); return 1; }
+    if (!o || !on) { free(o); *res = strdup(files_mode ? "No files matched." : "No matches."); return 0; }
+    /* keep whole lines and say when the list was cut */
+    int lines = 0; size_t keep = on; for (size_t i = 0; i < on; i++) if (o[i] == '\n' && ++lines >= (files_mode ? 500 : 300)) { keep = i + 1; break; }
+    bool cut = keep < on || on >= 24000; if (on >= 24000) { while (keep && o[keep - 1] != '\n') keep--; }
+    o[keep] = 0;
+    if (cut) { char *x = realloc(o, keep + 80); if (x) { o = x; snprintf(o + keep, 80, "[list cut at %d %s; narrow the pattern or path]", lines, files_mode ? "files" : "matches"); } }
+    *res = o; return 0;
+}
+
 static bool skip_dir(const char *name) { return name[0] == '.' || !strcmp(name, "node_modules") || !strcmp(name, "build") || !strcmp(name, "dist") || !strcmp(name, "target") || !strcmp(name, "__pycache__") || !strcmp(name, "venv"); }
 
 typedef struct { regex_t re; const char *include; obuf *o; int matches, files; const char *root; size_t rootlen; int mode; const char *pattern; } walk_ctx;   /* mode 0 grep, 1 glob */
@@ -383,6 +447,7 @@ static void walk(walk_ctx *w, const char *dir, int depth) {
 static int tool_grep(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
     lmq_toolset *t = ctx; size_t l; char real[PATH_MAX]; const lmq_json *pj = lmq_json_get(args, "path"), *ij = lmq_json_get(args, "include"), *cj = lmq_json_get(args, "ignore_case");
     if (!resolve(t, pj ? lmq_json_string(pj, &l) : ".", real, err, en)) return 1;
+    if (rg_path()) return rg_search(t, real, args, false, res, err, en);
     walk_ctx w; memset(&w, 0, sizeof w);
     const char *pat = lmq_json_string(lmq_json_get(args, "pattern"), &l);
     int rc = regcomp(&w.re, pat, REG_EXTENDED | REG_NOSUB | (cj && lmq_json_get_type(cj) == LMQ_JSON_BOOL && lmq_json_bool(cj) ? REG_ICASE : 0));
@@ -399,6 +464,7 @@ static int tool_grep(void *ctx, const lmq_json *args, char **res, char *err, siz
 static int tool_glob(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
     lmq_toolset *t = ctx; size_t l; char real[PATH_MAX]; const lmq_json *pj = lmq_json_get(args, "path");
     if (!resolve(t, pj ? lmq_json_string(pj, &l) : ".", real, err, en)) return 1;
+    if (rg_path()) return rg_search(t, real, args, true, res, err, en);
     walk_ctx w; memset(&w, 0, sizeof w); obuf o = { NULL, 0, 0, false, 24000 };
     w.o = &o; w.root = real; w.rootlen = strlen(real); w.mode = 1; w.pattern = lmq_json_string(lmq_json_get(args, "pattern"), &l);
     walk(&w, real, 0);
@@ -452,9 +518,9 @@ bool lmq_toolset_add_builtins(lmq_toolset *t) {
             "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path (relative to the workspace or absolute)\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to show (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Number of lines (default 2000)\"}},\"required\":[\"path\"]}", tool_read_lines, t, NULL);
         ok = ok && lmq_toolset_add(t, "list_dir", "List the entries of a directory (directories end with /).",
             "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: the workspace)\"}}}", tool_list_dir, t, NULL);
-        ok = ok && lmq_toolset_add(t, "glob", "Find files by name pattern, e.g. *.c or src/**/*.h. Skips hidden, build and dependency directories.",
+        ok = ok && lmq_toolset_add(t, "glob", "Find files by glob pattern, e.g. *.c or src/**/*.h (ripgrep rules: .gitignore and hidden files are skipped).",
             "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Shell pattern for the file name, or for the path when it contains /\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: the workspace)\"}},\"required\":[\"pattern\"]}", tool_glob, t, NULL);
-        ok = ok && lmq_toolset_add(t, "grep", "Search file contents with a regular expression (POSIX extended). Returns file:line: text for each match.",
+        ok = ok && lmq_toolset_add(t, "grep", "Search file contents with a regular expression (ripgrep syntax; .gitignore and hidden files are skipped). Returns path:line:text for each match.",
             "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regular expression\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory (default: the workspace)\"},\"include\":{\"type\":\"string\",\"description\":\"Only files whose name matches this pattern, e.g. *.c\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}", tool_grep, t, NULL);
         ok = ok && lmq_toolset_add(t, "write_file", "Create or overwrite a file with the given content (directories are created). Prefer edit_file for changes to an existing file.",
             "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"content\":{\"type\":\"string\",\"description\":\"The complete new file content\"}},\"required\":[\"path\",\"content\"]}", tool_write_file, t, NULL);

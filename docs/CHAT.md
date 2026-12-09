@@ -54,7 +54,7 @@ Only the user ends a chat: `/quit`, or Ctrl-D on an empty input line. An empty E
 
 ## Tools and permissions (2026-12-09)
 
-Default chat tools (11): calculator, current_time; read_file (numbered lines, offset/limit), list_dir, glob, grep (POSIX regex, skips hidden/build/dependency directories) - all limited to the workspace (the current directory, or `--workspace DIR`, symlinks resolved); write_file, edit_file (exact, unique match unless replace_all), run_command (zsh in the workspace, timeout, output head and tail); web_search through SearXNG (`--searxng URL`; `http://localhost:8888` is used automatically when it answers, `--no-search` turns it off); fetch_url (HTML to text with the page title, a note for pages that need JavaScript).
+Default chat tools (11): calculator, current_time; read_file (numbered lines, offset/limit), list_dir, glob, grep (ripgrep when installed - `brew install ripgrep`; it respects .gitignore and skips hidden files; a built-in POSIX-regex search is the fallback) - all limited to the workspace (the current directory, or `--workspace DIR`, symlinks resolved); write_file, edit_file (exact, unique match unless replace_all), run_command (zsh in the workspace, timeout, output head and tail); web_search through SearXNG (`--searxng URL`; `http://localhost:8888` is used automatically when it answers, `--no-search` turns it off); fetch_url (HTML to text with the page title, a note for pages that need JavaScript).
 
 Permission levels (`--permissions ask|dangerous|yolo`, menu item 11, `/permissions` in chat, shown in the status bar):
 - ask (default): every tool call asks first.

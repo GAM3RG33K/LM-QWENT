@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
     r = call(t, "read_file", "{\"path\": \"new/dir/a.c\"}", &e); CHECK(!e && strstr(r, "int x=1;") && strstr(r, "int y=3;"), "edited content: %s", r); free(r);
     r = call(t, "glob", "{\"pattern\": \"*.c\"}", &e); CHECK(!e && strstr(r, "new/dir/a.c"), "glob: %s", r); free(r);
     r = call(t, "glob", "{\"pattern\": \"**/*.txt\"}", &e); CHECK(!e && strstr(r, "notes.txt") && strstr(r, "big.txt") && !strstr(r, "secret"), "glob path: %s", r); free(r);
-    r = call(t, "grep", "{\"pattern\": \"y=3\"}", &e); CHECK(!e && strstr(r, "new/dir/a.c:2: int y=3;"), "grep: %s", r); free(r);
+    r = call(t, "grep", "{\"pattern\": \"y=3\"}", &e); CHECK(!e && strstr(r, "new/dir/a.c:2:") && strstr(r, "int y=3;"), "grep: %s", r); free(r);
     r = call(t, "grep", "{\"pattern\": \"HELLO\", \"ignore_case\": true, \"include\": \"*.txt\"}", &e); CHECK(!e && strstr(r, "notes.txt:1:"), "grep icase: %s", r); free(r);
     r = call(t, "grep", "{\"pattern\": \"top secret\"}", &e); CHECK(!e && !strcmp(r, "No matches."), "grep stays inside: %s", r); free(r);
     r = call(t, "grep", "{\"pattern\": \"(\"}", &e); CHECK(e && strstr(r, "regular expression"), "grep bad regex: %s", r); free(r);

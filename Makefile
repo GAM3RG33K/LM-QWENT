@@ -124,6 +124,9 @@ $(BUILD)/test-chat: tests/chat.c src/chat.c src/chat.h src/tokenizer.c src/gguf.
 test-chat: $(BUILD)/test-chat
 	$(BUILD)/test-chat $(firstword $(wildcard $(MODEL_DIR)/UD-IQ1_S/*.gguf)) tests/fixtures/chat_cases.txt
 
+# defined before the rules that list it: prerequisites are expanded when a rule is read
+TOOLS_SRC := src/tools.c src/tools_net.m src/http.m src/mcp.c src/tools_config.c src/json.c
+
 $(BUILD)/lmq: src/main.c src/agent.c src/vision.c src/image.m $(MODEL_SRC) $(TOOLS_SRC) src/chat.c src/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc src/main.c src/agent.c src/vision.c src/image.m src/chat.c $(MODEL_SRC) $(filter-out src/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
@@ -155,7 +158,6 @@ $(BUILD)/test-mtp: tests/mtp.c src/chat.c $(MODEL_SRC) src/model.h | $(BUILD)
 $(BUILD)/test-json: tests/json.c src/json.c src/json.h tests/fixtures/json_cases.txt | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc tests/json.c src/json.c -lm -o $@
 
-TOOLS_SRC := src/tools.c src/tools_net.m src/http.m src/mcp.c src/tools_config.c src/json.c
 $(BUILD)/test-tools: tests/tools.c $(TOOLS_SRC) src/tools.h src/http.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE -Isrc tests/tools.c $(TOOLS_SRC) -framework Foundation -lm -o $@
 
