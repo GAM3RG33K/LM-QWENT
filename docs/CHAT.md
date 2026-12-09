@@ -24,7 +24,7 @@ Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when 
 
 ## Tools in chat
 
-`-i --tools` (or menu item 9) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. `--max-rounds N` limits tool rounds per message.
+`-i --tools` (or menu item 9) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. There is no limit on tool rounds per message (`--max-rounds N` sets one if you want it); Ctrl-C while the model is writing stops the reply and skips its tool calls.
 
 ## Snapshots of the system prompt and tools
 

@@ -448,7 +448,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
     const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL;
-    static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -595,7 +595,7 @@ int main(int argc, char **argv) {
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; opts.enable_thinking = think;
     opts.tools = (const char *const *)schemas; opts.n_tools = ns;
-    lmq_agent agent = { ts, approve_tool, &perm, show_tool, NULL, schemas, ns, 0 };
+    lmq_agent agent = { ts, approve_tool, &perm, show_tool, NULL, schemas, ns, 1000000 };      /* no practical cap on calls per reply */
     const lmq_tokenizer *tok = lmq_model_tokenizer(m);
     const uint32_t window = lmq_model_window(m), full = lmq_model_layers(m), V = lmq_model_vocab(m);
     int32_t *ids = malloc(window * sizeof *ids), *fed = malloc(window * sizeof *fed); size_t nfed = 0;
@@ -709,7 +709,8 @@ int main(int argc, char **argv) {
         if (tui) tui_stats(nfed, window, gen / (now() - tg), (double)phys_footprint() / 1e9);
         if (exit_code) break;
         bool asst_added = false; int tk = 0;
-        if (use_tools) {                            /* run the reply's tool calls (the assistant message and the results join the conversation) */
+        if (use_tools && stopped) { if (tui_active()) tui_note(0, "stopped: the tool calls of this reply were not run"); }      /* Ctrl-C ends the tool loop too */
+        if (use_tools && !stopped) {                /* run the reply's tool calls (the assistant message and the results join the conversation) */
             char perr[300] = "";
             tk = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr); asst_added = true;
             if (tk < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); kept as text\n", perr); if (!interactive) break; }
@@ -722,7 +723,7 @@ int main(int argc, char **argv) {
                     pending_n = tn > 0 ? (size_t)tn : 0;
                     continue;
                 }
-                fprintf(stderr, "tools: reached the limit of %d rounds for this message\n", max_rounds); tool_rounds = 0; no_inplace = true;
+                if (tui_active()) tui_note(1, "reached the limit of %d tool rounds for this message (--max-rounds)", max_rounds); else fprintf(stderr, "tools: reached the limit of %d rounds for this message\n", max_rounds); tool_rounds = 0; no_inplace = true;
             }
         }
         if (interactive) {
