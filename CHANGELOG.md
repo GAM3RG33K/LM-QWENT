@@ -4,6 +4,9 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+### lmq-modelfile
+- `lmq chat` and `lmq serve` ask once for the model folder and defaults, save them in an lmq-modelfile and need no arguments afterwards. `lmq setup` re-asks, `--modelfile FILE` selects a file, flags override the file. `lmq launch` reads the model folder and port from it.
+
 ### Downloader
 - `scripts/download_tui.py --uncensored` fetches the OpenUncensored `IQ1_M` fine-tune (pinned revision, size and SHA-256, resumable) into `MODEL_DIR/uncensored`.
 

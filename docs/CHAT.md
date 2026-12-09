@@ -38,6 +38,16 @@ With a system prompt or tools, the state after that block (everything before the
 
 After the setup menu, a live feed shows memory (available and swap in use, with a warning when the machine is already swapping) and the load stage with a bar and elapsed time: reading the model files, compiling the GPU kernels, loading the tokenizer, loading the layers (n/40), reserving the expert cache, preparing the GPU buffers. When the model is ready the screen is cleared and replaced by the chat screen: a header with the model, context, KV precision and your settings, then the prompt. A 200 s load was observed once with 3 GB of swap in use (a normal load is 2 to 5 s), so the swap warning matters: close other apps first.
 
+## The lmq-modelfile
+
+The first `lmq chat` or `lmq serve` asks a few questions (model folder, context window, KV bits, memory budget, thinking, effort, temperature, reply length, tools, permissions, vision file, system prompt; the server asks for address and port) and saves the answers as a plain text file of `key value` lines. Lookup order: `--modelfile FILE`, `./lmq-modelfile`, `~/.config/lmq/lmq-modelfile`. With a file present, `lmq chat` opens an interactive chat and `lmq serve` starts the server with no further arguments.
+
+- `lmq setup` asks the questions again (`--setup` does the same before a chat or serve).
+- `--modelfile FILE` uses another file; if it does not exist yet and you are at a terminal, the questions are asked and saved there.
+- `--no-modelfile` ignores any file; `--menu` shows the older per-run settings menu.
+- Command-line flags (`--context`, `--temp`, `--effort`, `--port`, ...) override the file. A MODEL_DIR on the command line overrides `model_dir`.
+- Keys: `model_dir context kv_bits ram_gb thinking effort temperature top_k top_p max_tokens tools permissions vision system host port`.
+
 ## Defaults
 
 For `lmq chat`: thinking on, effort low, temperature 0.70, max reply 32768 tokens, context window 131072, memory budget default (about 46% of RAM), vision off, a short default system prompt (LM-Quant Chat, powered by the checkpoint's model name from its metadata, an assistant that is also a careful coding agent, about 150 tokens; `--system none` or `/system none` removes it, `--system TEXT` replaces it), KV cache 8-bit. Tools are on by default in interactive mode (`-i`; each call asks first; `--no-tools` turns them off) and off in one-shot mode (`--tools` turns them on). Every default can be changed in the setup menu or by flag (`--effort default|xhigh|high|low|off`, `--no-think`, `--max-tokens`, `--context`, `--kv-bits 16`, `--no-tools`). Open item: the 130K-token needle test has only been run with 16-bit KV; run it with the 8-bit default before relying on long-range recall.

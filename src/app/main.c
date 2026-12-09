@@ -36,6 +36,7 @@
 #include "snapshots.h"
 #include "serve.h"
 #include "launch.h"
+#include "modelfile.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -128,7 +129,11 @@ static const char *answer_of(const char *reply) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: lmq info MODEL_DIR\n"
+    fprintf(stderr, "usage: lmq setup                                   (asks for the model folder and defaults once, saves an lmq-modelfile)\n"
+                    "       lmq chat [MODEL_DIR] [PROMPT] ...             (without arguments: an interactive chat from the lmq-modelfile)\n"
+                    "       lmq serve [MODEL_DIR] ...                     (OpenAI/Anthropic/Responses server from the lmq-modelfile)\n"
+                    "       common: --modelfile FILE  --setup  --no-modelfile\n"
+                    "       lmq info MODEL_DIR\n"
                     "       lmq launch pi|opencode|claude|codex [--model DIR] [--port N] [-- CLIENT ARGS]   (starts lmq serve and runs the agent against it; lmq launch --list)\n"
                     "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
@@ -372,19 +377,68 @@ static void memory_preflight(void) {
     if (swap_gb > 2.0) fprintf(stderr, "  warning: the system is already swapping heavily; loading can take minutes. Closing other apps first helps.\n");
 }
 
+/* sets the engine memory budget in GB; false when the value is outside 2 GB .. 75% of memory / Metal's working set */
+static bool set_ram_gb(double gb) {
+    (void)lmq_mtl_available();
+    const uint64_t cap = (uint64_t)(gb * 1e9), mem75 = lmq_budget_cap_from_fraction(0.5) / 2 * 3, rec = lmq_mtl_recommended_bytes();
+    if (cap < 2000000000ull || (mem75 && cap > mem75) || (rec && cap > rec)) return false;
+    lmq_budget_set_cap(cap); return true;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "launch")) return lmq_launch(argc, argv);
-    if (argc < 3) { usage(); return 2; }
-    const char *cmd = argv[1], *dir = argv[2];
+    if (argc < 2) { usage(); return 2; }
+    const char *cmd = argv[1];
+    const bool is_serve = !strcmp(cmd, "serve"), is_chat = !strcmp(cmd, "chat"), is_setup = !strcmp(cmd, "setup");
+    if (!is_serve && !is_chat && !is_setup && strcmp(cmd, "info")) { usage(); return 2; }
+    /* MODEL_DIR is optional now: the lmq-modelfile remembers it. A first argument counts as the folder only when it is one. */
+    int opt0 = 2; const char *dir = NULL;
+    if (argc >= 3 && argv[2][0] != '-') {
+        struct stat dst;
+        if (!stat(argv[2], &dst) && S_ISDIR(dst.st_mode)) { dir = argv[2]; opt0 = 3; }
+        else if (argv[2][0] == '/' || argv[2][0] == '~' || argv[2][0] == '.') { fprintf(stderr, "%s is not a folder\n", argv[2]); return 2; }
+        else if (!is_chat) { usage(); return 2; }
+    }
+    lmq_modelfile mf; lmq_modelfile_defaults(&mf); bool have_mf = false, menu_flag = false;
+    {
+        const char *mf_arg = NULL; bool setup = is_setup, no_mf = false;
+        for (int i = opt0; i < argc; i++) {
+            if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
+            else if (!strcmp(argv[i], "--setup")) setup = true;
+            else if (!strcmp(argv[i], "--no-modelfile")) no_mf = true;
+            else if (!strcmp(argv[i], "--menu")) menu_flag = true;
+        }
+        if (!no_mf) {
+            char mfpath[1100], merr[300]; bool exists = false;
+            lmq_modelfile_find(mf_arg, mfpath, sizeof mfpath, &exists);
+            if (exists) { if (!lmq_modelfile_load(mfpath, &mf, merr, sizeof merr)) { fprintf(stderr, "%s\n", merr); return 1; } have_mf = true; }
+            if ((setup || !exists) && (is_chat || is_serve || is_setup)) {
+                const bool tty = isatty(0) && isatty(2);
+                if (tty) {
+                    if (dir && !exists) snprintf(mf.model_dir, sizeof mf.model_dir, "%s", dir);
+                    if (!lmq_modelfile_form(&mf, mfpath, is_serve)) return 1;
+                    if (!lmq_modelfile_save(mfpath, &mf, merr, sizeof merr)) { fprintf(stderr, "%s\n", merr); return 1; }
+                    fprintf(stderr, "  saved %s; next time just run `lmq %s`.\n\n", mfpath, is_serve ? "serve" : "chat"); have_mf = true;
+                } else if (is_setup) { fprintf(stderr, "lmq setup needs a terminal\n"); return 2; }
+            }
+        }
+        if (is_setup) return 0;
+    }
+    if (!dir && have_mf && mf.model_dir[0]) dir = mf.model_dir;
+    if (!dir) { fprintf(stderr, "no model folder: run `lmq setup` once in a terminal, or pass MODEL_DIR (lmq %s MODEL_DIR)\n", cmd); return 2; }
     char *paths[8]; size_t np = find_shards(dir, paths, 8);
     if (np == 0) { fprintf(stderr, "no .gguf shards found in %s\n", dir); return 1; }
     char msg[512];
     double t0 = now();
     bool exact = false, cpu_only = false;
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
-    const bool is_serve = !strcmp(cmd, "serve");
-    if (!strcmp(cmd, "chat") || is_serve) lmq_attn_set_kv_q8(true);          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
-    for (int i = 3; i < argc; i++) {
+    if (is_chat || is_serve) lmq_attn_set_kv_q8(true);
+    if ((is_chat || is_serve) && have_mf) {
+        if (mf.context) mopt.max_context = mf.context;
+        lmq_attn_set_kv_q8(mf.kv_bits != 16);
+        if (mf.ram_gb > 0 && !set_ram_gb(mf.ram_gb)) fprintf(stderr, "modelfile: ram_gb %g is outside the allowed range; using the default budget\n", mf.ram_gb);
+    }          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
+    for (int i = opt0; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--ram-fraction") && i + 1 < argc) { uint64_t cap = lmq_budget_cap_from_fraction(strtod(argv[i + 1], NULL)); if (!cap) { fprintf(stderr, "--ram-fraction must be between 0.45 and 0.5\n"); return 2; } lmq_budget_set_cap(cap); }
         if (!strcmp(argv[i], "--os-cache") && i + 1 < argc) lmq_model_set_os_cache(strcmp(argv[i + 1], "off") != 0);
@@ -405,8 +459,7 @@ int main(int argc, char **argv) {
     }
     if ((!strcmp(cmd, "chat") || is_serve) && !mopt.max_context) mopt.max_context = 131072;
     menu_t mt; memset(&mt, 0, sizeof mt);
-    { int is_i = 0, no_menu = 0; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) is_i = 1; if (!strcmp(argv[i], "--no-menu")) no_menu = 1; }
-      if (!strcmp(cmd, "chat") && is_i && !no_menu && isatty(0)) startup_menu(&mopt, &mt); }
+    if (is_chat && menu_flag && isatty(0)) startup_menu(&mopt, &mt);      /* the old per-run menu, on request (--menu); the modelfile form replaces it by default */
     lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
     if (!cpu_only && !mopt.kv_ssd_dir && !exact && !mopt.ggml_compat && !mopt.use_mtp) mopt.use_gpu = true;      /* Metal is the default engine; --cpu, --kv-dir, --mtp and --exact-dot use the CPU path */
     load_ui lui = { now() };
@@ -426,7 +479,11 @@ int main(int argc, char **argv) {
     }
     if (is_serve) {
         lmq_serve_config sc = { "127.0.0.1", 8080, NULL, { 0.7f, 20, 0.95f }, 32768, 1, "low", true, true, NULL };
-        for (int i = 3; i < argc; i++) {
+        if (have_mf) {
+            sc.host = mf.host; sc.port = mf.port; sc.sampler = (lmq_sampler){ mf.temp, mf.top_k, mf.top_p }; sc.max_tokens = mf.max_tokens; sc.think = mf.think;
+            sc.effort = strcmp(mf.effort, "default") && strcmp(mf.effort, "off") ? mf.effort : "low";
+        }
+        for (int i = opt0; i < argc; i++) {
             if (!strcmp(argv[i], "--host") && i + 1 < argc) sc.host = argv[++i];
             else if (!strcmp(argv[i], "--port") && i + 1 < argc) sc.port = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--api-key") && i + 1 < argc) sc.api_key = argv[++i];
@@ -437,6 +494,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) sc.max_tokens = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--effort") && i + 1 < argc) sc.effort = argv[++i];
             else if (!strcmp(argv[i], "--no-think")) sc.think = 0;
+            else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) i++;
+            else if (!strcmp(argv[i], "--setup") || !strcmp(argv[i], "--no-modelfile") || !strcmp(argv[i], "--menu")) { }
             else if (!strcmp(argv[i], "--no-snap")) sc.snapshots = false;
             else if (!strcmp(argv[i], "--no-checkpoint")) sc.checkpoints = false;
             else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) sc.snap_dir = argv[++i];
@@ -451,7 +510,15 @@ int main(int argc, char **argv) {
     const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL;
     static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;
     const char *resume_arg = NULL; int continue_last = 0, no_save = 0; static char sid[64] = "";      /* saved-session id of this chat */      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; lmq_sampler sm = { 0, 40, 0.95f };
-    for (int i = 3; i < argc; i++) {
+    if (have_mf) {                          /* the modelfile supplies the defaults; command-line flags below override them */
+        if (!mf.system[0]) system = k_default_system; else if (!strcmp(mf.system, "none")) system = NULL; else system = mf.system;
+        effort = strcmp(mf.effort, "default") ? mf.effort : NULL;
+        max_tokens = mf.max_tokens; sm.temp = mf.temp; sm.top_k = mf.top_k; sm.top_p = mf.top_p; no_think = !mf.think;
+        if (!mf.tools) no_tools_flag = 1;
+        { const int pp = perm_parse(mf.permissions); if (pp) perm = pp; }
+        if (mf.mmproj[0]) mmproj = mf.mmproj;
+    }
+    for (int i = opt0; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) sm.temp = (float)atof(argv[++i]);
@@ -462,7 +529,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
         else if (!strcmp(argv[i], "--interactive") || !strcmp(argv[i], "-i")) interactive = 1;
-        else if (!strcmp(argv[i], "--no-menu")) { /* read before the model loads */ }
+        else if (!strcmp(argv[i], "--no-menu") || !strcmp(argv[i], "--menu") || !strcmp(argv[i], "--setup") || !strcmp(argv[i], "--no-modelfile")) { /* read before the model loads */ }
+        else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) i++;
         else if (!strcmp(argv[i], "--no-tui")) no_tui = 1;
         else if (!strcmp(argv[i], "--no-snap")) snap_on = 0;
         else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) snap_dir = argv[++i];
@@ -491,6 +559,7 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }
+    if (!prompt && !interactive && isatty(0)) interactive = 1;      /* `lmq chat` alone is an interactive chat */
     static char cwd_buf[PATH_MAX]; if (!workspace) workspace = getcwd(cwd_buf, sizeof cwd_buf);
     { char where[1200] = ""; size_t k = 0; for (int i = 0; i < n_allow && k < sizeof where - 4; i++) k += (size_t)snprintf(where + k, sizeof where - k, "%s%s", i ? ", " : "", allow_dirs[i]);
       build_default_system(lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, workspace, where); }

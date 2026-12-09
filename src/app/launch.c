@@ -17,6 +17,7 @@
 #include <limits.h>
 
 #include "json.h"
+#include "modelfile.h"
 
 #define MODEL_ID "Qwen4-35B-A3B"
 #define OPENCODE_ID "qwen4"
@@ -72,16 +73,17 @@ static bool on_path(const char *prog) {
 
 static char *home_path(const char *rel) { const char *h = getenv("HOME"); if (!h) return NULL; size_t n = strlen(h) + strlen(rel) + 2; char *r = malloc(n); snprintf(r, n, "%s/%s", h, rel); return r; }
 
-/* ---- model folder memory: the first launch with --model remembers it ---- */
-static char *remembered_model(void) {
-    char *p = home_path(".config/lmq/model_dir"); if (!p) return NULL;
-    char *s = read_file(p); free(p);
-    if (s) { char *nl = strchr(s, '\n'); if (nl) *nl = 0; if (!s[0]) { free(s); return NULL; } }
-    return s;
+/* ---- model folder and port: taken from the lmq-modelfile ---- */
+static bool load_modelfile(const char *explicit_path, lmq_modelfile *mf, char *path, size_t cap) {
+    bool exists = false; char err[200];
+    lmq_modelfile_defaults(mf); lmq_modelfile_find(explicit_path, path, cap, &exists);
+    return exists && lmq_modelfile_load(path, mf, err, sizeof err);
 }
-static void remember_model(const char *dir) {
-    char *d = home_path(".config/lmq"); char *p = home_path(".config/lmq/model_dir"); if (!d || !p) { free(d); free(p); return; }
-    mkdirs(d); char buf[PATH_MAX + 2]; const int k = snprintf(buf, sizeof buf, "%s\n", dir); write_file(p, buf, (size_t)k); free(d); free(p);
+/* the first launch with --model remembers the folder in the modelfile (only when none exists yet) */
+static void remember_model(const char *explicit_path, const char *dir) {
+    lmq_modelfile mf; char path[1100], err[200];
+    if (load_modelfile(explicit_path, &mf, path, sizeof path)) return;
+    snprintf(mf.model_dir, sizeof mf.model_dir, "%s", dir); lmq_modelfile_save(path, &mf, err, sizeof err);
 }
 
 /* ---- client set-up ---- */
@@ -147,24 +149,26 @@ static bool setup_codex_catalog(int port, char *path, size_t cap, char *err, siz
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: lmq launch CLIENT [--model DIR] [--port N] [--serve-arg ARG]... [-- CLIENT ARGS...]\n"
+    fprintf(stderr, "usage: lmq launch CLIENT [--model DIR] [--port N] [--modelfile FILE] [--serve-arg ARG]... [-- CLIENT ARGS...]\n"
                     "       lmq launch --list\n"
                     "CLIENT is pi, opencode, claude or codex. --model DIR is the folder with the GGUF shards (remembered after the first use; LMQ_MODEL_DIR also works).\n"
                     "--serve-arg passes one option on to `lmq serve` (repeat for a value, e.g. --serve-arg --context --serve-arg 65536).\n");
 }
 
 int lmq_launch(int argc, char **argv) {
-    const char *client = NULL, *model_dir = getenv("LMQ_MODEL_DIR"); int port = 8080; bool list = false;
+    const char *client = NULL, *model_dir = getenv("LMQ_MODEL_DIR"), *mf_arg = NULL; int port = 8080; bool list = false, port_given = false;
     const char *serve_args[32]; int nsa = 0; int cargc = 0; char **cargv = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--")) { cargv = argv + i + 1; cargc = argc - i - 1; break; }
         else if (!strcmp(argv[i], "--list")) list = true;
         else if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); port_given = true; }
+        else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
         else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
         else if (argv[i][0] != '-' && !client) client = argv[i];
         else { usage(); return 2; }
     }
+    { lmq_modelfile mf; char mp[1100]; if (!port_given && load_modelfile(mf_arg, &mf, mp, sizeof mp)) port = mf.port; }
     if (list) {
         printf("server on port %d: %s\n", port, server_up(port) ? "running" : "not running");
         for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) printf("  %-9s %s%s%s\n", CLIENTS[i].name, on_path(CLIENTS[i].bin) ? "installed" : "not installed", CLIENTS[i].needs ? "; " : "", CLIENTS[i].needs ? CLIENTS[i].needs : "");
@@ -182,12 +186,13 @@ int lmq_launch(int argc, char **argv) {
     pid_t server = 0;
     if (server_up(port)) fprintf(stderr, "launch: using the server already running on port %d\n", port);
     else {
-        char *remembered = model_dir ? NULL : remembered_model(); if (!model_dir) model_dir = remembered;
-        if (!model_dir) { fprintf(stderr, "launch: pass --model DIR (the folder with the GGUF shards) once; it is remembered afterwards\n"); return 2; }
+        char *remembered = NULL; if (!model_dir) { lmq_modelfile mf; char mp[1100]; if (load_modelfile(mf_arg, &mf, mp, sizeof mp) && mf.model_dir[0]) { remembered = strdup(mf.model_dir); model_dir = remembered; } }
+        if (!model_dir) { fprintf(stderr, "launch: no model folder known: run `lmq setup` once, or pass --model DIR\n"); return 2; }
         char self[PATH_MAX]; uint32_t sz = sizeof self; if (_NSGetExecutablePath(self, &sz)) { fprintf(stderr, "launch: cannot find my own path\n"); return 1; }
         char *logp = home_path(".cache/lmq/serve.log"), *logd = home_path(".cache/lmq"); if (logd) mkdirs(logd);
         char pstr[16]; snprintf(pstr, sizeof pstr, "%d", port);
-        char *args[48]; int n = 0; args[n++] = self; args[n++] = "serve"; args[n++] = (char *)model_dir; args[n++] = "--port"; args[n++] = pstr;
+        char *args[52]; int n = 0; args[n++] = self; args[n++] = "serve"; args[n++] = (char *)model_dir; args[n++] = "--port"; args[n++] = pstr;
+        if (mf_arg) { args[n++] = "--modelfile"; args[n++] = (char *)mf_arg; }
         for (int i = 0; i < nsa; i++) args[n++] = (char *)serve_args[i];
         args[n] = NULL;
         server = fork();
@@ -206,7 +211,7 @@ int lmq_launch(int argc, char **argv) {
         }
         free(logp); free(logd);
         if (!up) { fprintf(stderr, "launch: the server did not come up in 180 s\n"); kill(server, SIGINT); waitpid(server, NULL, 0); free(remembered); return 1; }
-        if (!remembered || strcmp(remembered, model_dir)) remember_model(model_dir);
+        if (!remembered) remember_model(mf_arg, model_dir);
         fprintf(stderr, "launch: server ready in %.0f s\n", now() - t0); free(remembered);
     }
 

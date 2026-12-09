@@ -50,14 +50,16 @@ You need an Apple silicon Mac, macOS with the Xcode command-line tools, and the 
 ```sh
 python3 scripts/download_tui.py ~/models/qwen4     # optional: fetches the pinned shards and the vision projector, checks hashes
 make build/lmq && make test
-./build/lmq chat ~/models/qwen4 -i        # interactive chat with tools
+./build/lmq chat                          # first run asks a few questions and saves them; interactive chat with tools
 ```
+
+The first `lmq chat` or `lmq serve` asks for the model folder and your defaults (context, memory budget, thinking, temperature, tools, permissions) and saves them in an **lmq-modelfile** (`~/.config/lmq/lmq-modelfile`). After that, `lmq chat` and `lmq serve` need no arguments. Edit the file by hand, run `lmq setup` to answer the questions again, or use `--modelfile my-file` for a different one (a `./lmq-modelfile` in the current folder is picked up automatically). Command-line flags always override the file.
 
 To use an uncensored fine-tune instead (OpenUncensored `IQ1_M`, 21.8 GB, Apache-2.0, same architecture and size class), add `--uncensored` to the download command and point the chat at its folder:
 
 ```sh
 python3 scripts/download_tui.py --uncensored ~/models/qwen4
-./build/lmq chat ~/models/qwen4/uncensored -i
+./build/lmq chat --modelfile uncensored-modelfile     # a modelfile whose model_dir is ~/models/qwen4/uncensored
 ```
 
 It is a community model that this project has not evaluated. Its tensor names and types match what the engine supports, but loading it on the engine has not been run yet.
@@ -69,7 +71,7 @@ The chat opens with a setup menu: thinking, effort, context window, memory budge
 One-shot use:
 
 ```sh
-./build/lmq chat ~/models/qwen4 "Explain the difference between a mutex and a semaphore."
+./build/lmq chat "Explain the difference between a mutex and a semaphore."
 ```
 
 ## Use it with your agent
