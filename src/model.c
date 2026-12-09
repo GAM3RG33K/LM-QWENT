@@ -317,7 +317,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
             lmq_attn *a = &L->attn;
             uint32_t kp = c->compress_ratio[il];
             *a = (lmq_attn){ E, c->n_head, c->n_head_kv, c->key_len, c->rope_dims, c->rope_base, c->rms_eps, {0}, {0}, {0}, {0}, NULL, NULL,
-                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL, m->compat, { c->rope_sections[0], c->rope_sections[1], c->rope_sections[2] } };
+                             kp, kp ? c->idx_top_k / kp : 0, c->idx_heads, c->idx_key_len, {0}, {0}, NULL, NULL, m->compat || m->gpu, { c->rope_sections[0], c->rope_sections[1], c->rope_sections[2] } };
             if (kp) { WT("indexer.q_proj.weight", a->idx_q); WT("indexer.k_proj.weight", a->idx_k); VEC("indexer.q_norm.weight", c->idx_key_len, a->idx_q_norm); VEC("indexer.k_norm.weight", c->idx_key_len, a->idx_k_norm); }
             WT("attn_q.weight", a->wq); WT("attn_k.weight", a->wk); WT("attn_v.weight", a->wv); WT("attn_output.weight", a->wo);
             VEC("attn_q_norm.weight", c->key_len, a->q_norm); VEC("attn_k_norm.weight", c->key_len, a->k_norm);
