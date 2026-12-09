@@ -155,7 +155,7 @@ static void read_text(const char *prompt, char *out, size_t cap) {
 
 /* Text menu shown before the model loads (the settings that decide what is loaded and reserved). Enter on an empty line starts. */
 static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
-    int think = 1; char effort[16] = "default"; float temp = 0.7f; int maxt = 256; uint32_t ctx = mopt->max_context ? mopt->max_context : 8192; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 0;
+    int think = 1; char effort[16] = "low"; float temp = 0.7f; int maxt = 32768; uint32_t ctx = mopt->max_context ? mopt->max_context : 131072; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 1;
     for (;;) {
         fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
@@ -351,6 +351,7 @@ int main(int argc, char **argv) {
     double t0 = now();
     bool exact = false, cpu_only = false;
     lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
+    if (!strcmp(cmd, "chat")) lmq_attn_set_kv_q8(true);          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--ram-fraction") && i + 1 < argc) { uint64_t cap = lmq_budget_cap_from_fraction(strtod(argv[i + 1], NULL)); if (!cap) { fprintf(stderr, "--ram-fraction must be between 0.45 and 0.5\n"); return 2; } lmq_budget_set_cap(cap); }
@@ -370,6 +371,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
         if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
+    if (!strcmp(cmd, "chat") && !mopt.max_context) mopt.max_context = 131072;
     menu_t mt; memset(&mt, 0, sizeof mt);
     { int is_i = 0, no_menu = 0; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive")) is_i = 1; if (!strcmp(argv[i], "--no-menu")) no_menu = 1; }
       if (!strcmp(cmd, "chat") && is_i && !no_menu && isatty(0)) startup_menu(&mopt, &mt); }
@@ -392,7 +394,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -400,15 +402,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) sm.top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) sm.top_p = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) rng_state ^= strtoull(argv[++i], NULL, 10) * 0x9E3779B97F4A7C15ull;
-        else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
+        else if (!strcmp(argv[i], "--effort") && i + 1 < argc) { effort = argv[++i]; if (!strcmp(effort, "default")) effort = NULL; }
         else if (!strcmp(argv[i], "--no-think")) no_think = 1;
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
         else if (!strcmp(argv[i], "--interactive") || !strcmp(argv[i], "-i")) interactive = 1;
         else if (!strcmp(argv[i], "--no-menu")) { /* read before the model loads */ }
         else if (!strcmp(argv[i], "--no-snap")) snap_on = 0;
         else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) snap_dir = argv[++i];
-        else if (!strcmp(argv[i], "--tools")) use_tools = 1;
-        else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
+        else if (!strcmp(argv[i], "--tools")) { use_tools = 1; tools_flag = 1; }
+        else if (!strcmp(argv[i], "--no-tools")) no_tools_flag = 1;
+        else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; tools_flag = 1; }
         else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
         else if (!strcmp(argv[i], "--max-rounds") && i + 1 < argc) max_rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj = argv[++i];
@@ -424,8 +427,9 @@ int main(int argc, char **argv) {
     }
     static char first_line[65536];
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
+    if (interactive && !tools_flag && !no_tools_flag) use_tools = 1;      /* chat default: the built-in tools on (each call asks first) */
     if (mt.set) {                                   /* what the setup menu chose */
-        if (mt.set & 64) use_tools = mt.tools; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
+        if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
     }
     if (mt.set && isatty(2) && isatty(0)) {          /* the setup screen and the loading feed give way to the chat screen */
         fprintf(stderr, "\033[2J\033[H");
