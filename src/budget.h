@@ -14,6 +14,12 @@ typedef struct {
     uint64_t high_water_bytes;
 } lmq_budget;
 
+/* Capacity used by later lmq_budget_init calls (default LMQ_ENGINE_BYTE_CAP). Fraction of physical memory form: see lmq_budget_cap_from_fraction. */
+void lmq_budget_set_cap(uint64_t bytes);
+uint64_t lmq_budget_cap(void);
+/* fraction (0.25..0.5) of the machine's physical memory in bytes, or 0 when out of range or memory unknown */
+uint64_t lmq_budget_cap_from_fraction(double fraction);
+
 /* Initializes a ledger; headroom must not exceed the fixed engine cap. */
 bool lmq_budget_init(lmq_budget *budget, uint64_t headroom_bytes);
 

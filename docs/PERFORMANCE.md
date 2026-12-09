@@ -92,3 +92,15 @@ Every phase ends with the regression gates: `make test`, `build/lmq-longctx` (RA
 **Phase 3: overlap and tuning.** CPU threads handle expert reads, sampling and tokenization while the GPU computes; per-chip threadgroup tables; calibration at startup chooses CPU or GPU per operation.
 
 Not planned: MTP speculation (a two-token verify costs about twice a single step here because dense and expert work is compute-bound; the head is 3 ms), Apple Neural Engine (no path for these quantization formats), MLX as a dependency.
+
+### Memory budget sweep (2026-12-09, M2 Pro 16 GB, UD-IQ1_S, Metal engine, 300-token greedy decode, `--expert-cache-mb`)
+
+| Expert cache | Footprint (peak) | Expert hits | SSD read | Decode |
+|---|---|---|---|---|
+| 1.0 GB | 3.1 GB | 83.5% | 20.1 GB | 13.9 tok/s |
+| 1.5 GB | 3.6 GB | 90.4% | 12.4 GB | 18.2 tok/s |
+| 2.0 GB | 4.1 GB | 93.7% | 8.4 GB | 21.4 tok/s |
+| 3.0 GB | 5.2 GB | 96.8% | 4.5 GB | 25.1 tok/s |
+| about 5 GB (default) | 7.0 GB | 97.2% | 3.9 GB | 24.6 to 25.6 tok/s |
+
+The engine cap is now set at run time: `--ram-fraction 0.25..0.5` of physical memory (default stays 8 GB). A 25% budget (4 GB on a 16 GB machine) fits a 1.0 to 1.5 GB cache and decodes at 14 to 18 tok/s; 50% reaches the plateau. Speed is limited by SSD misses below about 3 GB, so cache efficiency (frequency-aware eviction, early prefetch of the next layer's experts) is the lever for small budgets.

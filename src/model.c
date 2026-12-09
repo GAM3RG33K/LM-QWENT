@@ -367,10 +367,10 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         fixed += (m->gpu ? 256ull : 64ull) << 20; /* scratch buffers (GPU prefill blocks included), converted vectors and allocator slack */
         if (!lmq_budget_reserve(&m->ledger, fixed)) {
             if (msg && msg_size) snprintf(msg, msg_size, "capacity error: working weights %.2f GB + tokenizer + one session %.2f GB exceed the %.2f GB usable under the engine cap (headroom %.2f GB)",
-                (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(LMQ_ENGINE_BYTE_CAP - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
+                (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(m->ledger.capacity_bytes - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
             goto fail;
         }
-        uint64_t avail = (LMQ_ENGINE_BYTE_CAP - o.headroom_bytes) - m->ledger.reserved_bytes;
+        uint64_t avail = (m->ledger.capacity_bytes - o.headroom_bytes) - m->ledger.reserved_bytes;
         uint64_t want = o.expert_cache_bytes ? o.expert_cache_bytes : avail;
         if (want > expert_total) want = expert_total;
         if (want > avail) FAIL("capacity error: expert cache of %.2f GB does not fit (%.2f GB left)", (double)want / 1e9, (double)avail / 1e9);
