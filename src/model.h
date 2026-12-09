@@ -12,6 +12,8 @@ typedef struct lmq_session lmq_session;
 
 /* Expert reads through the OS page cache (default on): reclaimable memory outside the engine ledger that acts as a second cache level. Call before opening a model. */
 void lmq_model_set_os_cache(bool on);
+/* Progress of lmq_model_open_ex: stage text and done/total counts (total 0 when unknown). Set before opening; NULL turns it off. */
+void lmq_model_set_progress(void (*cb)(void *ctx, const char *stage, uint64_t done, uint64_t total), void *ctx);
 
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 250 MB */

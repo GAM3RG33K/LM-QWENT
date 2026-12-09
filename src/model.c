@@ -32,6 +32,10 @@
 
 typedef struct { const lmq_model *m; uint32_t layer; } expert_ctx;
 
+static void (*g_progress)(void *, const char *, uint64_t, uint64_t); static void *g_progress_ctx;
+void lmq_model_set_progress(void (*cb)(void *, const char *, uint64_t, uint64_t), void *ctx) { g_progress = cb; g_progress_ctx = ctx; }
+#define PROGRESS(stage, done, total) do { if (g_progress) g_progress(g_progress_ctx, (stage), (done), (total)); } while (0)
+
 static bool g_os_cache = true;      /* expert reads go through the OS page cache (second level behind the engine's cache); off: F_NOCACHE */
 void lmq_model_set_os_cache(bool on) { g_os_cache = on; }
 
@@ -241,6 +245,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (!m) return NULL;
     for (size_t i = 0; i < MAXSHARDS; i++) m->fd[i] = m->nfd[i] = -1;
     for (size_t i = 0; i < n_shards; i++) {
+        PROGRESS("reading the model files", i, n_shards);
         const char *err = NULL;
         m->fd[i] = open(paths[i], O_RDONLY);
         if (m->fd[i] < 0) FAIL("cannot open %s", paths[i]);
@@ -261,6 +266,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (opts && opts->kv_ssd_dir) { m->kv_dir = strdup(opts->kv_ssd_dir); m->kvopt.ssd_dir = m->kv_dir; m->kvopt.resident_pages = opts->kv_resident_pages ? opts->kv_resident_pages : 8; }
     lmq_set_ggml_compat(m->compat);
     if (opts && opts->use_gpu) {
+        PROGRESS("compiling the GPU kernels", 0, 0);
         if (!lmq_mtl_available()) FAIL("GPU requested but no Metal device or kernel compile failed");
         if (opts->kv_ssd_dir) FAIL("the GPU path keeps the attention cache in memory: do not combine --gpu with --kv-dir");
         m->gpu = true;
@@ -274,6 +280,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
     { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
       if (!lmq_qwen4_check_tensors(&m->cfg, gs, n_shards, msg, msg_size)) goto fail; }
+    PROGRESS("loading the tokenizer", 0, 0);
     m->tok = lmq_tokenizer_load(m->g[0], m->fd[0], msg, msg_size);
     if (!m->tok) goto fail;
     if (lmq_tokenizer_vocab_size(m->tok) != m->cfg.vocab) FAIL("tokenizer size differs from vocab");
@@ -297,8 +304,10 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->arena = lmq_mtl_alloc(m->arena_cap);
         if (!m->arena) FAIL("cannot allocate %.2f GB of GPU memory for the weights", (double)m->arena_cap / 1e9);
     }
+    PROGRESS("loading the layers", 0, bind_layers);
     for (uint32_t il = 0; il < bind_layers; il++) {
         layer_t *L = &m->layer[il];
+        PROGRESS("loading the layers", il, bind_layers);
         L->recurrent = c->recurrent[il];
         #define N(fmt) (snprintf(nm, sizeof nm, "blk.%u." fmt, il), nm)
         #define WT(fmt, dst) do { if (!wt(m, N(fmt), &(dst))) FAIL("cannot bind %s", nm); } while (0)
@@ -399,6 +408,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
                 (double)hot / 1e9, (double)(fixed - hot) / 1e9, (double)(m->ledger.capacity_bytes - o.headroom_bytes) / 1e9, (double)o.headroom_bytes / 1e9);
             goto fail;
         }
+        PROGRESS("reserving the expert cache", 0, 0);
         uint64_t avail = (m->ledger.capacity_bytes - o.headroom_bytes) - m->ledger.reserved_bytes;
         uint64_t want = o.expert_cache_bytes ? o.expert_cache_bytes : avail;
         if (want > expert_total) want = expert_total;
@@ -407,6 +417,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         if (!m->ecache) FAIL("capacity error: expert cache could not be reserved%s", m->gpu ? " in GPU-visible memory" : "");
     }
     lmq_set_matvec_hook(NULL);
+    PROGRESS("preparing the GPU buffers", 0, 0);
     if (m->gpu) {
         gpu_ctx *g = calloc(1, sizeof *g); m->gx = g;
         if (!g) FAIL("out of memory");

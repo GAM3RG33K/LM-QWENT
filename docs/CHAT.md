@@ -33,3 +33,7 @@ With a system prompt or tools, the state after that block (everything before the
 ## KV cache precision
 
 `--kv-bits 8` (menu item 10) halves the memory of the conversation cache (about 11 KB instead of 22 KB per position), so 256K context fits the default budget. Accuracy check on 2300 tokens against llama.cpp: top-1 10/10, mean KL 0.0045 against 0.0038 with half precision. Default stays 16-bit until the 130K needle test passes with 8-bit.
+
+## Loading screen
+
+After the setup menu, a live feed shows memory (available and swap in use, with a warning when the machine is already swapping) and the load stage with a bar and elapsed time: reading the model files, compiling the GPU kernels, loading the tokenizer, loading the layers (n/40), reserving the expert cache, preparing the GPU buffers. When the model is ready the screen is cleared and replaced by the chat screen: a header with the model, context, KV precision and your settings, then the prompt. A 200 s load was observed once with 3 GB of swap in use (a normal load is 2 to 5 s), so the swap warning matters: close other apps first.

@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <math.h>
 #include <stdio.h>
@@ -322,6 +323,25 @@ static void snap_prune(const char *dir, int keep) {
     for (int i = keep; i < n; i++) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, e[i].name); remove(p); }
 }
 
+
+/* ---- loading feed ---- */
+typedef struct { double t0; } load_ui;
+static void load_progress(void *ctx, const char *stage, uint64_t done, uint64_t total) {
+    const load_ui *u = ctx; char bar[40] = "", cnt[40] = "";
+    if (total) { const int w = 24, f = (int)((double)w * (double)done / (double)total); for (int i = 0; i < w; i++) bar[i] = i < f ? '#' : '.'; bar[w] = 0; snprintf(cnt, sizeof cnt, " %llu/%llu", (unsigned long long)done, (unsigned long long)total); }
+    fprintf(stderr, "\r\033[K  loading: %-30s %s%s  (%.0f s)", stage, bar, cnt, now() - u->t0);
+    fflush(stderr);
+}
+/* memory the machine can give right now; a machine that is already swapping loads slowly (a 200 s load was seen at 3 GB of swap) */
+static void memory_preflight(void) {
+    struct xsw_usage sw; size_t n = sizeof sw; vm_statistics64_data_t vs; mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    double swap_gb = 0, avail_gb = 0;
+    if (sysctlbyname("vm.swapusage", &sw, &n, NULL, 0) == 0) swap_gb = (double)sw.xsu_used / 1e9;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &cnt) == KERN_SUCCESS) avail_gb = (double)(vs.free_count + vs.inactive_count + vs.purgeable_count) * (double)vm_page_size / 1e9;
+    fprintf(stderr, "  memory: %.1f GB available right now, %.1f GB of swap in use\n", avail_gb, swap_gb);
+    if (swap_gb > 2.0) fprintf(stderr, "  warning: the system is already swapping heavily; loading can take minutes. Closing other apps first helps.\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { usage(); return 2; }
     const char *cmd = argv[1], *dir = argv[2];
@@ -355,7 +375,11 @@ int main(int argc, char **argv) {
       if (!strcmp(cmd, "chat") && is_i && !no_menu && isatty(0)) startup_menu(&mopt, &mt); }
     lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
     if (!cpu_only && !mopt.kv_ssd_dir && !exact && !mopt.ggml_compat && !mopt.use_mtp) mopt.use_gpu = true;      /* Metal is the default engine; --cpu, --kv-dir, --mtp and --exact-dot use the CPU path */
+    load_ui lui = { now() };
+    const bool live_ui = !strcmp(cmd, "chat") && isatty(2);
+    if (live_ui) { memory_preflight(); lmq_model_set_progress(load_progress, &lui); }
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
+    lmq_model_set_progress(NULL, NULL); if (live_ui) fprintf(stderr, "\r\033[K");
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
             now() - t0, np, lmq_model_layers(m), lmq_model_vocab(m), lmq_model_window(m), (double)phys_footprint() / 1e6);
@@ -402,6 +426,12 @@ int main(int argc, char **argv) {
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
     if (mt.set) {                                   /* what the setup menu chose */
         if (mt.set & 64) use_tools = mt.tools; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
+    }
+    if (mt.set && isatty(2) && isatty(0)) {          /* the setup screen and the loading feed give way to the chat screen */
+        fprintf(stderr, "\033[2J\033[H");
+        fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
+        fprintf(stderr, "  thinking %s   effort %s   temperature %.2f   max reply %d   tools %s   vision %s   loaded in %.0f s\n", think == 0 ? "off" : "on", effort ? effort : "default", sm.temp, max_tokens, use_tools ? "on" : "off", mmproj ? "on" : "off", now() - lui.t0);
+        fprintf(stderr, "  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n");
     }
     chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state };
     if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
