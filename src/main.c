@@ -141,6 +141,12 @@ static void usage(void) {
 
 /* ---- interactive setup menu and in-chat commands ---- */
 
+/* Chat default system prompt (about 110 tokens): an assistant that is also a careful coding agent. "/system none" or --system none removes it. */
+static const char k_default_system[] =
+    "You are a helpful AI assistant and a coding agent running locally on the user's Mac. Answer directly and concisely. "
+    "For code: write correct, minimal, working code; read files and run tools before changing things; explain what you changed and why in a few lines; say when you are unsure instead of guessing. "
+    "Use tools when they help (calculator for arithmetic, current_time for the date, fetch_url for web pages) and never invent tool results. Ask one short question when a request is ambiguous.";
+
 typedef struct {
     int set;                    /* bit flags of what the menu changed: 1 think, 2 effort, 4 temp, 8 max tokens, 16 mmproj, 32 system, 64 tools */
     int tools;
@@ -161,7 +167,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
                         "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) system prompt     %s\n   9) tools             %s   (built-in tools; each call asks you first)\n  10) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n",
-                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
+                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", !sys[0] ? "default (assistant and coding agent)" : !strcmp(sys, "none") ? "none" : "custom", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
         char v[2048];
@@ -177,7 +183,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
                   if (cap < 2000000000ull || (mem75 && cap > mem75) || (rec && cap > rec)) fprintf(stderr, "  not accepted (2 GB up to 75%% of memory / Metal's working set)\n"); else { ram = gb; lmq_budget_set_cap(cap); } }
                 break;
         case 7: read_text("  path of the vision projector (mmproj .gguf), empty = off: ", mm, sizeof mm); mt->set |= 16; break;
-        case 8: read_text("  system prompt (empty = none): ", sys, sizeof sys); mt->set |= 32; break;
+        case 8: read_text("  system prompt (empty = the default, \"none\" = no system prompt): ", sys, sizeof sys); mt->set |= 32; break;
         case 9: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
         case 10: read_text("  KV cache bits (8 or 16): ", v, sizeof v); if (atoi(v) == 8) lmq_attn_set_kv_q8(true); else if (atoi(v) == 16) lmq_attn_set_kv_q8(false); break;
         default: fprintf(stderr, "  unknown choice\n");
@@ -199,7 +205,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/quit") || !strcmp(cmd, "/exit")) return 1;
     if (!strcmp(cmd, "/help")) { fprintf(stderr,
         "  /think on|off        thinking before the answer (next message)\n  /effort xhigh|high|low|off|default\n  /temp T   /top-k K   /top-p P   /seed S   /max N (reply tokens)\n"
-        "  /system TEXT         new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
+        "  /system TEXT|default|none   new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
         "  /vision PATH|off     image encoder file (loaded only while an image is read)\n  /image PATH          attach an image to your next message\n"
         "  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
     if (!strcmp(cmd, "/think")) { if (!strcmp(arg, "on")) *c->think = 1; else if (!strcmp(arg, "off")) *c->think = 0; else { fprintf(stderr, "  /think on|off\n"); return 0; } fprintf(stderr, "  thinking %s\n", arg); return 0; }
@@ -209,7 +215,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/top-p")) { c->sm->top_p = (float)atof(arg); fprintf(stderr, "  top-p %.2f\n", c->sm->top_p); return 0; }
     if (!strcmp(cmd, "/seed")) { *c->rng ^= strtoull(arg, NULL, 10) * 0x9E3779B97F4A7C15ull; fprintf(stderr, "  seed set\n"); return 0; }
     if (!strcmp(cmd, "/max")) { if (atoi(arg) > 0) *c->max_tokens = atoi(arg); fprintf(stderr, "  max reply tokens %d\n", *c->max_tokens); return 0; }
-    if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = arg[0] ? strdup(arg) : NULL; *c->system = *c->system_own; *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", arg[0] ? "set" : "cleared"); return 0; }
+    if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = NULL; if (!arg[0] || !strcmp(arg, "default")) *c->system = k_default_system; else if (!strcmp(arg, "none")) *c->system = NULL; else { *c->system_own = strdup(arg); *c->system = *c->system_own; } *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", !*c->system ? "removed" : *c->system == k_default_system ? "set to the default" : "set"); return 0; }
     if (!strcmp(cmd, "/reset")) { *c->reset = 1; fprintf(stderr, "  the conversation is cleared at your next message\n"); return 0; }
     if (!strcmp(cmd, "/vision")) { static char mb[512]; if (!strcmp(arg, "off") || !arg[0]) { *c->mmproj = NULL; fprintf(stderr, "  vision off (no image encoder is loaded)\n"); } else { FILE *f = fopen(arg, "rb"); if (!f) { fprintf(stderr, "  cannot open %s\n", arg); return 0; } fclose(f); snprintf(mb, sizeof mb, "%s", arg); *c->mmproj = mb; fprintf(stderr, "  vision on: %s\n", mb); } return 0; }
     if (!strcmp(cmd, "/image")) {
@@ -394,9 +400,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
-        if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
+        if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) sm.temp = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) sm.top_k = atoi(argv[++i]);
@@ -429,7 +435,7 @@ int main(int argc, char **argv) {
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
     if (interactive && !tools_flag && !no_tools_flag) use_tools = 1;      /* chat default: the built-in tools on (each call asks first) */
     if (mt.set) {                                   /* what the setup menu chose */
-        if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; if (mt.system[0]) system = mt.system;
+        if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
     }
     if (mt.set && isatty(2) && isatty(0)) {          /* the setup screen and the loading feed give way to the chat screen */
         fprintf(stderr, "\033[2J\033[H");
