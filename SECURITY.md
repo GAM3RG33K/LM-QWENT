@@ -8,8 +8,8 @@ Only the latest commit on `main` is supported.
 
 LM-QWENT Chat gives a language model tools that act on your machine:
 
-- `read_file`, `list_dir`, `glob` and `grep` read files inside the workspace (the directory you start in, or `--workspace`); paths are resolved and symlinks cannot escape it.
-- `write_file` and `edit_file` change files inside the workspace.
+- `read_file`, `list_dir`, `glob` and `grep` read files inside the workspace (the directory you start in, or `--workspace`) and, by default, anywhere under `/Users`; `--allow-dir` replaces that list and `--workspace-only` restricts the tools to the workspace. Paths are resolved and symlinks cannot escape the allowed folders.
+- `write_file` and `edit_file` change files in the same allowed folders.
 - `run_command` runs a shell (`zsh`) in the workspace with your user's permissions.
 - `web_search` and `fetch_url` reach the network; fetched pages are untrusted text and may try to instruct the model (prompt injection). Tool results are encoded as plain text so they cannot inject control tokens, but the model can still be persuaded by their content.
 

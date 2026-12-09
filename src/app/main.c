@@ -162,15 +162,16 @@ static void usage(void) {
 /* ---- interactive setup menu and in-chat commands ---- */
 
 /* Chat default system prompt (about 110 tokens): an assistant that is also a careful coding agent. "/system none" or --system none removes it. */
-static char k_default_system[1600];
+static char k_default_system[2600];
 /* The chat's identity and working rules (about 150 tokens). Built once the model is open so it can name the checkpoint. */
-static void build_default_system(const char *model, const char *quant) {
+static void build_default_system(const char *model, const char *quant, const char *workspace, const char *also) {
     snprintf(k_default_system, sizeof k_default_system,
         "You are LM-QWENT Chat, an AI assistant and coding agent powered by the %s model (%s quantization), running entirely on the user's Mac with no cloud service. "
         "When asked who or what you are, say you are LM-QWENT Chat powered by %s; you are not Claude, ChatGPT or any other hosted assistant. "
         "Answer directly and concisely. For code: write correct, minimal, working code; read files and run tools before changing things; explain what you changed and why in a few lines; say when you are unsure instead of guessing. "
-        "Use tools when they help (files, search, shell, web search, calculator, current time) and never invent tool results. Ask one short question when a request is ambiguous.",
-        model, quant, model);
+        "Use tools when they help (files, search, shell, web search, calculator, current time) and never invent tool results. Ask one short question when a request is ambiguous. "
+        "The workspace is %s (relative paths and commands start there); file tools may also use absolute paths under %s.",
+        model, quant, model, workspace ? workspace : ".", also && also[0] ? also : "the workspace only");
 }
 
 typedef struct {
@@ -435,7 +436,6 @@ int main(int argc, char **argv) {
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
     lmq_model_set_progress(NULL, NULL); if (live_ui) fprintf(stderr, "\r\033[K");
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
-    build_default_system(lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
             now() - t0, np, lmq_model_layers(m), lmq_model_vocab(m), lmq_model_window(m), (double)phys_footprint() / 1e6);
 
@@ -447,7 +447,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL;
+    static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -466,6 +467,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--tools")) { use_tools = 1; tools_flag = 1; }
         else if (!strcmp(argv[i], "--no-tools")) no_tools_flag = 1;
         else if (!strcmp(argv[i], "--workspace") && i + 1 < argc) workspace = argv[++i];
+        else if (!strcmp(argv[i], "--allow-dir") && i + 1 < argc) { if (!allow_set) { n_allow = 0; allow_set = 1; } if (n_allow < 16) allow_dirs[n_allow++] = argv[++i]; else ++i; }
+        else if (!strcmp(argv[i], "--workspace-only")) { n_allow = 0; allow_set = 1; }
         else if (!strcmp(argv[i], "--searxng") && i + 1 < argc) searxng = argv[++i];
         else if (!strcmp(argv[i], "--no-search")) no_search = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; tools_flag = 1; }
@@ -483,6 +486,9 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
     }
+    static char cwd_buf[PATH_MAX]; if (!workspace) workspace = getcwd(cwd_buf, sizeof cwd_buf);
+    { char where[1200] = ""; size_t k = 0; for (int i = 0; i < n_allow && k < sizeof where - 4; i++) k += (size_t)snprintf(where + k, sizeof where - k, "%s%s", i ? ", " : "", allow_dirs[i]);
+      build_default_system(lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, workspace, where); }
     static char first_line[65536];
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
     if (interactive && !tools_flag && !no_tools_flag) use_tools = 1;      /* chat default: the built-in tools on (each call asks first) */
@@ -501,8 +507,9 @@ int main(int argc, char **argv) {
         char terr[300], *warn = NULL;
         if (tools_config) ts = lmq_toolset_from_config_file(tools_config, &warn, terr, sizeof terr);
         else {          /* chat default: file tools in the workspace (the current directory unless --workspace), a shell, web search through SearXNG when one answers */
-            static char cwd[PATH_MAX]; static const char *roots[1]; if (!workspace) workspace = getcwd(cwd, sizeof cwd); roots[0] = workspace;
-            lmq_tools_config tc; memset(&tc, 0, sizeof tc); tc.allowed_roots = roots; tc.n_roots = workspace ? 1 : 0; tc.allow_shell = true;
+            static const char *roots[1 + 16]; size_t nr = 0; if (workspace) roots[nr++] = workspace;
+            for (int i = 0; i < n_allow && nr < 17; i++) roots[nr++] = allow_dirs[i];
+            lmq_tools_config tc; memset(&tc, 0, sizeof tc); tc.allowed_roots = roots; tc.n_roots = nr; tc.allow_shell = true;
             if (!searxng && !no_search) { lmq_http_response hr; char he[128]; static const char *hh[] = { "Accept: application/json", NULL };
                 if (lmq_http_request("GET", "http://localhost:8888/search?q=ping&format=json", hh, NULL, 0, 2, 65536, true, &hr, he, sizeof he)) { if (hr.status == 200) searxng = "http://localhost:8888"; lmq_http_free(&hr); } }
             tc.searxng_url = no_search ? NULL : searxng;
@@ -516,7 +523,7 @@ int main(int argc, char **argv) {
     if (tui_active()) {                       /* who, where, what is available */
         char l0[200], l1[1200], l2[1400], l3[200], l4[200]; char cwd2[PATH_MAX]; const char *ws = workspace ? workspace : getcwd(cwd2, sizeof cwd2);
         snprintf(l0, sizeof l0, "LM-QWENT Chat · powered by %s (%s) · running locally", lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
-        snprintf(l1, sizeof l1, "workspace    %s", ws ? ws : "?");
+        { size_t k1 = (size_t)snprintf(l1, sizeof l1, "workspace    %s", ws ? ws : "?"); if (n_allow) { k1 += (size_t)snprintf(l1 + k1, sizeof l1 - k1, "  (files also under "); for (int i = 0; i < n_allow && k1 < sizeof l1 - 8; i++) k1 += (size_t)snprintf(l1 + k1, sizeof l1 - k1, "%s%s", i ? ", " : "", allow_dirs[i]); snprintf(l1 + k1, sizeof l1 - k1, ")"); } }
         size_t k = (size_t)snprintf(l2, sizeof l2, "tools        ");
         if (ts) { for (size_t i = 0; i < lmq_toolset_count(ts) && k < sizeof l2 - 40; i++) k += (size_t)snprintf(l2 + k, sizeof l2 - k, "%s%s", i ? ", " : "", lmq_toolset_name(ts, i)); snprintf(l2 + k, sizeof l2 - k, "  (%s)", perm == PERM_YOLO ? "full access: no questions" : perm == PERM_DANGEROUS ? "asks before writing, running or going online" : "asks before every call"); }
         else snprintf(l2 + k, sizeof l2 - k, "off");
