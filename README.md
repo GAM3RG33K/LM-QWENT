@@ -1,10 +1,82 @@
-# lm-quant
+<p align="center"><img src="assets/logo.svg" alt="LM-QWENT" width="520"></p>
 
-A local inference engine and coding-agent chat for Qwen4-35B-A3B (Unsloth UD-IQ1_S GGUF) on Apple silicon, written in C, Objective-C and Metal. On a 16 GB M2 Pro it decodes at about 25 tok/s inside an 8 GB budget, streams experts from the SSD, supports contexts up to 131K tokens by default (256K with `--ram-gb 12`), images, tools (files, shell, web search through SearXNG) and a full-screen terminal chat. See [the architecture](docs/ARCHITECTURE.md) for the source layout, [the chat guide](docs/CHAT.md) for usage and [the performance log](docs/PERFORMANCE.md) for measurements.
+<p align="center"><b>A local inference engine and coding-agent chat for Qwen4-35B-A3B on Apple silicon.</b><br>
+Plain C, Objective-C and Metal. No Python, no frameworks, no cloud.</p>
 
-## Build and run
+---
 
-On Apple silicon macOS with the macOS SDK (Clang, make) and Python 3:
+LM-QWENT runs a 35-billion-parameter mixture-of-experts model (Unsloth's 1-bit `UD-IQ1_S` GGUF, about 22 GB) on a **16 GB MacBook Pro**. The whole model never sits in memory: the engine keeps the 1.6 GB of always-used weights on the GPU and streams the experts each token needs from the SSD through a small cache, inside a memory budget you choose (45 to 50% of RAM by default).
+
+On top of the engine sits **LM-QWENT Chat**, a full-screen terminal assistant with file, shell and web-search tools, long-context support and image input.
+
+## Highlights
+
+- **~26 tok/s decode** on an M2 Pro, already at full speed with a 500 MB expert cache (2.8 GB total footprint).
+- **131K-token context by default**, 256K with 8-bit KV; a fact at position 0 was recalled after 130,601 tokens.
+- **Matches llama.cpp**: top-1 token agreement 10/10 at positions up to 2,300 tokens, mean KL divergence 0.0038.
+- **Custom Metal kernels** for the hybrid architecture: gated delta-net, gated attention with a sparse top-k indexer on the GPU, hyper-connections, expert routing, 8-bit KV.
+- **Agent chat**: read/edit/write files, grep and glob (ripgrep), shell commands, SearXNG web search, page fetch; three permission levels; context compression at 90%; disk snapshots of the system prompt so later sessions start instantly.
+- **Vision**: images through the model's vision projector, loaded only while an image is read.
+
+## Results
+
+All numbers below were measured on an **Apple M2 Pro, 16 GB, macOS 26**, idle machine, `UD-IQ1_S` checkpoint, Metal engine, greedy decoding unless noted. Full methodology and history: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+### Decode speed and memory
+
+| Expert cache | Peak footprint | Decode (300 tokens) |
+|---|---|---|
+| 250 MB | 2.6 GB | 16-17 tok/s (SSD-bound) |
+| 500 MB | 2.8 GB | 26.3 tok/s |
+| 1 GB | 3.3 GB | 27.2 tok/s |
+| 3 GB | 5.4 GB | 26.6 tok/s |
+| default (8 GB budget) | 7.8 GB | 25.3-26.6 tok/s |
+
+### Long context
+
+| Prompt | Prefill | Decode after it |
+|---|---|---|
+| 2,015 tokens | 24 s (84 tok/s) | ~25 tok/s |
+| 8,514 tokens | 130 s (65 tok/s) | 14.2 tok/s |
+| 26,422 tokens | 412 s (64 tok/s) | 13.7 tok/s |
+| 130,601 tokens (needle test, recalled) | 2,620 s (50 tok/s) | 10.0 tok/s |
+
+### Accuracy against llama.cpp (b12977, same checkpoint, 2,300-token prompt, 10 positions incl. beyond the 2,048-token dense window)
+
+| Configuration | Top-1 agreement | Mean KL |
+|---|---|---|
+| GPU engine, 16-bit KV | 10/10 | 0.0038 |
+| GPU engine, 8-bit KV | 10/10 | 0.0045 |
+| GPU vs our CPU engine (40 tokens) | 40/40 | < 0.0001 |
+
+### How far it came (same machine, decode tok/s)
+
+| Stage | tok/s |
+|---|---|
+| first working CPU engine | 1.3 |
+| integer dot-product kernels, parallel experts | 8.7 |
+| optimized CPU engine | 13.3 |
+| Metal engine | 25.6 |
+
+### Comparison notes
+
+- **Memory.** llama.cpp maps the whole 22 GB file and relies on the OS page cache; LM-QWENT reserves an explicit budget and streams experts with uncached reads, so its footprint is predictable (2.8 to 7.9 GB here) and the rest of the machine stays usable.
+- **Prefill.** In our accuracy harness, llama.cpp's CPU reference read the 2,300-token prompt in 48 s; LM-QWENT's GPU path took 32 s. That reference run was not tuned for speed (CPU backend), so treat it as context, not a benchmark of llama.cpp.
+- Not measured yet: llama.cpp's Metal backend on the same machine, other quantizations, other chips.
+
+### Chat behaviour
+
+| Check | Result |
+|---|---|
+| system-prompt and tools snapshot restore | 0.03 s instead of ~6 s |
+| tool round (calculator, grep, search) | reads only 17-40 new tokens |
+| context compression at 90% | fact from the first message kept and recalled |
+| image (640x488) | encoded in 4.6 s, read correctly ("MEN WALK ON MOON") |
+| test suite (`make test`) | all suites pass |
+
+## Quick start
+
+Requirements: Apple silicon Mac, macOS with Xcode command-line tools, Python 3 (tests only), the `UD-IQ1_S` GGUF shards of Qwen4-35B-A3B (two files, about 22 GB) in one folder.
 
 ```sh
 make build/lmq
@@ -12,60 +84,47 @@ make test
 ./build/lmq chat /path/to/UD-IQ1_S -i
 ```
 
-Optional: `brew install ripgrep` (faster file search for the agent tools) and a local SearXNG instance on port 8888 (web search).
+Optional: `brew install ripgrep` for faster file search, a [SearXNG](https://docs.searxng.org/) instance on `localhost:8888` for web search, and the `mmproj-F16.gguf` projector for images.
 
-## Replay expert reads
+The setup menu lets you change thinking, effort, context window, memory budget, vision, system prompt, tools, KV precision and tool permissions before the model loads. Inside the chat, `/help` lists the commands; `/quit` or Ctrl-D leaves. Details: [docs/CHAT.md](docs/CHAT.md).
 
-```sh
-build/lmq-replay /path/to/fixed-block-pack /path/to/trace.txt 1048576 16
-```
-
-Each decimal integer in the trace identifies one block, in access order, one per line. Block zero starts at file offset zero. The example uses 1 MiB blocks and 16 cache slots. For expert traces, assign distinct block IDs across layers and preserve the actual access order. The pack must contain complete equal-size blocks. Ordinary safetensors files require conversion before replay. The program starts with an empty application cache, uses least-recently-used eviction, and reports elapsed time, cache hits, misses and requested read bytes as JSON. These measurements describe I/O only. Use real traces and representative block sizes for performance conclusions.
-
-Keep checkpoints, derived packs, traces and session caches outside the checkout.
-
-### Capture and replay Qwen4 routes
-
-Use the [Apple Silicon llama.cpp b12977 release](https://github.com/ggml-org/llama.cpp/releases/tag/b12977), its matching source at commit `1579b0254`, and the verified Unsloth checkpoint below. Set `LLAMA_RELEASE`, `LLAMA_SOURCE` and `MODEL_DIR` to their absolute paths. The hook observes the eight selected expert IDs for each routed row. The capture runs text, image and tool-call prompts on a loopback server and writes the responses and routes to the model directory.
+One-shot use:
 
 ```sh
-clang -dynamiclib -Wall -Wextra -Werror -I "$LLAMA_SOURCE/ggml/include" \
-  scripts/qwen4_route_hook.c -L "$LLAMA_RELEASE" -lggml-base \
-  -Wl,-rpath,"$LLAMA_RELEASE" -o "$MODEL_DIR/route-hook.dylib"
-python3 scripts/capture_qwen4_routes.py "$MODEL_DIR" \
-  --server "$LLAMA_RELEASE/llama-server" --hook "$MODEL_DIR/route-hook.dylib"
+./build/lmq chat /path/to/UD-IQ1_S "Explain the difference between a mutex and a semaphore."
 ```
 
-Set `ROUTES` to the capture directory printed above. The following requires Python 3.9+, NumPy and the matching checkout's `gguf-py`. It reads the gate, up and down slices directly from their GGUF offsets. This models serial expert reads in routed order. Each cold pass starts with an empty LRU cache. The warm pass retains that cache, and both passes use macOS `F_NOCACHE`.
+## How it works
 
-```sh
-PYTHONPATH="$LLAMA_SOURCE/gguf-py" python3 scripts/replay_qwen4_routes.py \
-  "$MODEL_DIR/UD-IQ1_S" "$ROUTES/text.routes" "$ROUTES/image.routes" "$ROUTES/tool.routes" \
-  --cache-mib 64 256
+```
+prompt -> tokenizer + chat template -> prefill in 1024-token blocks ┐
+                                                                     ├─ 40 layers on the GPU:
+token  -> embedding + per-layer n-gram embeddings  ──────────────────┘   30 gated delta-net, 10 gated attention (+ sparse indexer)
+                                                                           router -> top-8 of 256 experts + shared expert
+                                                                           experts: expert cache  <-  SSD (uncached preads)
 ```
 
-## Verify a Qwen4 expert projection
+Source layout, module dependencies and the data flow of a chat turn are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Run `make test-qwen4` with network access. It fetches about 4 MiB from a pinned official Qwen4 checkpoint and stages the first and last BF16 experts from the layer 0 down projection in a temporary directory. It compares Metal projections against double-precision CPU calculations using the original BF16 weights and a per-row INT8 conversion. It also verifies cache hits and read counts using both real expert blocks. The temporary weights are removed when the test exits.
+## Documentation
 
-The offline suite also checks Qwen4 n-gram row calculation with the official checkpoint's stored constants and verifies byte-for-byte RAM and SSD KV storage with rollback. These components are available in C. Integration with attention and generation is pending.
+| Document | Contents |
+|---|---|
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | source tree, modules, data flow |
+| [CHAT.md](docs/CHAT.md) | chat usage, commands, tools, permissions, defaults |
+| [BENCHMARKS.md](docs/BENCHMARKS.md) | consolidated results and how to reproduce them |
+| [PERFORMANCE.md](docs/PERFORMANCE.md) | the full optimization log |
+| [DEVELOPMENT.md](docs/DEVELOPMENT.md) | test targets, reference comparisons, generators |
+| [DESIGN-TOOLS.md](docs/DESIGN-TOOLS.md) | tool calls and context management design |
+| [PLAN.md](docs/PLAN.md), [CHECKLIST.md](docs/CHECKLIST.md) | original plan and verification checklist |
 
-## Collect a full-checkpoint reference report
+## Status and limitations
 
-Run this when a drive has about **24.4 GB free**. It downloads 22.17 GB of pinned Unsloth UD-IQ1_S weights and vision files, with 2 GiB held back at preflight. Use Python 3.9 or newer and a Qwen4-compatible `llama-server` for the reference run.
+- Built and tested for one checkpoint (Qwen4-35B-A3B, `UD-IQ1_S`) on one machine (M2 Pro 16 GB). Other quantizations load if their codecs are implemented; unsupported codecs are refused at load time.
+- Audio input is not supported (the checkpoint has no audio encoder). Video works from the command line, not yet inside the interactive chat.
+- 1-bit weights cost some quality; long-range answers were checked with a needle test, not with full benchmarks.
+- The shell tool can do anything your user account can in full-access mode; the default asks before every tool call.
 
-```sh
-./scripts/verify_qwen4.sh "/Volumes/MySSD/qwen4"
-```
+## Contributing, security, license
 
-Rerun the same command with the same directory after freeing space or reconnecting. The downloader resumes from each `.part` file's length and checks the pinned SHA-256 before publishing the completed file. Use `--download-only` to stage files separately, then `--offline` to verify those files and run the reference in a later session. Use `--server /path/to/llama-server` to select a particular build.
-
-Send back the printed `verification/<timestamp>/report.jsonl` and `reference.log` from that run. The JSON Lines report records downloads, verified hashes, runtime version, commands, answers and results. The reference log includes loader and timing diagnostics. These results establish text and image behavior for the reference runtime on the exact checkpoint. Custom engine inference, the 8 GB limit, real router traces, RAM versus SSD KV parity, MTP, video and tool calls still require their respective engine checks.
-
-### Interactive downloader
-
-```sh
-./scripts/verify_qwen4.sh --tui "/Volumes/MySSD/qwen4"
-```
-
-Press **Space** to start, pause, or resume. **Q** stops the transfer and exits. Open the TUI again with the same directory to continue where you left off. The screen shows total and per-file progress, the latest error or status, and the location of the JSON Lines report. Once the files show as verified, run the shell launcher with the same directory and `--offline` to collect the text and image reference logs.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). LM-QWENT is released under the [MIT License](LICENSE); third-party code and data are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Model weights are not part of this repository and carry their own licenses.

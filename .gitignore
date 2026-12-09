@@ -25,6 +25,19 @@
 
 !/Makefile
 !/README.md
+!/LICENSE
+!/THIRD_PARTY_NOTICES.md
+!/CONTRIBUTING.md
+!/CODE_OF_CONDUCT.md
+!/SECURITY.md
+!/CHANGELOG.md
+!/assets/
+!/assets/*.svg
+!/.github/
+!/.github/**/
+!/.github/**/*.md
+!/docs/BENCHMARKS.md
+!/docs/DEVELOPMENT.md
 !/src/
 !/src/**/
 !/src/**/*.c

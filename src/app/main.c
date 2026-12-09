@@ -166,8 +166,8 @@ static char k_default_system[1600];
 /* The chat's identity and working rules (about 150 tokens). Built once the model is open so it can name the checkpoint. */
 static void build_default_system(const char *model, const char *quant) {
     snprintf(k_default_system, sizeof k_default_system,
-        "You are LM-Quant Chat, an AI assistant and coding agent powered by the %s model (%s quantization), running entirely on the user's Mac with no cloud service. "
-        "When asked who or what you are, say you are LM-Quant Chat powered by %s; you are not Claude, ChatGPT or any other hosted assistant. "
+        "You are LM-QWENT Chat, an AI assistant and coding agent powered by the %s model (%s quantization), running entirely on the user's Mac with no cloud service. "
+        "When asked who or what you are, say you are LM-QWENT Chat powered by %s; you are not Claude, ChatGPT or any other hosted assistant. "
         "Answer directly and concisely. For code: write correct, minimal, working code; read files and run tools before changing things; explain what you changed and why in a few lines; say when you are unsure instead of guessing. "
         "Use tools when they help (files, search, shell, web search, calculator, current time) and never invent tool results. Ask one short question when a request is ambiguous.",
         model, quant, model);
@@ -189,7 +189,7 @@ static void read_text(const char *prompt, char *out, size_t cap) {
 static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
     int think = 1; char effort[16] = "low"; float temp = 0.7f; int maxt = 32768; uint32_t ctx = mopt->max_context ? mopt->max_context : 131072; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 1, perm = PERM_ASK;
     for (;;) {
-        fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
+        fprintf(stderr, "\n  LM-QWENT chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
                         "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) system prompt     %s\n   9) tools             %s   (built-in tools; each call asks you first)\n  10) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n  11) permissions       %s   (ask | dangerous | yolo)\n",
@@ -489,7 +489,7 @@ int main(int argc, char **argv) {
     if (mt.set) {                                   /* what the setup menu chose */
         if (mt.set & 128) perm = mt.perm; if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
     }
-    if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) { char ttl[200]; snprintf(ttl, sizeof ttl, "LM-Quant Chat · %s", lmq_model_name(m)); tui_start(ttl, NULL, lmq_model_window(m)); }
+    if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) { char ttl[200]; snprintf(ttl, sizeof ttl, "LM-QWENT Chat · %s", lmq_model_name(m)); tui_start(ttl, NULL, lmq_model_window(m)); }
     else if (mt.set && isatty(2) && isatty(0)) {      /* plain screen: the setup menu and the loading feed give way to a header */
         fprintf(stderr, "\033[2J\033[H");
         fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
@@ -515,7 +515,7 @@ int main(int argc, char **argv) {
 
     if (tui_active()) {                       /* who, where, what is available */
         char l0[200], l1[1200], l2[1400], l3[200], l4[200]; char cwd2[PATH_MAX]; const char *ws = workspace ? workspace : getcwd(cwd2, sizeof cwd2);
-        snprintf(l0, sizeof l0, "LM-Quant Chat · powered by %s (%s) · running locally", lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
+        snprintf(l0, sizeof l0, "LM-QWENT Chat · powered by %s (%s) · running locally", lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
         snprintf(l1, sizeof l1, "workspace    %s", ws ? ws : "?");
         size_t k = (size_t)snprintf(l2, sizeof l2, "tools        ");
         if (ts) { for (size_t i = 0; i < lmq_toolset_count(ts) && k < sizeof l2 - 40; i++) k += (size_t)snprintf(l2 + k, sizeof l2 - k, "%s%s", i ? ", " : "", lmq_toolset_name(ts, i)); snprintf(l2 + k, sizeof l2 - k, "  (%s)", perm == PERM_YOLO ? "full access: no questions" : perm == PERM_DANGEROUS ? "asks before writing, running or going online" : "asks before every call"); }

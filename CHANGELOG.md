@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes are listed here. Dates are YYYY-MM-DD.
+
+## 0.1.0 - 2026-12-09
+
+First public version.
+
+### Engine
+- Qwen4-35B-A3B (`qwen4exp`) inference from GGUF: hyper-connections, gated delta-net, gated attention with interleaved M-RoPE and a sparse top-k indexer, 256-expert MoE with a shared expert, per-layer n-gram embeddings.
+- Metal engine: llama.cpp matrix kernels plus custom kernels for every layer op, batched prefill in 1024-token blocks, sparse attention on the GPU at any position, 16-bit and 8-bit KV cache.
+- Expert streaming from the SSD through a budgeted cache; explicit memory budget (`--ram-fraction`, `--ram-gb`); optional OS page cache second level.
+- Disk snapshots of the system-prompt and tools prefix.
+- Vision projector (images, video frames) loaded only while encoding.
+- Accuracy against llama.cpp: top-1 10/10, mean KL 0.0038 over 2,300 tokens.
+
+### Chat (LM-QWENT Chat)
+- Full-screen terminal UI: setup menu, loading feed, message blocks, collapsed thinking, markdown, tool and approval cards, status bar progress.
+- Tools: read/write/edit files, list, glob and grep (ripgrep), shell, SearXNG web search, page fetch, calculator, time; permission levels ask / dangerous / yolo.
+- Context compression at 90% of the window; commands for thinking, effort, sampling, system prompt, reset, vision, images.
+- Defaults: 131,072-token context, 8-bit KV, thinking on with low effort, 32,768-token replies.

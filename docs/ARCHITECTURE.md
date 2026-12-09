@@ -1,6 +1,6 @@
 # Architecture and source layout
 
-lmq is a local C / Objective-C / Metal inference engine and chat agent for Qwen4-35B-A3B GGUF checkpoints on Apple silicon. Everything builds with the macOS SDK and `make`; there are no third-party runtime dependencies (ripgrep and a SearXNG instance are optional for the agent tools).
+LM-QWENT (`lmq` binary) is a local C / Objective-C / Metal inference engine and chat agent for Qwen4-35B-A3B GGUF checkpoints on Apple silicon. Everything builds with the macOS SDK and `make`; there are no third-party runtime dependencies (ripgrep and a SearXNG instance are optional for the agent tools).
 
 ## Source tree
 
@@ -28,7 +28,9 @@ Headers are included by name (`#include "model.h"`); the Makefile adds every mod
 | `tests/fixtures/` | fixture data and mock servers |
 | `dev/` | early prototypes and probes kept for reference (Metal probe, BF16 projection check, IQ1 kernel, block replay) |
 | `scripts/` | generators (IQ tables, Unicode tables, Metal source), route capture and replay, cache simulator, the watchdog for heavy runs |
-| `docs/` | plan, checklist, performance log, research notes, review, chat guide, tool design, this file |
+| `docs/` | plan, checklist, benchmarks, performance log, development notes, research notes, review, chat guide, tool design, this file |
+| `assets/` | logo |
+| `.github/` | issue and pull request templates |
 
 ## Data flow of one chat turn
 

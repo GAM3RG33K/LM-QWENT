@@ -1,4 +1,4 @@
-# lm-quant implementation plan
+# LM-QWENT implementation plan
 
 Design for review · 2026-12-08. Implementation and hardware validation are pending. Use [the release checklist](CHECKLIST.md) to track evidence.
 
