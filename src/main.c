@@ -159,7 +159,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
         fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
-                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n  10) tools             %s   (built-in tools; each call asks you first)\n",
+                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n  10) tools             %s   (built-in tools; each call asks you first)\n  11) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n",
                 think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
