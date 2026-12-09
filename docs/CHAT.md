@@ -25,3 +25,7 @@ Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when 
 ## Tools in chat
 
 `-i --tools` (or menu item 10) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. `--max-rounds N` limits tool rounds per message.
+
+## Snapshots of the system prompt and tools
+
+With a system prompt or tools, the state after that block (everything before the first user turn) is saved to `~/.cache/lmq/` (`--snap-dir DIR` to change, `--no-snap` to turn off; the newest 4 files are kept, tens to hundreds of MB each) and restored in the next session instead of being read again. A snapshot is keyed by the weight files, the context window, the KV format and the exact tokens of the block, so changing any of them reads the block afresh. Checked 2026-12-09 with the three built-in tools (392 tokens, 77 MB): first run reads the block and saves in 0.13 s; later runs restore it in 0.03 s instead of about 6 s; greedy output identical with and without the snapshot. The engine API is `lmq_session_save` / `lmq_session_load` (GPU engine, KV in memory).

@@ -76,6 +76,7 @@ struct lmq_model {
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
+    uint64_t snap_model_id;                         /* identity of the weight files (sizes and modification times), part of a snapshot's signature */
 };
 
 struct lmq_session {
@@ -250,6 +251,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         if (!m->g[i]) FAIL("%s: %s", paths[i], err ? err : "parse error");
         char cm[200];
         if (!lmq_gguf_check_codecs(m->g[i], cm, sizeof cm)) FAIL("%s", cm);
+        { struct stat sb; if (fstat(m->fd[i], &sb) == 0) { m->snap_model_id = m->snap_model_id * 1099511628211ull + (uint64_t)sb.st_size; m->snap_model_id = m->snap_model_id * 1099511628211ull + (uint64_t)sb.st_mtime; } }
         m->maplen[i] = (size_t)m->g[i]->file_size;
         m->map[i] = mmap(NULL, m->maplen[i], PROT_READ, MAP_PRIVATE, m->fd[i], 0);
         if (m->map[i] == MAP_FAILED) FAIL("cannot map %s", paths[i]);
@@ -474,6 +476,74 @@ void lmq_session_free(lmq_session *s) {
     free(s->ple_hist); free(s->ple_emb); free(s->h_last);
     free(s);
 }
+
+
+/* ---- disk snapshots of a session (state after a prompt prefix; restoring one replaces re-reading that prefix) ---- */
+
+typedef struct { char magic[8]; uint32_t version, n_layers, max_context, pos, next_pos, page_positions; uint64_t sig; lmq_ngram_history hist; } snap_hdr;
+
+static bool snap_write(FILE *f, const void *p, size_t n) { return !n || fwrite(p, 1, n, f) == n; }
+static bool snap_read(FILE *f, void *p, size_t n) { return !n || fread(p, 1, n, f) == n; }
+
+/* what must match for a snapshot to be usable with this model and session geometry */
+static uint64_t snap_sig(const lmq_model *m) {
+    uint64_t h = 1469598103934665603ull;
+    const uint64_t v[] = { m->cfg.n_embd, m->cfg.n_layers, m->cfg.vocab, m->cfg.hc_count, m->max_context, m->run_layers, m->layer[0].recurrent, (uint64_t)m->kvopt.page_positions, m->snap_model_id };
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) { h ^= v[i]; h *= 1099511628211ull; }
+    for (uint32_t il = 0; il < m->run_layers; il++) { h ^= m->layer[il].recurrent ? 1u : 2u; h *= 1099511628211ull; if (!m->layer[il].recurrent) { h ^= m->layer[il].attn.kv_half ? 3u : 5u; h *= 1099511628211ull; } }
+    return h;
+}
+
+bool lmq_session_save(const lmq_session *s, const char *path) {
+    const lmq_model *m = s->m;
+    for (uint32_t il = 0; il < m->run_layers; il++) if (!m->layer[il].recurrent && (s->acache[il].paged || !s->acache[il].pages)) return false;
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb"); if (!f) return false;
+    snap_hdr h; memset(&h, 0, sizeof h); memcpy(h.magic, "LMQSNAP1", 8); h.version = 1; h.n_layers = m->run_layers; h.max_context = m->max_context; h.pos = s->pos; h.next_pos = s->next_pos;
+    h.page_positions = 0; for (uint32_t il = 0; il < m->run_layers; il++) if (!m->layer[il].recurrent) { h.page_positions = s->acache[il].page_positions; break; }
+    h.sig = snap_sig(m); h.hist = s->hist;
+    bool ok = snap_write(f, &h, sizeof h);
+    for (uint32_t il = 0; ok && il < m->run_layers; il++) {
+        const layer_t *L = &m->layer[il];
+        if (L->recurrent) { ok = snap_write(f, s->gdn_state[il], lmq_gdn_state_floats(&L->gdn) * sizeof(float)); continue; }
+        const lmq_attn_cache *c = &s->acache[il];
+        const uint32_t np = (s->pos + c->page_positions - 1) / c->page_positions;
+        for (uint32_t pi = 0; ok && pi < np; pi++) ok = c->pages[pi] && snap_write(f, c->pages[pi], c->page_bytes);
+        if (ok && L->attn.kpool) {
+            ok = snap_write(f, c->raw_ring, (size_t)L->attn.kpool * L->attn.idx_dim * sizeof(float)) && snap_write(f, c->pooled, (size_t)(s->pos / L->attn.kpool) * L->attn.idx_dim * sizeof(float)) && snap_write(f, c->slot_t, (size_t)s->pos * sizeof(uint32_t));
+        }
+    }
+    ok = ok && snap_write(f, s->ple_hist, lmq_ple_history_floats(&m->ple) * sizeof(float)) && snap_write(f, s->h_last, (size_t)m->cfg.n_embd * m->cfg.hc_count * sizeof(float));
+    ok = (fclose(f) == 0) && ok;
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok) remove(tmp);
+    return ok;
+}
+
+/* Loads a snapshot into a fresh session (position 0). On failure the session may hold partial state and must be freed. */
+bool lmq_session_load(lmq_session *s, const char *path) {
+    const lmq_model *m = s->m;
+    if (s->pos) return false;
+    FILE *f = fopen(path, "rb"); if (!f) return false;
+    snap_hdr h; bool ok = snap_read(f, &h, sizeof h) && !memcmp(h.magic, "LMQSNAP1", 8) && h.version == 1 && h.n_layers == m->run_layers && h.max_context == m->max_context && h.sig == snap_sig(m) && h.pos < m->max_context;
+    for (uint32_t il = 0; ok && il < m->run_layers; il++) {
+        const layer_t *L = &m->layer[il];
+        if (L->recurrent) { ok = snap_read(f, s->gdn_state[il], lmq_gdn_state_floats(&L->gdn) * sizeof(float)); continue; }
+        lmq_attn_cache *c = &s->acache[il];
+        if (c->paged || c->page_positions != h.page_positions) { ok = false; break; }
+        const uint32_t np = (h.pos + c->page_positions - 1) / c->page_positions;
+        for (uint32_t pi = 0; ok && pi < np; pi++) ok = c->pages[pi] && snap_read(f, c->pages[pi], c->page_bytes);
+        if (ok && L->attn.kpool) {
+            ok = snap_read(f, c->raw_ring, (size_t)L->attn.kpool * L->attn.idx_dim * sizeof(float)) && snap_read(f, c->pooled, (size_t)(h.pos / L->attn.kpool) * L->attn.idx_dim * sizeof(float)) && snap_read(f, c->slot_t, (size_t)h.pos * sizeof(uint32_t));
+        }
+    }
+    ok = ok && snap_read(f, s->ple_hist, lmq_ple_history_floats(&m->ple) * sizeof(float)) && snap_read(f, s->h_last, (size_t)m->cfg.n_embd * m->cfg.hc_count * sizeof(float));
+    fclose(f);
+    if (ok) { s->pos = h.pos; s->next_pos = h.next_pos; s->hist = h.hist; }
+    return ok;
+}
+
+uint64_t lmq_model_snapshot_id(const lmq_model *m) { return snap_sig(m); }
 
 uint32_t lmq_session_position(const lmq_session *s) { return s->pos; }
 size_t lmq_session_bytes(const lmq_session *s) { return s->bytes; }

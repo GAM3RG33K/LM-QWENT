@@ -53,6 +53,11 @@ uint32_t lmq_model_window(const lmq_model *m);    /* positions a session can hol
 /* One sequence: recurrent state, attention caches, PLE history, position. */
 lmq_session *lmq_session_new(const lmq_model *m);
 void lmq_session_free(lmq_session *s);
+/* Disk snapshot of a session (GPU engine, KV in memory): the state after the tokens read so far. lmq_session_load needs a fresh session of the same model and
+ * window; a snapshot made for another model file or geometry is refused. Both return false on any failure. */
+bool lmq_session_save(const lmq_session *s, const char *path);
+bool lmq_session_load(lmq_session *s, const char *path);
+uint64_t lmq_model_snapshot_id(const lmq_model *m);
 uint32_t lmq_session_position(const lmq_session *s);
 size_t lmq_session_bytes(const lmq_session *s);
 

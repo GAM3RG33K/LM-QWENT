@@ -5,6 +5,9 @@
  * The full-depth run pages ~22 GB of weights from SSD through the page cache and
  * is slow on this CPU-only engine; run it with other heavy apps closed. */
 #include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -299,6 +302,25 @@ done:
     free(A); free(B); free(tmp); return ret;
 }
 
+
+/* ---- prompt-prefix snapshots on disk: the state after the system prompt and tool block, restored instead of re-read ---- */
+static bool snap_dir_path(const char *dir, char *out, size_t cap) {
+    const char *h = getenv("HOME");
+    if (dir) snprintf(out, cap, "%s", dir); else if (h) snprintf(out, cap, "%s/.cache/lmq", h); else return false;
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s", out);
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+}
+/* keep the newest few snapshots (each is tens to hundreds of MB) */
+static void snap_prune(const char *dir, int keep) {
+    DIR *d = opendir(dir); if (!d) return;
+    typedef struct { char name[300]; time_t t; } snap_ent; snap_ent e[256]; int n = 0; struct dirent *de;
+    while ((de = readdir(d)) && n < 256) { size_t l = strlen(de->d_name); if (l > 9 && !strcmp(de->d_name + l - 8, ".lmqsnap")) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, de->d_name); struct stat sb; if (!stat(p, &sb)) { snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n++].t = sb.st_mtime; } } }
+    closedir(d);
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (e[j].t > e[i].t) { snap_ent x = e[i]; e[i] = e[j]; e[j] = x; }
+    for (int i = keep; i < n; i++) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, e[i].name); remove(p); }
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { usage(); return 2; }
     const char *cmd = argv[1], *dir = argv[2];
@@ -344,7 +366,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = NULL, *prompt = NULL, *effort = NULL, *tools_config = NULL; int max_tokens = 256; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) system = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -357,6 +379,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
         else if (!strcmp(argv[i], "--interactive") || !strcmp(argv[i], "-i")) interactive = 1;
         else if (!strcmp(argv[i], "--no-menu")) { /* read before the model loads */ }
+        else if (!strcmp(argv[i], "--no-snap")) snap_on = 0;
+        else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) snap_dir = argv[++i];
         else if (!strcmp(argv[i], "--tools")) use_tools = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; }
         else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
@@ -479,7 +503,24 @@ int main(int argc, char **argv) {
         /* continue the session when what it already processed is a prefix of the new prompt, otherwise start over */
         size_t cp = 0; while (cp < nfed && cp < (size_t)np_ && fed[cp] == ids[cp]) cp++;
         if (!s || cp != nfed) { lmq_session_free(s); s = lmq_session_new(m); nfed = 0; if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
-        double tp = now(); int64_t todo = np_ - (int64_t)nfed;
+        /* a snapshot of the state after the system prompt and tools (everything before the first user turn), when there is one */
+        int64_t pfx_n = 0; char snap_path[1500] = "", sdir[1100] = ""; bool want_save = false;
+        if (snap_on && nfed == 0 && (system || ns > 0) && !no_batch && lmq_model_snapshot_id(m) && snap_dir_path(snap_dir, sdir, sizeof sdir)) {
+            const int32_t im_start = lmq_tokenizer_find(tok, "<|im_start|>", 12); int32_t uid[4]; const int64_t un = lmq_tokenizer_encode_plain(tok, "user", 4, uid, 4);
+            for (int64_t q = 1; q + 1 < np_ && un > 0; q++) if (ids[q] == im_start && ids[q + 1] == uid[0]) { pfx_n = q; break; }
+            if (pfx_n >= 32 && pfx_n < np_) {
+                uint64_t hh = 1469598103934665603ull ^ lmq_model_snapshot_id(m); for (int64_t q = 0; q < pfx_n; q++) { hh ^= (uint32_t)ids[q]; hh *= 1099511628211ull; }
+                snprintf(snap_path, sizeof snap_path, "%s/%016llx.lmqsnap", sdir, (unsigned long long)hh);
+                double ts = now(); FILE *tf = fopen(snap_path, "rb");
+                if (tf) { fclose(tf);
+                    if (lmq_session_load(s, snap_path)) { memcpy(fed, ids, (size_t)pfx_n * sizeof *fed); nfed = (size_t)pfx_n; fprintf(stderr, "[snapshot restored: the first %lld tokens (system prompt and tools) in %.2f s]\n", (long long)pfx_n, now() - ts); utimes(snap_path, NULL); }
+                    else { fprintf(stderr, "[snapshot unusable, reading the prompt instead]\n"); lmq_session_free(s); s = lmq_session_new(m); if (!s) { fprintf(stderr, "out of memory\n"); exit_code = 1; break; } }
+                } else want_save = true;
+            }
+        }
+        const int64_t stage_target[2] = { want_save ? pfx_n : 0, np_ };
+        for (int stage = want_save ? 0 : 1; stage < 2 && !exit_code; stage++) {
+        double tp = now(); int64_t todo = stage_target[stage] - (int64_t)nfed;
         long total_slots = (long)todo, done_slots = 0;
         for (int64_t q = 0; q < todo; q++) if (pad >= 0 && ids[nfed + (size_t)q] == pad) { size_t w = 0; for (size_t z = 0; z < nfed + (size_t)q; z++) if (ids[z] == pad) w++; if ((int)w < n_imgs) total_slots += imgs[w].n_tokens - 1; }
         const size_t D = lmq_model_embd(m);
@@ -517,8 +558,16 @@ int main(int argc, char **argv) {
             status(m, "prefill", done_slots, total_slots, tp, false);
         }
         if (exit_code) break;
+        if (stage == 0) {
+            double ts = now();
+            if (lmq_session_save(s, snap_path)) { fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); snap_prune(sdir, 4); }
+            else fprintf(stderr, "\r\033[K[snapshot not saved]\n");
+            continue;
+        }
         if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
         else { fprintf(stderr, "no new prompt tokens\n"); exit_code = 1; break; }
+        }       /* stages */
+        if (exit_code) break;
 
         utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
         for (; gen < budget; gen++) {
