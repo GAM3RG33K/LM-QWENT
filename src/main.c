@@ -6,6 +6,9 @@
  * is slow on this CPU-only engine; run it with other heavy apps closed. */
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -193,6 +196,95 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
     mt->set |= 1 | 2 | 4 | 8 | 16 | 32 | 64;      /* the menu's values win over command-line defaults */
 }
 
+
+/* ---- full-screen terminal UI: alternate screen, header and status bars, scrolling conversation area, input line at the bottom ---- */
+
+static struct { bool on; int rows, cols; struct termios cooked, noecho; char left[200], right[120], status[300]; char hist[40][2048]; int nhist; } T;
+static volatile sig_atomic_t g_stop;      /* Ctrl-C while the model is writing */
+
+static void tui_restore(void) {
+    if (!T.on) return; T.on = false;
+    fprintf(stderr, "\033[?2004l\033[r\033[?25h\033[?1049l"); fflush(stderr);
+    tcsetattr(0, TCSANOW, &T.cooked);
+}
+static void tui_signal(int sig) { if (sig == SIGINT) { g_stop = 1; return; } tui_restore(); _exit(128 + sig); }
+
+static void tui_bars(void) {          /* header (row 1) and status (row rows-1); the cursor stays where it was */
+    char line[600];
+    fflush(stdout);
+    int lw = (int)strlen(T.left), rw = (int)strlen(T.right), gap = T.cols - 2 - lw - rw; if (gap < 1) gap = 1;
+    snprintf(line, sizeof line, " %s%*s%s ", T.left, gap, "", T.right);
+    fprintf(stderr, "\0337\033[1;1H\033[7m%-*.*s\033[0m\033[%d;1H\033[2m%-*.*s\033[0m\0338", T.cols, T.cols, line, T.rows - 1, T.cols, T.cols, T.status);
+}
+static void tui_layout(void) {
+    struct winsize w;
+    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row >= 8 && w.ws_col >= 40) { T.rows = w.ws_row; T.cols = w.ws_col; } else { T.rows = 24; T.cols = 80; }
+    fprintf(stderr, "\0337\033[2;%dr\0338", T.rows - 2);       /* the conversation scrolls between the bars and the input line (setting the region homes the cursor, so keep it) */
+    tui_bars();
+}
+static void tui_start(const char *model_name, uint32_t window) {
+    tcgetattr(0, &T.cooked); T.noecho = T.cooked; T.noecho.c_lflag &= ~ECHO;
+    snprintf(T.left, sizeof T.left, "lmq  Qwen4 35B-A3B  %s", model_name);
+    snprintf(T.right, sizeof T.right, "ctx 0/%u", window);
+    T.on = true; atexit(tui_restore);
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = tui_signal; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+    fprintf(stderr, "\033[?1049h\033[2J\033[?2004h"); tcsetattr(0, TCSANOW, &T.noecho);
+    tui_layout(); fprintf(stderr, "\033[2;1H");
+}
+static void tui_stats(size_t used, uint32_t window, double tok_s) {
+    snprintf(T.right, sizeof T.right, "ctx %zu/%u  %.1f tok/s  mem %.1f GB", used, window, tok_s, (double)phys_footprint() / 1e9);
+    tui_bars();
+}
+
+/* One line of input at the bottom row with editing (arrows, Home/End, Ctrl-A/E/U/K/W, history, bracketed paste). Returns 1 for a line, 2 for an empty one, 0 to quit. */
+static int tui_read_line(char *out, size_t cap) {
+    tui_layout();
+    struct termios raw = T.cooked; raw.c_lflag &= ~(ICANON | ISIG | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw);
+    fprintf(stderr, "\0337");                         /* remember the end of the conversation */
+    size_t len = 0, cur = 0; int hi = T.nhist; bool paste = false; int rc = 0;
+    if (cap > 65536) cap = 65536;
+    out[0] = 0;
+    for (;;) {
+        /* redraw the input row */
+        const size_t room = (size_t)T.cols - 5; size_t start = cur > room ? cur - room : 0;
+        char shown[512]; size_t k = 0; for (size_t i = start; i < len && k < sizeof shown - 4 && k < (size_t)T.cols - 4; i++) shown[k++] = out[i] == '\n' ? ' ' : out[i]; shown[k] = 0;
+        fprintf(stderr, "\033[%d;1H\033[K\033[1m>\033[0m %s\033[%d;%zuH", T.rows, shown, T.rows, 3 + (cur - start));
+        unsigned char c; if (read(0, &c, 1) != 1) { rc = 0; break; }
+        if (c == 27) {                                  /* escape sequence */
+            unsigned char sq[8]; int n = 0; fd_set fs; struct timeval tv;
+            while (n < 6) { FD_ZERO(&fs); FD_SET(0, &fs); tv.tv_sec = 0; tv.tv_usec = 30000; if (select(1, &fs, NULL, NULL, &tv) <= 0 || read(0, &sq[n], 1) != 1) break; n++; if (n >= 2 && ((sq[n - 1] >= 'A' && sq[n - 1] <= 'Z') || sq[n - 1] == '~')) break; }
+            if (n >= 2 && sq[0] == '[') {
+                if (sq[1] == 'D' && cur) { do cur--; while (cur && (out[cur] & 0xC0) == 0x80); }
+                else if (sq[1] == 'C' && cur < len) { do cur++; while (cur < len && (out[cur] & 0xC0) == 0x80); }
+                else if (sq[1] == 'H' || (sq[1] == '1' && n > 2 && sq[2] == '~')) cur = 0;
+                else if (sq[1] == 'F' || (sq[1] == '4' && n > 2 && sq[2] == '~')) cur = len;
+                else if (sq[1] == 'A' && hi > 0) { hi--; snprintf(out, cap, "%s", T.hist[hi]); len = cur = strlen(out); }
+                else if (sq[1] == 'B') { if (hi < T.nhist) hi++; if (hi < T.nhist) snprintf(out, cap, "%s", T.hist[hi]); else out[0] = 0; len = cur = strlen(out); }
+                else if (sq[1] == '3' && n > 2 && sq[2] == '~' && cur < len) { memmove(out + cur, out + cur + 1, len - cur); len--; }
+                else if (sq[1] == '2' && n > 3 && sq[2] == '0' && sq[3] == '0') paste = true;
+                else if (sq[1] == '2' && n > 3 && sq[2] == '0' && sq[3] == '1') paste = false;
+            }
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            if (paste) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = '\n'; len++; } continue; }
+            rc = len ? 1 : 2; break;
+        }
+        if (c == 4) { if (!len) { rc = 0; break; } continue; }                      /* Ctrl-D: quit on an empty line */
+        if (c == 3) { len = cur = 0; out[0] = 0; continue; }                         /* Ctrl-C: clear the line */
+        if (c == 1) { cur = 0; continue; } if (c == 5) { cur = len; continue; }       /* Ctrl-A, Ctrl-E */
+        if (c == 21) { memmove(out, out + cur, len - cur + 1); len -= cur; cur = 0; continue; }          /* Ctrl-U */
+        if (c == 11) { out[cur] = 0; len = cur; continue; }                         /* Ctrl-K */
+        if (c == 23) { size_t e = cur; while (e && out[e - 1] == ' ') e--; while (e && out[e - 1] != ' ') e--; memmove(out + e, out + cur, len - cur + 1); len -= cur - e; cur = e; continue; }   /* Ctrl-W */
+        if (c == 127 || c == 8) { if (cur) { size_t e = cur; do e--; while (e && (out[e] & 0xC0) == 0x80); memmove(out + e, out + cur, len - cur + 1); len -= cur - e; cur = e; } continue; }
+        if (c >= 32 || c >= 0x80) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = (char)c; len++; } }
+    }
+    tcsetattr(0, TCSANOW, &T.noecho);
+    fprintf(stderr, "\033[%d;1H\033[K\0338", T.rows);          /* clear the input row, back to the end of the conversation */
+    if (rc == 1) { if (T.nhist < 40) T.nhist++; else memmove(T.hist, T.hist + 1, sizeof T.hist - sizeof T.hist[0]); snprintf(T.hist[T.nhist - 1], sizeof T.hist[0], "%s", out); }
+    return rc;
+}
+
 typedef struct {
     sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
     char queue[8][1024]; int nq; uint64_t *rng;
@@ -237,15 +329,25 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
 /* Reads the next message, running slash commands as they come. Returns 0 at end of input or /quit. */
 static int next_user_line(chat_cs *c, lmq_model *m, uint32_t window, size_t used, char *line, size_t cap) {
     for (;;) {
-        fprintf(stderr, "\n> "); fflush(stderr);
-        if (!fgets(line, (int)cap, stdin)) return 0;
-        size_t l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
-        if (!l) return 0;
-        if (line[0] == '/') { if (chat_command(c, line, m, window, used)) return 0; continue; }
+        size_t l;
+        if (T.on) {
+            snprintf(T.status, sizeof T.status, " thinking %s  effort %s  temp %.2f  max %d  vision %s   /help  Ctrl-C stops a reply  Ctrl-D quits",
+                     *c->think == 0 ? "off" : "on", *c->effort ? *c->effort : "default", c->sm->temp, *c->max_tokens, *c->mmproj ? "on" : "off");
+            int r = tui_read_line(line, cap);
+            if (r == 0) return 0;
+            if (r == 2) continue;
+            l = strlen(line);
+            if (line[0] != '/') { printf("\n\033[1m> \033[0m%s\n\n", line); fflush(stdout); }
+        } else {
+            fprintf(stderr, "\n> "); fflush(stderr);
+            if (!fgets(line, (int)cap, stdin)) return 0;
+            l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+            if (!l) continue;                            /* an empty line is ignored; /quit or end of input leaves */
+        }
+        if (line[0] == '/') { if (T.on) { printf("\n\033[2m%s\033[0m\n", line); fflush(stdout); } if (chat_command(c, line, m, window, used)) return 0; continue; }
         return 1;
     }
 }
-
 
 /* Encodes image files on demand: the 0.9 GB projector is opened for the call and freed again. Returns the number encoded, or -1 (nothing kept). */
 static int encode_images(const char *mmproj, char queue[][1024], int nq, int image_tokens, uint32_t embd, lmq_vision_image *out, uint32_t *extra, int room) {
@@ -400,7 +502,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -413,6 +515,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-batch")) no_batch = 1;
         else if (!strcmp(argv[i], "--interactive") || !strcmp(argv[i], "-i")) interactive = 1;
         else if (!strcmp(argv[i], "--no-menu")) { /* read before the model loads */ }
+        else if (!strcmp(argv[i], "--no-tui")) no_tui = 1;
         else if (!strcmp(argv[i], "--no-snap")) snap_on = 0;
         else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) snap_dir = argv[++i];
         else if (!strcmp(argv[i], "--tools")) { use_tools = 1; tools_flag = 1; }
@@ -437,11 +540,10 @@ int main(int argc, char **argv) {
     if (mt.set) {                                   /* what the setup menu chose */
         if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
     }
-    if (mt.set && isatty(2) && isatty(0)) {          /* the setup screen and the loading feed give way to the chat screen */
+    if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) tui_start(strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m));
+    else if (mt.set && isatty(2) && isatty(0)) {      /* plain screen: the setup menu and the loading feed give way to a header */
         fprintf(stderr, "\033[2J\033[H");
-        fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
-        fprintf(stderr, "  thinking %s   effort %s   temperature %.2f   max reply %d   tools %s   vision %s   loaded in %.0f s\n", think == 0 ? "off" : "on", effort ? effort : "default", sm.temp, max_tokens, use_tools ? "on" : "off", mmproj ? "on" : "off", now() - lui.t0);
-        fprintf(stderr, "  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n");
+        fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
     }
     chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state };
     if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
@@ -612,11 +714,16 @@ int main(int argc, char **argv) {
         if (exit_code) break;
 
         utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
+        g_stop = 0; bool dimmed = T.on && think != 0; if (dimmed) { printf("\033[2m"); fflush(stdout); }
         for (; gen < budget; gen++) {
+            if (g_stop) { g_stop = 0; printf("\n\033[2m[stopped]\033[0m"); break; }
             uint32_t next = sample(&sm, logits, V, scratch, idx);
             if ((int32_t)next == stop || (int32_t)next == eos) break;
             char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
-            if (pn > 0) { emit(&u, piece, (size_t)pn); if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
+            const bool think_end = T.on && pn == 8 && !memcmp(piece, "</think>", 8);
+            if (think_end && dimmed) { printf("\033[0m\n"); fflush(stdout); dimmed = false; }
+            if (pn > 0 && !think_end) emit(&u, piece, (size_t)pn);
+            if (pn > 0) { /* the reply text keeps the tag for the tool-call parser */ if (rl + (size_t)pn < (1u << 20) - 1) { memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; } }
             fflush(stdout);
             if (!isatty(1) && isatty(2)) status(m, "generate", gen + 1, budget, tg, false);   /* text goes elsewhere: show a live bar */
             if (!lmq_forward(m, s, next, full, logits)) { fprintf(stderr, "\nforward failed while generating\n"); exit_code = 1; break; }
@@ -624,11 +731,14 @@ int main(int argc, char **argv) {
         }
         reply[rl] = 0; printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n");
         if (getenv("LMQ_PROF")) lmq_prof_report();
-        { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
+        if (T.on) fprintf(stderr, "\033[0m\033[2m[%d tokens, %.1f tok/s]\033[0m\n", gen, gen / (now() - tg)); else { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
+        if (T.on) tui_stats(nfed, window, gen / (now() - tg));
         if (exit_code) break;
         bool asst_added = false; int tk = 0;
         if (use_tools) {                            /* run the reply's tool calls (the assistant message and the results join the conversation) */
-            char perr[300] = ""; tk = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr); asst_added = true;
+            char perr[300] = ""; if (T.on) tcsetattr(0, TCSANOW, &T.cooked);      /* approval questions need a visible, line-edited answer */
+            tk = lmq_agent_add_reply(conv, &agent, reply, perr, sizeof perr); asst_added = true;
+            if (T.on) tcsetattr(0, TCSANOW, &T.noecho);
             if (tk < 0) { fprintf(stderr, "tools: the reply held a malformed tool call (%s); kept as text\n", perr); if (!interactive) break; }
             if (tk > 0) {
                 if (!interactive) { if (round + 1 == max_rounds) fprintf(stderr, "tools: reached the limit of %d rounds\n", max_rounds); continue; }
