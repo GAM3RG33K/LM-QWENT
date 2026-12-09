@@ -54,8 +54,8 @@ static char *local_get(int port, const char *path) {
     if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return NULL; }
     char req[256]; const int k = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
     if (send(fd, req, (size_t)k, 0) != k) { close(fd); return NULL; }
-    char *buf = malloc(8192); size_t len = 0;
-    for (;;) { ssize_t r = recv(fd, buf + len, 8191 - len, 0); if (r <= 0) break; len += (size_t)r; if (len >= 8191) break; }
+    char *buf = malloc(65536); size_t len = 0;
+    for (;;) { ssize_t r = recv(fd, buf + len, 65535 - len, 0); if (r <= 0) break; len += (size_t)r; if (len >= 65535) break; }
     close(fd); buf[len] = 0;
     if (!len) { free(buf); return NULL; }
     return buf;
@@ -133,6 +133,19 @@ static bool setup_opencode(int port, char *cfg_path, size_t cap, char *err, size
     free(d); free(p); return ok;
 }
 
+/* Codex lists models from its own catalog: write one holding our model (taken from the server's /v1/models "models" field). */
+static bool setup_codex_catalog(int port, char *path, size_t cap, char *err, size_t en) {
+    char *resp = local_get(port, "/v1/models"); const char *body = resp ? strstr(resp, "\r\n\r\n") : NULL;
+    lmq_json *j = body ? lmq_json_parse(body + 4, strlen(body + 4), NULL, 0) : NULL; const lmq_json *models = j ? lmq_json_get(j, "models") : NULL;
+    if (!models) { snprintf(err, en, "the server's /v1/models has no Codex catalog (is it an older lmq?)"); free(resp); lmq_json_free(j); return false; }
+    lmq_json *out = lmq_json_new_object(); char *mc = lmq_json_dump_compact(models, NULL); lmq_json *copy = mc ? lmq_json_parse(mc, strlen(mc), NULL, 0) : NULL; free(mc);
+    if (copy) lmq_json_object_set(out, "models", copy);
+    char *d = home_path(".config/lmq"); char *p = home_path(".config/lmq/codex-models.json"); bool ok = false;
+    if (d && p && copy) { mkdirs(d); size_t n; char *text = lmq_json_dump_compact(out, &n); ok = text && write_file(p, text, n); free(text); }
+    if (ok) snprintf(path, cap, "%s", p); else snprintf(err, en, "cannot write the Codex model catalog");
+    free(d); free(p); free(resp); lmq_json_free(j); lmq_json_free(out); return ok;
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: lmq launch CLIENT [--model DIR] [--port N] [--serve-arg ARG]... [-- CLIENT ARGS...]\n"
                     "       lmq launch --list\n"
@@ -199,13 +212,18 @@ int lmq_launch(int argc, char **argv) {
 
     /* the client */
     char *args[64]; int n = 0; args[n++] = (char *)ci->bin;
-    char codex_provider[400], codex_url[64];
+    char codex_provider[400], codex_url[64], codex_catalog_path[PATH_MAX], codex_catalog_arg[PATH_MAX + 32];
     if (!strcmp(ci->name, "pi")) { args[n++] = "--provider"; args[n++] = "lmq"; args[n++] = "--model"; args[n++] = MODEL_ID; }
     if (!strcmp(ci->name, "codex")) {
         snprintf(codex_provider, sizeof codex_provider, "model_providers.lmq={ name = \"LM-QWENT\", base_url = \"http://127.0.0.1:%d/v1\", wire_api = \"responses\", requires_openai_auth = false }", port);
         snprintf(codex_url, sizeof codex_url, "model=\"%s\"", MODEL_ID);
         args[n++] = "-c"; args[n++] = codex_provider; args[n++] = "-c"; args[n++] = "model_provider=\"lmq\""; args[n++] = "-c"; args[n++] = codex_url;
         args[n++] = "-c"; args[n++] = "model_context_window=131072";
+        char cerr[300] = "";
+        if (setup_codex_catalog(port, codex_catalog_path, sizeof codex_catalog_path, cerr, sizeof cerr)) {
+            snprintf(codex_catalog_arg, sizeof codex_catalog_arg, "model_catalog_json=\"%s\"", codex_catalog_path);
+            args[n++] = "-c"; args[n++] = codex_catalog_arg;
+        } else fprintf(stderr, "launch: %s; Codex will not list the model\n", cerr);
     }
     if (!strcmp(ci->name, "claude")) {
         char base[64]; snprintf(base, sizeof base, "http://127.0.0.1:%d", port);
