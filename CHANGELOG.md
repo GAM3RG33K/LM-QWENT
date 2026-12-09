@@ -4,6 +4,9 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+### Downloader
+- `scripts/download_tui.py --uncensored` fetches the OpenUncensored `IQ1_M` fine-tune (pinned revision, size and SHA-256, resumable) into `MODEL_DIR/uncensored`.
+
 ### Release policy
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactively download the pinned Qwen4 checkpoint."""
+"""Interactively download a pinned Qwen4 checkpoint (default: Unsloth UD-IQ1_S; --uncensored: OpenUncensored IQ1_M)."""
 
 import argparse
 import curses
@@ -10,12 +10,15 @@ import sys
 import tempfile
 import time
 
-from verify_qwen4 import FILES, ROOT, partial_path
+import verify_qwen4 as vq
+from verify_qwen4 import ROOT, partial_path
+
+PROFILE = "standard"
 
 
 def file_progress(directory):
     progress = []
-    for name, (total, _) in FILES.items():
+    for name, (total, _) in vq.FILES.items():
         final = directory / name
         partial = partial_path(final)
         # Rename can happen between the two stat calls.
@@ -38,7 +41,7 @@ def render(screen, directory, status, details):
     bar_width = max(1, min(48, width - 10))
     filled = done * bar_width // total
     lines = [
-        "Qwen4-35B-A3B  ·  Unsloth UD-IQ1_S",
+        vq.PROFILES[PROFILE]["label"],
         str(directory),
         "",
         f"{status}  ·  {done / 1e9:.2f} / {total / 1e9:.2f} GB",
@@ -49,6 +52,7 @@ def render(screen, directory, status, details):
         "",
         "Space  Start / Pause / Resume    Q  Quit",
         "",
+        *vq.PROFILES[PROFILE]["notice"],
         *details,
     ]
     for row, line in enumerate(lines[:height - 1]):
@@ -100,7 +104,7 @@ def run(screen, directory):
                             output.truncate(0)
                             worker = subprocess.Popen(
                                 [sys.executable, "-u", str(ROOT / "scripts/verify_qwen4.py"),
-                                 str(directory), "--download-only"],
+                                 str(directory), "--download-only", "--profile", PROFILE],
                                 stdin=subprocess.DEVNULL, stdout=output,
                                 stderr=subprocess.STDOUT, start_new_session=True,
                             )
@@ -119,7 +123,13 @@ def run(screen, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path, metavar="MODEL_DIR")
-    directory = parser.parse_args().model_dir.expanduser().resolve()
+    parser.add_argument("--uncensored", "--unsensored", dest="uncensored", action="store_true",
+                        help="download the OpenUncensored IQ1_M fine-tune (21.8 GB) instead of the Unsloth checkpoint")
+    args = parser.parse_args()
+    global PROFILE
+    PROFILE = "uncensored" if args.uncensored else "standard"
+    vq.select_profile(PROFILE)
+    directory = args.model_dir.expanduser().resolve()
     if directory.is_relative_to(ROOT):
         parser.error("Choose a model directory outside the repository.")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):

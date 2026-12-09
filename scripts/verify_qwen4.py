@@ -27,6 +27,42 @@ FILES = {
     "mmproj-F16.gguf":
         (899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
 }
+REMOTE_PREFIX = ""     # local sub-folder that is not part of the remote file name
+
+# Checkpoints the downloader can fetch. Sizes and SHA-256 come from the Hugging Face file listing at the pinned revision.
+PROFILES = {
+    "standard": {
+        "label": "Qwen4-35B-A3B  ·  Unsloth UD-IQ1_S",
+        "repo": REPO, "revision": REVISION, "files": dict(FILES), "prefix": "",
+        "notice": [],
+    },
+    "uncensored": {
+        "label": "Qwen4-35B-A3B Uncensored  ·  OpenUncensored IQ1_M (bartowski)",
+        "repo": "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+        "revision": "e5f9144f581c49e996fcd679039991ca77d894e1",
+        "files": {
+            "uncensored/OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ1_M.gguf":
+                (21796426624, "3d09b2d11353620abe4855c65fdeb810bf50d696223349d2c4ccbcbfad7b0c61"),
+            "uncensored/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf":
+                (899283680, "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186"),
+        },
+        "prefix": "uncensored/",
+        "notice": ["Community fine-tune with refusals removed (Apache-2.0).",
+                   "Not evaluated by this project. Run it with: lmq chat MODEL_DIR/uncensored -i"],
+    },
+}
+
+
+def select_profile(name):
+    """Point REPO, REVISION and FILES at a profile (FILES is updated in place so importers see it)."""
+    global REPO, REVISION, REMOTE_PREFIX
+    profile = PROFILES[name]
+    REPO, REVISION, REMOTE_PREFIX = profile["repo"], profile["revision"], profile["prefix"]
+    FILES.clear()
+    FILES.update(profile["files"])
+    return profile
+
+
 ROOT = Path(__file__).resolve().parents[1]
 HEADROOM = 2 * 1024**3
 
@@ -46,7 +82,8 @@ def partial_path(path):
 def download_file(path, name, size, digest, record):
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = partial_path(path)
-    url = f"https://huggingface.co/{REPO}/resolve/{REVISION}/{name}"
+    remote = name[len(REMOTE_PREFIX):] if REMOTE_PREFIX and name.startswith(REMOTE_PREFIX) else name
+    url = f"https://huggingface.co/{REPO}/resolve/{REVISION}/{remote}"
     with partial.open("ab") as output:
         start = output.tell()
         record("download_start", file=name, offset=start, bytes=size)
@@ -191,9 +228,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("--download-only", action="store_true")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="standard", help="which checkpoint to fetch")
     parser.add_argument("--offline", action="store_true", help="Require already downloaded weights")
     parser.add_argument("--server", default="llama-server")
     args = parser.parse_args()
+    select_profile(args.profile)
     directory = args.model_dir.expanduser().resolve()
     if directory.is_relative_to(ROOT):
         parser.error("Choose a model directory outside the repository.")

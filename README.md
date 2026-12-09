@@ -53,6 +53,15 @@ make build/lmq && make test
 ./build/lmq chat ~/models/qwen4 -i        # interactive chat with tools
 ```
 
+To use an uncensored fine-tune instead (OpenUncensored `IQ1_M`, 21.8 GB, Apache-2.0, same architecture and size class), add `--uncensored` to the download command and point the chat at its folder:
+
+```sh
+python3 scripts/download_tui.py --uncensored ~/models/qwen4
+./build/lmq chat ~/models/qwen4/uncensored -i
+```
+
+It is a community model that this project has not evaluated. Its tensor names and types match what the engine supports, but loading it on the engine has not been run yet.
+
 Optional extras: `brew install ripgrep` (faster file search), a [SearXNG](https://docs.searxng.org/) instance on `localhost:8888` (web search), and the `mmproj-F16.gguf` projector for images (the download helper fetches it too).
 
 The chat opens with a setup menu: thinking, effort, context window, memory budget, vision, system prompt, tools, KV precision and permissions. Inside the chat `/help` lists the commands and `/quit` or Ctrl-D leaves. See [docs/CHAT.md](docs/CHAT.md).
