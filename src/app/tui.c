@@ -57,31 +57,31 @@ bool tui_show_thinking(void) { return T.show_think; }
 
 /* ---------------- screen ---------------- */
 
+/* The chat runs in the terminal's normal screen: everything printed stays in the terminal's own scrollback (scroll up to the
+ * first message, search, copy). Only two transient things are drawn in place: a one-line progress indicator while nothing
+ * else is being written, and the status line plus input line while waiting for a message. */
+static bool prog_shown;
+
+static void width_now(void) {
+    struct winsize w;
+    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_col >= 40) { T.rows = w.ws_row; T.cols = w.ws_col; } else { T.rows = 24; T.cols = 80; }
+    R.width = T.cols - 3; if (R.width > 110) R.width = 110;
+}
+static void clear_prog(void) { if (prog_shown) { fputs("\r\033[K", stdout); prog_shown = false; } }
+static void draw_prog(void) {
+    if (!T.on) return;
+    if (!T.prog[0]) { clear_prog(); fflush(stdout); return; }
+    if (R.col != 0 && !prog_shown) return;                       /* a line is being written: the progress waits */
+    char t[400]; snprintf(t, sizeof t, "%s", T.prog); if ((int)strlen(t) > T.cols - 4) t[T.cols - 4 > 0 ? T.cols - 4 : 0] = 0;
+    printf("\r\033[K" ACCENT "  %s" RS, t); fflush(stdout); prog_shown = true;
+}
+
 void tui_restore(void) {
     if (!T.on) return; T.on = false;
-    fflush(stdout);
-    fprintf(stderr, RS "\033[?2004l\033[r\033[?25h\033[?1049l"); fflush(stderr);
+    clear_prog(); fputs(RS "\033[?2004l\033[?25h\n", stdout); fflush(stdout);
     tcsetattr(0, TCSANOW, &T.cooked);
 }
 static void on_signal(int sig) { if (sig == SIGINT) { tui_stop = 1; return; } tui_restore(); _exit(128 + sig); }
-
-static void bars(void) {
-    char line[700];
-    fflush(stdout);
-    int lw = (int)strlen(T.left), rw = (int)strlen(T.right), gap = T.cols - 2 - lw - rw; if (gap < 1) gap = 1;
-    snprintf(line, sizeof line, " %s%*s%s ", T.left, gap, "", T.right);
-    fprintf(stderr, "\0337\033[1;1H\033[48;5;236m\033[38;5;252m%-*.*s" RS, T.cols, T.cols, line);
-    if (T.prog[0]) fprintf(stderr, "\033[%d;1H" ACCENT " %-*.*s" RS, T.rows - 1, T.cols - 1, T.cols - 1, T.prog);
-    else fprintf(stderr, "\033[%d;1H" DIM "%-*.*s" RS, T.rows - 1, T.cols, T.cols, T.status);
-    fprintf(stderr, "\0338"); fflush(stderr);
-}
-static void layout(void) {
-    struct winsize w;
-    if (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_row >= 8 && w.ws_col >= 40) { T.rows = w.ws_row; T.cols = w.ws_col; } else { T.rows = 24; T.cols = 80; }
-    R.width = T.cols - 3; if (R.width > 110) R.width = 110;
-    fprintf(stderr, "\0337\033[2;%dr\0338", T.rows - 2);      /* setting the region homes the cursor: keep it */
-    bars();
-}
 
 void tui_start(const char *title, const char *workspace, uint32_t window) {
     (void)workspace;
@@ -90,43 +90,44 @@ void tui_start(const char *title, const char *workspace, uint32_t window) {
     snprintf(T.right, sizeof T.right, "ctx 0/%u", window);
     T.on = true; atexit(tui_restore);
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_signal; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
-    fprintf(stderr, "\033[?1049h\033[2J\033[?2004h"); tcsetattr(0, TCSANOW, &T.noecho);
-    layout(); fprintf(stderr, "\033[2;1H"); fflush(stderr);
+    width_now();
+    fputs("\033[?2004h", stdout); fflush(stdout); tcsetattr(0, TCSANOW, &T.noecho);
 }
 
 static void wrap_plain(const char *text, const char *gut, const char *cont, int indent);
 void tui_welcome(const char *const *lines, int n) {
+    clear_prog();
     printf("\n");
     for (int i = 0; i < n; i++) wrap_plain(lines[i], i == 0 ? "  " BOLD ACCENT : "  " DIM, i == 0 ? "  " BOLD ACCENT : "  " DIM "             ", i == 0 ? 2 : 15);   /* continuation lines line up under the values */
     printf(RS);
     fflush(stdout);
 }
 
-void tui_set_status(const char *text) { snprintf(T.status, sizeof T.status, " %s", text); if (T.on) bars(); }
+void tui_set_status(const char *text) { snprintf(T.status, sizeof T.status, "%s", text); }
 void tui_progress(const char *fmt, ...) {
     if (!fmt) { T.prog[0] = 0; } else { va_list ap; va_start(ap, fmt); vsnprintf(T.prog, sizeof T.prog, fmt, ap); va_end(ap); }
-    if (T.on) bars();
+    draw_prog();
 }
-void tui_progress_clear(void) { T.prog[0] = 0; if (T.on) bars(); }
+void tui_progress_clear(void) { T.prog[0] = 0; clear_prog(); fflush(stdout); }
 void tui_stats(size_t used, uint32_t window, double tok_s, double mem_gb) {
-    snprintf(T.right, sizeof T.right, "ctx %zu/%u  %.1f tok/s  mem %.1f GB", used, window, tok_s, mem_gb);
-    if (T.on) bars();
+    snprintf(T.right, sizeof T.right, "ctx %zu/%u · %.1f tok/s · mem %.1f GB", used, window, tok_s, mem_gb);
 }
 
 /* ---------------- input ---------------- */
 
 int tui_read_line(char *out, size_t cap) {
-    layout();
+    width_now(); clear_prog(); T.prog[0] = 0;
+    { char st[700]; snprintf(st, sizeof st, "%s · %s", T.right, T.status); if ((int)strlen(st) > T.cols - 3) st[T.cols - 3] = 0;
+      printf("\n" DIM "  %s" RS "\n", st); fflush(stdout); }                      /* status line above the prompt */
     struct termios raw = T.cooked; raw.c_lflag &= ~(ICANON | ISIG | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw);
-    fprintf(stderr, "\0337");
     size_t len = 0, cur = 0; int hi = T.nhist; bool paste = false; int rc = 0;
     if (cap > 65536) cap = 65536;
     out[0] = 0;
     for (;;) {
         const size_t room = (size_t)T.cols - 6; size_t start = cur > room ? cur - room : 0;
         char shown[600]; size_t k = 0; for (size_t i = start; i < len && k < sizeof shown - 4 && k < (size_t)T.cols - 5; i++) shown[k++] = out[i] == '\n' ? ' ' : out[i]; shown[k] = 0;
-        fprintf(stderr, "\033[%d;1H\033[K " USERC "❯" RS " %s\033[%d;%zuH", T.rows, len ? shown : DIM "message, /help, Ctrl-D quits" RS, T.rows, 4 + (cur - start));
-        fflush(stderr);
+        printf("\r\033[K " USERC "❯" RS " %s\r\033[%zuC", len ? shown : DIM "message, /help, Ctrl-D quits" RS, 3 + (cur - start));
+        fflush(stdout);
         unsigned char c; ssize_t got = read(0, &c, 1);
         if (got != 1) { if (got < 0 && errno == EINTR) continue; rc = 0; break; }
         if (c == 27) {
@@ -160,7 +161,7 @@ int tui_read_line(char *out, size_t cap) {
         if (c >= 32) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = (char)c; len++; } }
     }
     tcsetattr(0, TCSANOW, &T.noecho);
-    fprintf(stderr, "\033[%d;1H\033[K\0338", T.rows); fflush(stderr);
+    printf("\r\033[K\033[1A\r\033[K\033[1A\r\033[K"); fflush(stdout);       /* remove the prompt, the status line and the blank line above it */
     if (rc == 1) { if (T.nhist < 40) T.nhist++; else memmove(T.hist, T.hist + 1, sizeof T.hist - sizeof T.hist[0]); snprintf(T.hist[T.nhist - 1], sizeof T.hist[0], "%s", out); }
     return rc;
 }
@@ -304,6 +305,7 @@ static void wrap_plain(const char *text, const char *gut, const char *cont, int 
 }
 
 void tui_user(const char *text, int n_images) {
+    clear_prog();
     printf("\n");
     wrap_plain(text, USERC "  ▌ " RS BOLD, USERC "  ▌ " RS BOLD, 4);
     if (n_images > 0) printf(DIM "    [%d image%s attached]" RS "\n", n_images, n_images == 1 ? "" : "s");
@@ -311,6 +313,7 @@ void tui_user(const char *text, int n_images) {
 }
 
 void tui_note(int kind, const char *fmt, ...) {
+    clear_prog();
     char b[1200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     size_t n = strlen(b); while (n && (b[n - 1] == '\n')) b[--n] = 0;
     char *s = b; while (*s == '\n') s++;
@@ -319,7 +322,7 @@ void tui_note(int kind, const char *fmt, ...) {
     wrap_plain(s, g, kind == 2 ? ERRC "    " : kind == 1 ? WARNC "    " : DIM "    ", 4); printf(RS); fflush(stdout);
 }
 
-void tui_command_echo(const char *line) { printf("\n" DIM "  ❯ %s" RS "\n", line); fflush(stdout); }
+void tui_command_echo(const char *line) { clear_prog(); printf("\n" DIM "  ❯ %s" RS "\n", line); fflush(stdout); }
 void tui_command_output_begin(void) { fflush(stdout); fputs(DIM, stderr); }
 void tui_command_output_end(void) { fputs(RS, stderr); fflush(stderr); }
 
@@ -333,6 +336,7 @@ void tui_reply_begin(bool thinking) {
 }
 
 static void end_thinking(void) {
+    clear_prog();
     flush_word(); if (R.col) newline();
     const double s = now_s() - R.think_t0;
     if (R.think_tokens > 0) printf(DIM "  ◇ thought for %.1f s · %d tokens" RS "\n\n", s, R.think_tokens);
@@ -348,16 +352,18 @@ void tui_reply_text(const char *p, size_t n) {
     if (R.mode == 2) return;
     if (R.mode == 1) {
         R.think_tokens++;
+        if (T.show_think) clear_prog();
         if (!T.show_think && (R.think_tokens % 4) == 1) tui_progress("thinking… %d tokens · %.0f s   (Ctrl-C stops)", R.think_tokens, now_s() - R.think_t0);
         for (size_t i = 0; i < n; i++) think_char((unsigned char)p[i]);
     } else {
+        if (prog_shown) { clear_prog(); T.prog[0] = 0; }
         for (size_t i = 0; i < n; i++) answer_char((unsigned char)p[i]);
-        if ((R.tokens % 6) == 0) { const double el = now_s() - R.t0; tui_progress("writing… %d tokens · %.1f tok/s   (Ctrl-C stops)", R.tokens, el > 0 ? R.tokens / el : 0); }
     }
     fflush(stdout);
 }
 
 void tui_reply_end(int tokens, double seconds, bool stopped) {
+    clear_prog();
     if (R.mode == 1) { flush_word(); if (R.col) newline(); if (!T.show_think) printf(DIM "  ◇ thinking stopped after %d tokens" RS "\n", R.think_tokens); }
     if (R.llen) { const int k = R.llen; R.llen = 0; for (int i = 0; i < k; i++) inline_char((unsigned char)R.lead[i]); }
     if (R.star) { R.star = false; word_char('*'); }
@@ -389,6 +395,7 @@ static void args_summary(const char *args, char *out, size_t cap) {
 }
 
 void tui_tool_result(const char *name, const char *args, const char *result, bool bad) {
+    clear_prog();
     char sum[400]; args_summary(args, sum, sizeof sum);
     int lines = 0; for (const char *c = result; *c; c++) if (*c == '\n') lines++; if (result[0] && result[strlen(result) - 1] != '\n') lines++;
     printf(TOOLC "  ◆ %s" RS " %s%s" RS "  %s\n", name, DIM, sum, bad ? ERRC "✗" RS : OKC "✓" RS);
@@ -405,6 +412,7 @@ void tui_tool_result(const char *name, const char *args, const char *result, boo
 }
 
 bool tui_approve(const char *name, const char *args) {
+    clear_prog();
     char sum[400]; args_summary(args, sum, sizeof sum);
     printf(WARNC "  ? %s" RS " %s\n" WARNC "    allow?" RS " [y]es / [n]o " , name, sum); fflush(stdout);
     tui_progress("waiting for your answer: y allows this call, n declines it");

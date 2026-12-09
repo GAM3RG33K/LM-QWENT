@@ -6,11 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Full-screen chat interface for a terminal: alternate screen, a header bar, the conversation scrolling in the
- * middle, a status bar and an input line at the bottom. The renderer turns the model's stream into blocks:
+/* Chat interface for a terminal. The conversation is printed into the terminal's normal screen, so its scrollback keeps the
+ * whole history; a transient progress line and the status and input lines at the bottom are drawn in place. The renderer turns the model's stream into blocks:
  * the user's message, a collapsed or dimmed thinking block, the answer with light markdown (headings, lists,
- * bold, inline code, fenced code blocks, word wrap), tool-call cards and approval prompts. Progress and
- * statistics go to the bars, not into the conversation. */
+ * bold, inline code, fenced code blocks, word wrap), tool-call cards and approval prompts. Progress and statistics stay out of the conversation. */
 
 extern volatile sig_atomic_t tui_stop;        /* set by Ctrl-C while the model is writing */
 
