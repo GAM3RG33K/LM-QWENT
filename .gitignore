@@ -48,6 +48,7 @@
 !/scripts/embed_metal.py
 !/scripts/verify_qwen4.py
 !/scripts/verify_qwen4.sh
+!/scripts/cachesim.py
 !/scripts/download_tui.py
 !/scripts/replay_qwen4_routes.py
 !/scripts/capture_qwen4_routes.py
