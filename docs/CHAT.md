@@ -20,4 +20,8 @@ Commands inside the chat (also usable before the first message):
     /status  /stats    settings, context use, memory, cache hits and misses
     /help  /quit
 
-Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when an image is attached and freed right after (it adds up to a few hundred MB of footprint during the encode; a 640x488 image took 4.6 s). Checked 2026-12-09: a news-page image gave "MEN WALK ON MOON" and a follow-up in the same session "July 21, 1969". Images are dropped when the conversation is compressed or reset. Video and tools are not available in interactive mode yet.
+Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when an image is attached and freed right after (it adds up to a few hundred MB of footprint during the encode; a 640x488 image took 4.6 s). Checked 2026-12-09: a news-page image gave "MEN WALK ON MOON" and a follow-up in the same session "July 21, 1969". Images are dropped when the conversation is compressed or reset. Video is not available in interactive mode yet.
+
+## Tools in chat
+
+`-i --tools` (or menu item 10) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. `--max-rounds N` limits tool rounds per message.
