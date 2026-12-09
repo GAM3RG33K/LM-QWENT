@@ -189,6 +189,36 @@ static void test_batch(void) {
         printf("batched attention, %u tokens after %u single ones: output %.1e, pooled keys %.1e\n", N, T0, e, ep);
         CHECK(e < 1e-2 && ep < 1e-2, "batched attention differs");
     }
+    /* sparse attention: a small indexer budget so that the top-k selection is active; single tokens, then a block, then single tokens again */
+    {
+        const uint32_t E = 64, H = 4, KH = 2, D = 64, RD = 16, KP = 4, TOP = 6, IH = 2, ID = 32, CAP = 160, T0 = 40, NB = 50, T1 = 30;
+        lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, W((size_t)H * D * 2, E, 0.4), W((size_t)KH * D, E, 0.4), W((size_t)KH * D, E, 0.4), W(E, (size_t)H * D, 0.3), galloc(D, 0.5), galloc(D, 0.5),
+                       KP, TOP, IH, ID, W((size_t)IH * ID, E, 0.5), W(ID, E, 0.5), galloc(ID, 0.5), galloc(ID, 0.5), false, { 2, 1, 1 } };
+        for (uint32_t i = 0; i < D; i++) { ((float *)a.q_norm)[i] += 1.0f; ((float *)a.k_norm)[i] += 1.0f; }
+        for (uint32_t i = 0; i < ID; i++) { ((float *)a.idx_k_norm)[i] += 1.0f; ((float *)a.idx_q_norm)[i] += 1.0f; }
+        lmq_attn_cache cc, cg; lmq_attn_cache_opts go = { 16, 0, NULL, true };
+        CHECK(lmq_attn_cache_init(&a, &cc, CAP) && lmq_attn_cache_init_ex(&a, &cg, CAP, &go), "sparse attn caches");
+        const uint32_t TT = T0 + NB + T1;
+        float *x = galloc((size_t)TT * E, 1.2), *out = lmq_mtl_alloc((size_t)NB * E * 4), *oc = malloc((size_t)TT * E * 4), *o1 = lmq_mtl_alloc(E * 4);
+        uint32_t *rps = lmq_mtl_alloc((size_t)NB * 12);
+        float *scratch1 = lmq_mtl_alloc(lmq_mtl_attn_scratch_floats(&a) * 4), *scratch = lmq_mtl_alloc(lmq_mtl_attn_scratch_floats_n(&a, NB) * 4);
+        double worst = 0; uint32_t wt = 0;
+        for (uint32_t t = 0; t < TT; t++) {
+            const uint32_t rp[3] = { t, t, t };
+            CHECK(lmq_attn_forward_pos(&a, &cc, t, rp, x + (size_t)t * E, oc + (size_t)t * E), "cpu sparse attn");
+            if (t < T0 || t >= T0 + NB) {
+                CHECK(lmq_mtl_attn_gpu_ok(&a, &cg, t, 1), "gpu_ok single");
+                lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn(c, &a, &cg, t, rp, x + (size_t)t * E, o1, scratch1), "enc sparse single"); CHECK(lmq_mtl_commit(c, true), "run sparse single");
+                double e = normwise(o1, oc + (size_t)t * E, E); if (e > worst) { worst = e; wt = t; }
+            } else { rps[(t - T0) * 3] = rps[(t - T0) * 3 + 1] = rps[(t - T0) * 3 + 2] = t; }
+            if (t == T0 + NB - 1) {
+                lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn_n(c, &a, &cg, T0, rps, x + (size_t)T0 * E, out, scratch, NB), "enc sparse block"); CHECK(lmq_mtl_commit(c, true), "run sparse block");
+                double e = normwise(out, oc + (size_t)T0 * E, (size_t)NB * E); if (e > worst) { worst = e; wt = 1000 + t; }
+            }
+        }
+        printf("sparse attention (top %u of up to %u blocks, %u tokens): worst output difference %.1e (at %u)\n", TOP, TT / KP, TT, worst, wt);
+        CHECK(worst < 1e-2, "sparse attention differs");
+    }
     /* MoE with host routing and per-expert grouping */
     {
         const uint32_t E = 128, NE = 24, U = 4, FF = 64, SFF = 48, HC = 4, SLOTS = 80; const size_t slot_floats = (size_t)FF * E;

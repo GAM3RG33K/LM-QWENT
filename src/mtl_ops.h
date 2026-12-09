@@ -68,4 +68,7 @@ bool lmq_mtl_enc_moe_expert_n(lmq_mtl_cmd *c, const lmq_moe *m, const lmq_mtl_mo
 bool lmq_mtl_enc_moe_shared_n(lmq_mtl_cmd *c, const lmq_moe *m, const float *x, float *scratch, uint32_t n);
 bool lmq_mtl_enc_moe_combine_n(lmq_mtl_cmd *c, const lmq_moe *m, const float *wts, float *streams, const float *inject, uint32_t hc, float *scratch, uint32_t n);
 
+/* True when the GPU can run this attention layer for tokens pos0 .. pos0+n-1: dense below 2048 positions, sparse (indexer top-k selection) beyond. */
+bool lmq_mtl_attn_gpu_ok(const lmq_attn *a, const lmq_attn_cache *cache, uint32_t pos0, uint32_t n);
+
 #endif

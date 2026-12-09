@@ -51,6 +51,8 @@ typedef struct {
 /* Allocator for GPU-visible (shared) memory, used when lmq_attn_cache_opts.gpu is set. Returned memory is zeroed. */
 void lmq_attn_set_gpu_alloc(void *(*alloc)(size_t), void (*release)(void *));
 
+#define LMQ_IDX_SCORE_TOKENS 8
+
 typedef struct lmq_attn_cache {
     uint32_t capacity, page_positions, n_pages, max_resident, resident;
     bool half, paged;                   /* half: keys and values stored as 16-bit floats */
@@ -61,6 +63,7 @@ typedef struct lmq_attn_cache {
     float *pooled;                      /* one pooled key per completed block */
     uint32_t *slot_t;                   /* t position of every stored slot (indexer layers: pooled keys rotate at their first member's) */
     void *gpu_pages;                    /* one block holding every page when gpu allocated (pages[i] point into it) */
+    float *idx_scores;                  /* GPU: indexer block scores of LMQ_IDX_SCORE_TOKENS tokens (capacity / kpool + 1 floats each) */
     uint64_t reads, writes;             /* pages read from and written to the spill file */
 } lmq_attn_cache;
 

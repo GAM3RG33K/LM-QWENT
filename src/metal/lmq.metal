@@ -500,3 +500,150 @@ kernel void lmq_moe_combine_n(constant moe_combn_args &a [[buffer(0)]], device c
     if (a.has_shared) acc += ys[(size_t)t * a.E + e] * lmq_sigmoid(gate[t]);
     for (uint s = 0; s < a.hc; s++) streams[((size_t)t * a.hc + s) * a.E + e] += acc * (2.0f * lmq_sigmoid(inject[t * a.hc + s]));
 }
+
+// ---- sparse attention for indexer layers beyond the dense window: indexer query prep, block scores, top-k block selection, gathered attention ----
+
+// Indexer queries: per (head, token) rms norm with the indexer's query norm and plain rotary embedding at the token's text position (as the CPU path).
+struct idxq_args { uint ID; uint rope_dims; float base; float eps; uint stride; };
+kernel void lmq_attn_idxq_n(constant idxq_args &a [[buffer(0)]], device float *iq [[buffer(1)]], device const float *qnorm [[buffer(2)]], device const uint *rps [[buffer(3)]],
+                            uint2 ht [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort2 ntgv [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const ushort ntg = ntgv.x;
+    threadgroup float sh[8];
+    threadgroup float buf[512];
+    device float *v = iq + (size_t)ht.y * a.stride + (size_t)ht.x * a.ID;
+    float ss = 0;
+    for (uint i = tid; i < a.ID; i += ntg) { const float x = v[i]; buf[i] = x; ss += x * x; }
+    ss = lmq_tg_sum(ss, sh, tid, ntg, lane, sg);
+    const float inv = 1.0f / sqrt(ss / (float)a.ID + a.eps);
+    for (uint i = tid; i < a.ID; i += ntg) buf[i] = buf[i] * inv * qnorm[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_ = a.rope_dims / 2;
+    const float scale = pow(a.base, -2.0f / (float)a.rope_dims);
+    const float pos = (float)rps[ht.y * 3];
+    for (uint i = tid; i < a.ID; i += ntg) {
+        float val = buf[i];
+        if (i < a.rope_dims) {
+            const uint p = i < half_ ? i : i - half_;
+            float theta = pos; for (uint j = 0; j < p; j++) theta *= scale;
+            const float c = cos(theta), s = sin(theta);
+            const float x0 = buf[p], x1 = buf[p + half_];
+            val = i < half_ ? x0 * c - x1 * s : x0 * s + x1 * c;
+        }
+        v[i] = val;
+    }
+}
+
+// score[tt][j] = sum over indexer heads of max(0, <q_h, pooled_j>) / sqrt(ID), for the blocks visible to token t0 + tt (blocks ending at or before its position)
+struct idxs_args { uint ID; uint IH; uint KP; uint pos0; uint t0; uint nvmax; float w; uint stride; };
+kernel void lmq_idx_scores(constant idxs_args &a [[buffer(0)]], device const float *iq [[buffer(1)]], device const float *pooled [[buffer(2)]], device float *scores [[buffer(3)]],
+                           uint2 gt [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint t = a.t0 + gt.y, j = gt.x * 128 + tid;
+    const uint nv = (a.pos0 + t + 1) / a.KP;
+    if (j >= nv) return;
+    device const float *pk = pooled + (size_t)j * a.ID;
+    float s = 0;
+    for (uint h = 0; h < a.IH; h++) {
+        device const float *q = iq + (size_t)t * a.stride + (size_t)h * a.ID;
+        float d = 0; for (uint i = 0; i < a.ID; i++) d += q[i] * pk[i];
+        if (d > 0) s += d * a.w;
+    }
+    scores[(size_t)gt.y * a.nvmax + j] = s;
+}
+
+// Top `top` blocks by score (equal scores prefer the lower block), emitted as ascending positions followed by the positions of the unfinished last block.
+// Scores are never negative, so their bit patterns order like the values. One threadgroup of 1024 threads per token.
+struct topk_args { uint KP; uint top; uint pos0; uint t0; uint nvmax; uint selstride; };
+static inline uint lmq_tg_scan(uint v, threadgroup uint *sh, ushort tid, ushort lane, ushort sg, thread uint &total) {
+    const uint inc = simd_prefix_inclusive_sum(v);
+    if (lane == 31) sh[sg] = inc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = 0; total = 0;
+    for (ushort i = 0; i < 32; i++) { const uint x = sh[i]; if (i < sg) base += x; total += x; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return base + inc - v;       // exclusive prefix over the threadgroup
+}
+kernel void lmq_idx_topk(constant topk_args &a [[buffer(0)]], device const float *scores [[buffer(1)]], device uint *sel [[buffer(2)]], device uint *nsel [[buffer(3)]],
+                         uint gt [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint NT = 1024;
+    threadgroup uint sh[32];
+    const uint t = a.t0 + gt, pos = a.pos0 + t, nv = (pos + 1) / a.KP;
+    device uint *out = sel + (size_t)t * a.selstride;
+    device const float *sc = scores + (size_t)gt * a.nvmax;
+    if (nv <= a.top) {                                    // everything is attended
+        for (uint p = tid; p <= pos; p += NT) out[p] = p;
+        if (tid == 0) nsel[t] = pos + 1;
+        return;
+    }
+    // k-th largest key by bisection on the bit pattern
+    uint prefix = 0, total;
+    for (int bit = 31; bit >= 0; bit--) {
+        const uint cand = prefix | (1u << bit);
+        uint cnt = 0;
+        for (uint j = tid; j < nv; j += NT) cnt += as_type<uint>(sc[j]) >= cand ? 1u : 0u;
+        lmq_tg_scan(cnt, sh, tid, lane, sg, total);
+        if (total >= a.top) prefix = cand;
+    }
+    const uint T = prefix;
+    // contiguous segment per thread so that "lowest index first" among equal keys is a prefix over threads
+    const uint seg = (nv + NT - 1) / NT, lo = min(nv, (uint)tid * seg), hi = min(nv, lo + seg);
+    uint n_gt = 0, n_eq = 0;
+    for (uint j = lo; j < hi; j++) { const uint k = as_type<uint>(sc[j]); n_gt += k > T ? 1u : 0u; n_eq += k == T ? 1u : 0u; }
+    uint gt_total, eq_total;
+    lmq_tg_scan(n_gt, sh, tid, lane, sg, gt_total);
+    const uint eq_before = lmq_tg_scan(n_eq, sh, tid, lane, sg, eq_total);
+    const uint need_eq = a.top - gt_total;                // equal keys to take, lowest indices first
+    const uint allow = eq_before >= need_eq ? 0u : min(n_eq, need_eq - eq_before);
+    const uint mine = n_gt + allow;
+    uint chosen_total;
+    uint off = lmq_tg_scan(mine, sh, tid, lane, sg, chosen_total);
+    uint taken = 0;
+    for (uint j = lo; j < hi; j++) {
+        const uint k = as_type<uint>(sc[j]);
+        bool pick = k > T;
+        if (!pick && k == T && taken < allow) { pick = true; taken++; }
+        if (pick) { for (uint m = 0; m < a.KP; m++) out[off * a.KP + m] = j * a.KP + m; off++; }
+    }
+    const uint n_tail = (pos + 1) % a.KP;
+    if (tid < n_tail) out[chosen_total * a.KP + tid] = pos + 1 - n_tail + tid;
+    if (tid == 0) nsel[t] = chosen_total * a.KP + n_tail;
+}
+
+// Dense kernel's twin over a selected position list: one threadgroup (256 threads) per (query head, token).
+struct attn_decs_args { uint H; uint KH; uint D; uint kv_half; uint PG; uint qostride; uint qfstride; uint ostride; uint selstride; };
+kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], device const float *qo_ [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf_ [[buffer(4)]], device float *out_ [[buffer(5)]],
+                                   device const uint *sel_ [[buffer(6)]], device const uint *nsel [[buffer(7)]],
+                                   uint3 ht [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort3 ntgv [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const ushort ntg = ntgv.x;
+    threadgroup float sc[2560];
+    threadgroup float qs[512];
+    threadgroup float sh[8];
+    const uint h = ht.x, t = ht.y, n = nsel[t];
+    device const uint *sel = sel_ + (size_t)t * a.selstride;
+    device const float *qo = qo_ + (size_t)t * a.qostride, *qf = qf_ + (size_t)t * a.qfstride; device float *out = out_ + (size_t)t * a.ostride;
+    const uint group = a.H / a.KH, kh = h / group;
+    for (uint i = tid; i < a.D; i += ntg) qs[i] = qo[(size_t)h * a.D + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = 1.0f / sqrt((float)a.D);
+    float mx = -INFINITY;
+    for (uint p = tid; p < n; p += ntg) {
+        float dot_ = 0;
+        const uint base = lmq_kidx(sel[p], kh, 0, a.PG, a.KH, a.D);
+        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
+        const float s = dot_ * scale;
+        sc[p] = s; mx = max(mx, s);
+    }
+    mx = simd_max(mx);
+    if (lane == 0) sh[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m2 = -INFINITY; for (ushort i = 0; i < (ntg + 31) / 32; i++) m2 = max(m2, sh[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0;
+    for (uint p = tid; p < n; p += ntg) { const float e = exp(sc[p] - m2); sc[p] = e; sum += e; }
+    sum = lmq_tg_sum(sum, sh, tid, ntg, lane, sg);
+    const float invs = 1.0f / sum;
+    for (uint d = tid; d < a.D; d += ntg) {
+        float acc = 0;
+        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_load_kv(vc, lmq_vidx(sel[p], kh, d, a.PG, a.KH, a.D), a.kv_half);
+        out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
+    }
+}

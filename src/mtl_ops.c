@@ -1,4 +1,6 @@
 #include "mtl_ops.h"
+static bool sparse_needed(const lmq_attn *a, uint32_t pos0, uint32_t n);
+
 
 #include <math.h>
 
@@ -59,12 +61,15 @@ bool lmq_mtl_enc_gdn(lmq_mtl_cmd *c, const lmq_gdn *g, float *state, const float
     return lmq_mtl_enc_mv(c, g->out.type, g->out.data, g->out.rows, g->out.cols, o, out);
 }
 
-size_t lmq_mtl_attn_scratch_floats(const lmq_attn *a) {
-    return (size_t)a->n_head * a->dim * 2 + 2 * (size_t)a->n_head_kv * a->dim + (size_t)a->n_head * a->dim * 2 + a->idx_dim + 16;
-}
+size_t lmq_mtl_attn_scratch_floats(const lmq_attn *a) { return lmq_mtl_attn_scratch_floats_n(a, 1); }
 
 bool lmq_mtl_enc_attn(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos, const uint32_t rp[3], const float *x, float *out, float *scratch) {
     const uint32_t H = a->n_head, KH = a->n_head_kv, D = a->dim;
+    if (sparse_needed(a, pos, 1)) {
+        uint32_t *rps3 = (uint32_t *)(void *)(scratch + lmq_mtl_attn_scratch_floats(a) - 16);     /* the batched kernels read rotary positions from GPU memory */
+        rps3[0] = rp[0]; rps3[1] = rp[1]; rps3[2] = rp[2];
+        return lmq_mtl_enc_attn_n(c, a, cache, pos, rps3, x, out, scratch, 1);
+    }
     if (!cache->gpu_pages || pos >= 2048 || pos >= cache->capacity || D > 512 || D % 2 || a->rope_dims > D) return false;
     float *qf = scratch, *kn = qf + (size_t)H * D * 2, *vn = kn + (size_t)KH * D, *qo = vn + (size_t)KH * D, *att = qo + (size_t)H * D, *rawk = att + (size_t)H * D;
     if (!lmq_mtl_enc_mv(c, a->wq.type, a->wq.data, a->wq.rows, a->wq.cols, x, qf) || !lmq_mtl_enc_mv(c, a->wk.type, a->wk.data, a->wk.rows, a->wk.cols, x, kn) ||
@@ -193,13 +198,25 @@ bool lmq_mtl_enc_gdn_n(lmq_mtl_cmd *c, const lmq_gdn *g, float *state, const flo
     return lmq_mtl_enc_mm(c, g->out.type, g->out.data, g->out.rows, g->out.cols, o, n, out, false);
 }
 
+/* per token: q+gate, key, value, query, attention output, raw indexer key, then the sparse path's indexer queries and selected positions; one count per token */
+static size_t sel_stride(const lmq_attn *a) { return a->kpool ? (size_t)a->top_pools * a->kpool + a->kpool : 0; }
 size_t lmq_mtl_attn_scratch_floats_n(const lmq_attn *a, uint32_t n) {
-    return (size_t)n * ((size_t)a->n_head * a->dim * 2 + 2 * (size_t)a->n_head_kv * a->dim + (size_t)a->n_head * a->dim * 2 + a->idx_dim) + 16;
+    return (size_t)n * ((size_t)a->n_head * a->dim * 2 + 2 * (size_t)a->n_head_kv * a->dim + (size_t)a->n_head * a->dim * 2 + a->idx_dim + (size_t)a->idx_heads * a->idx_dim + sel_stride(a) + 1) + 16;
+}
+
+/* does this block of tokens need the sparse (selected positions) attention, and can the GPU run it? */
+static bool sparse_needed(const lmq_attn *a, uint32_t pos0, uint32_t n) { return a->kpool && ((pos0 + n) > 2048 || (pos0 + n) / a->kpool > a->top_pools); }
+bool lmq_mtl_attn_gpu_ok(const lmq_attn *a, const lmq_attn_cache *cache, uint32_t pos0, uint32_t n) {
+    const uint32_t D = a->dim;
+    if (!cache->gpu_pages || pos0 + n > cache->capacity || D > 512 || D % 2 || a->rope_dims > D) return false;
+    if (!sparse_needed(a, pos0, n)) return pos0 + n <= 2048;
+    return cache->idx_scores && a->idx_dim <= 512 && a->idx_dim % 2 == 0 && a->rope_dims <= a->idx_dim && sel_stride(a) <= 2560;
 }
 
 bool lmq_mtl_enc_attn_n(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos0, const uint32_t *rps, const float *x, float *out, float *scratch, uint32_t n) {
     const uint32_t H = a->n_head, KH = a->n_head_kv, D = a->dim;
-    if (!cache->gpu_pages || pos0 + n > 2048 || pos0 + n > cache->capacity || D > 512 || D % 2 || a->rope_dims > D) return false;
+    if (!lmq_mtl_attn_gpu_ok(a, cache, pos0, n)) return false;
+    const bool sparse = sparse_needed(a, pos0, n);
     float *qf = scratch, *kn = qf + (size_t)n * H * D * 2, *vn = kn + (size_t)n * KH * D, *qo = vn + (size_t)n * KH * D, *att = qo + (size_t)n * H * D, *rawk = att + (size_t)n * H * D;
     if (!lmq_mtl_enc_mm(c, a->wq.type, a->wq.data, a->wq.rows, a->wq.cols, x, n, qf, false) || !lmq_mtl_enc_mm(c, a->wk.type, a->wk.data, a->wk.rows, a->wk.cols, x, n, kn, false) ||
         !lmq_mtl_enc_mm(c, a->wv.type, a->wv.data, a->wv.rows, a->wv.cols, x, n, vn, false)) return false;
@@ -214,6 +231,26 @@ bool lmq_mtl_enc_attn_n(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache
         lmq_mtl_arg b[6] = { ARG(rawk, (size_t)n * a->idx_dim), ARG(cache->raw_ring, (size_t)a->kpool * a->idx_dim), ARG(cache->pooled, (size_t)(cache->capacity / a->kpool + 1) * a->idx_dim), { cache->slot_t, (size_t)cache->capacity * 4 }, ARG(a->idx_k_norm, a->idx_dim), { rps, (size_t)n * 12 } };
         if (!lmq_mtl_enc(c, "lmq_attn_idx_n", &p, sizeof p, b, 6, 1, 1, 1, 128, 1, 1)) return false;
     }
+    if (sparse) {
+        const uint32_t IH = a->idx_heads, ID = a->idx_dim, KP = a->kpool, SS = (uint32_t)sel_stride(a), nvcap = cache->capacity / KP + 1;
+        float *iq = rawk + (size_t)n * ID; uint32_t *sel = (uint32_t *)(void *)(iq + (size_t)n * IH * ID), *nsel = sel + (size_t)n * SS;
+        if (!lmq_mtl_enc_mm(c, a->idx_q.type, a->idx_q.data, a->idx_q.rows, a->idx_q.cols, x, n, iq, false)) return false;
+        { struct { uint32_t ID, rope_dims; float base, eps; uint32_t stride; } p = { ID, a->rope_dims, a->rope_base, a->eps, IH * ID };
+          lmq_mtl_arg b[3] = { ARG(iq, (size_t)n * IH * ID), ARG(a->idx_q_norm, ID), { rps, (size_t)n * 12 } };
+          if (!lmq_mtl_enc(c, "lmq_attn_idxq_n", &p, sizeof p, b, 3, IH, n, 1, 128, 1, 1)) return false; }
+        for (uint32_t t0 = 0; t0 < n; t0 += LMQ_IDX_SCORE_TOKENS) {
+            const uint32_t nt = n - t0 < LMQ_IDX_SCORE_TOKENS ? n - t0 : LMQ_IDX_SCORE_TOKENS, nv = (pos0 + t0 + nt) / KP;
+            { struct { uint32_t ID, IH, KP, pos0, t0, nvmax; float w; uint32_t stride; } p = { ID, IH, KP, pos0, t0, nvcap, 1.0f / sqrtf((float)ID), IH * ID };
+              lmq_mtl_arg b[3] = { ARG(iq, (size_t)n * IH * ID), ARG(cache->pooled, (size_t)nvcap * ID), { cache->idx_scores, (size_t)LMQ_IDX_SCORE_TOKENS * nvcap * 4 } };
+              if (!lmq_mtl_enc(c, "lmq_idx_scores", &p, sizeof p, b, 3, nv ? (nv + 127) / 128 : 1, nt, 1, 128, 1, 1)) return false; }
+            { struct { uint32_t KP, top, pos0, t0, nvmax, selstride; } p = { KP, a->top_pools, pos0, t0, nvcap, SS };
+              lmq_mtl_arg b[3] = { { cache->idx_scores, (size_t)LMQ_IDX_SCORE_TOKENS * nvcap * 4 }, { sel, (size_t)n * SS * 4 }, { nsel, (size_t)n * 4 } };
+              if (!lmq_mtl_enc(c, "lmq_idx_topk", &p, sizeof p, b, 3, nt, 1, 1, 1024, 1, 1)) return false; }
+        }
+        struct { uint32_t H, KH, D, kv_half, PG, qostride, qfstride, ostride, selstride; } p = { H, KH, D, a->kv_half ? 1u : 0u, cache->page_positions, H * D, H * D * 2, H * D, SS };
+        lmq_mtl_arg b[7] = { ARG(qo, (size_t)n * H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes }, ARG(qf, (size_t)n * H * D * 2), ARG(att, (size_t)n * H * D), { sel, (size_t)n * SS * 4 }, { nsel, (size_t)n * 4 } };
+        if (!lmq_mtl_enc(c, "lmq_attn_decode_sparse", &p, sizeof p, b, 7, H, n, 1, 256, 1, 1)) return false;
+    } else
     { struct { uint32_t H, KH, D, pos0, kv_half, PG, qostride, qfstride, ostride; } p = { H, KH, D, pos0, a->kv_half ? 1u : 0u, cache->page_positions, H * D, H * D * 2, H * D };
       lmq_mtl_arg b[5] = { ARG(qo, (size_t)n * H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes }, ARG(qf, (size_t)n * H * D * 2), ARG(att, (size_t)n * H * D) };
       if (!lmq_mtl_enc(c, "lmq_attn_decode_n", &p, sizeof p, b, 5, H, n, 1, 256, 1, 1)) return false; }

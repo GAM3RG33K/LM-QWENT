@@ -554,7 +554,7 @@ static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t
 static lmq_mtl_cmd *gpu_encode_dense(const lmq_model *m, lmq_session *s, uint32_t il, const uint32_t *rp) {
     gpu_ctx *g = m->gx; const layer_t *L = &m->layer[il];
     const uint32_t E = m->cfg.n_embd, HC = m->cfg.hc_count;
-    if (!L->recurrent && s->pos >= 2048) {
+    if (!L->recurrent && !lmq_mtl_attn_gpu_ok(&L->attn, &s->acache[il], s->pos, 1)) {
         /* beyond the GPU attention kernel's range (sparse indexer): the layer's attention block runs on the CPU on the shared KV pages, the rest stays on the GPU */
         lmq_mtl_cmd *c1 = lmq_mtl_begin();
         if (!c1) return NULL;
@@ -761,7 +761,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
         }
         if (ok && dense) {      /* dense half of layer il */
             ok = lmq_mtl_enc_hc_mix_n(dense, &L->attn_mix, g->streams_n, g->cur_n, g->inj1_n, g->shc_n, n);
-            const bool cpu_attn = !L->recurrent && s->pos + n > 2048;     /* beyond the GPU kernel's range: attention blocks on the CPU, token by token (causal), rest on the GPU */
+            const bool cpu_attn = !L->recurrent && !lmq_mtl_attn_gpu_ok(&L->attn, &s->acache[il], s->pos, n);     /* beyond the GPU kernel's range: attention blocks on the CPU, token by token (causal), rest on the GPU */
             if (ok && cpu_attn) {
                 ok = lmq_mtl_commit(dense, true);
                 for (uint32_t t = 0; ok && t < n; t++) ok = lmq_attn_forward_pos(&L->attn, &s->acache[il], s->pos + t, g->rps_n + (size_t)t * 3, g->cur_n + (size_t)t * E, g->blk_n + (size_t)t * E);

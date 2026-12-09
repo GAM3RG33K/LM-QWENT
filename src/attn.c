@@ -60,7 +60,7 @@ size_t lmq_attn_cache_bytes_ex(const lmq_attn *a, uint32_t capacity, const lmq_a
     uint32_t pg, np; size_t pb, row; geometry(a, capacity, o, &pg, &np, &pb, &row);
     size_t pages = o && o->ssd_dir && o->resident_pages && o->resident_pages < np ? o->resident_pages : np;
     size_t bytes = pages * pb + (size_t)np * sizeof(void *) * 3;
-    if (a->kpool) bytes += (size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float) + (size_t)a->kpool * a->idx_dim * sizeof(float) + (size_t)capacity * sizeof(uint32_t);
+    if (a->kpool) bytes += (size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float) + (size_t)a->kpool * a->idx_dim * sizeof(float) + (size_t)capacity * sizeof(uint32_t) + (size_t)LMQ_IDX_SCORE_TOKENS * (capacity / a->kpool + 1) * sizeof(float);
     return bytes;
 }
 size_t lmq_attn_cache_bytes(const lmq_attn *a, uint32_t capacity) { return lmq_attn_cache_bytes_ex(a, capacity, NULL); }
@@ -90,14 +90,15 @@ bool lmq_attn_cache_init_ex(const lmq_attn *a, lmq_attn_cache *c, uint32_t capac
         c->raw_ring = gpu ? g_gpu_alloc((size_t)a->kpool * a->idx_dim * sizeof(float)) : calloc((size_t)a->kpool * a->idx_dim, sizeof(float));
         c->pooled = gpu ? g_gpu_alloc((size_t)(capacity / a->kpool + 1) * a->idx_dim * sizeof(float)) : calloc((size_t)(capacity / a->kpool + 1) * a->idx_dim, sizeof(float));
         c->slot_t = gpu ? g_gpu_alloc((size_t)(capacity ? capacity : 1) * sizeof(uint32_t)) : calloc(capacity ? capacity : 1, sizeof(uint32_t));
-        if (!c->raw_ring || !c->pooled || !c->slot_t) { lmq_attn_cache_free(c); return false; }
+        if (gpu) c->idx_scores = g_gpu_alloc((size_t)LMQ_IDX_SCORE_TOKENS * (capacity / a->kpool + 1) * sizeof(float));
+        if (!c->raw_ring || !c->pooled || !c->slot_t || (gpu && !c->idx_scores)) { lmq_attn_cache_free(c); return false; }
     }
     return true;
 }
 
 void lmq_attn_cache_free(lmq_attn_cache *c) {
     if (c->gpu_pages) {
-        g_gpu_free(c->gpu_pages); g_gpu_free(c->raw_ring); g_gpu_free(c->pooled); g_gpu_free(c->slot_t);
+        g_gpu_free(c->gpu_pages); g_gpu_free(c->raw_ring); g_gpu_free(c->pooled); g_gpu_free(c->slot_t); g_gpu_free(c->idx_scores);
         free(c->pages); free(c->last_use); free(c->flushed);
     } else {
         if (c->pages) for (uint32_t i = 0; i < c->n_pages; i++) free(c->pages[i]);
