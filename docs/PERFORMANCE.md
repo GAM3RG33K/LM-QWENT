@@ -127,3 +127,6 @@ Measured peak footprint stays under the cap with the smaller guard: default cap 
 | 2500 | 91.0 / 87.2% | 91.4 / 85.0% | 91.5 / 87.6% | 84.4 / 82.9% | 94.9 / 92.9% |
 
 (story / code). Cold start is included. Conclusions: a smarter eviction rule buys at most about 1.5 points over LRU, and a hot set learned from another prompt is worse than plain LRU, so frequency-aware eviction and pinning are not worth building. The gap to the optimal policy (10 to 13 points at 1 GB) can only be closed by predicting which experts the next layers will use (prefetch), which this trace cannot evaluate because it lacks hidden states, or by making each miss cheaper (fewer, larger reads; reads overlapped with compute; the OS page cache as a second level).
+
+### OS page cache as a second level for expert misses (2026-12-09, `LMQ_PAGECACHE=1`)
+Same 300-token greedy decode, `--expert-cache-mb 1000`, machine busy with a game (absolute numbers low; A/B interleaved): reads with `F_NOCACHE` (default) 12.7, 12.7, 13.5 tok/s; reads through the OS page cache 18.2 and 16.6 tok/s (+31 to +44%). Engine footprint is identical (3088 MB); the extra memory is reclaimable file cache outside the engine's ledger. Off by default until the owner decides whether OS cache counts against the 45 to 50% rule.

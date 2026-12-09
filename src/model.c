@@ -222,7 +222,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         m->fd[i] = open(paths[i], O_RDONLY);
         if (m->fd[i] < 0) FAIL("cannot open %s", paths[i]);
         m->nfd[i] = open(paths[i], O_RDONLY);
-        if (m->nfd[i] < 0 || fcntl(m->nfd[i], F_NOCACHE, 1) != 0) FAIL("cannot open %s uncached", paths[i]);
+        if (m->nfd[i] < 0 || (!getenv("LMQ_PAGECACHE") && fcntl(m->nfd[i], F_NOCACHE, 1) != 0)) FAIL("cannot open %s uncached", paths[i]);
         m->n = i + 1;
         m->g[i] = lmq_gguf_open_fd(m->fd[i], &err);
         if (!m->g[i]) FAIL("%s: %s", paths[i], err ? err : "parse error");
