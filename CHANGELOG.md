@@ -2,6 +2,11 @@
 
 All notable changes are listed here. Dates are YYYY-MM-DD.
 
+## Unreleased
+
+### Server
+- `lmq serve`: OpenAI-compatible `/v1/chat/completions` with streaming, tool calls, reasoning content, usage with cached-token counts, stop sequences and per-request sampling and effort. One live session with prefix reuse, a rolling checkpoint and the shared system-prompt snapshot. Works with opencode; see docs/SERVER.md.
+
 ## 0.1.0 - 2026-12-09
 
 First public version.

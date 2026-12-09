@@ -14,7 +14,7 @@ LM-QWENT (`lmq` binary) is a local C / Objective-C / Metal inference engine and 
 | `src/gpu/` | Metal runtime (`mtl.m`), encoders for the layer ops (`mtl_ops`), shaders (`shaders/*.metal`) embedded into `metal_src.h` | base, format, model headers |
 | `src/vision/` | vision encoder (`vision`), image and video decoding (`image.m`) | format, compute |
 | `src/agent/` | conversation and tool-call loop (`agent`), built-in tools (`tools`, `tools_net.m`), tool configuration (`tools_config`), MCP client (`mcp`), HTTP client (`http.m`) | base, text |
-| `src/app/` | the `lmq` command (`main.c`): setup menu, chat loop, compaction, snapshots; full-screen chat renderer (`tui`) | all modules |
+| `src/app/` | the `lmq` command (`main.c`): setup menu, chat loop, compaction, snapshots; full-screen chat renderer (`tui`); `serve.c` the OpenAI-compatible HTTP server (docs/SERVER.md); `sampler.c`, `snapshots.c` shared helpers | all modules |
 
 Headers are included by name (`#include "model.h"`); the Makefile adds every module directory to the include path (`INC`). A module only includes headers from the modules listed to its left.
 

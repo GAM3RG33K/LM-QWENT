@@ -294,21 +294,30 @@ static void emit_delta(void *ctx, int kind, const char *p, size_t n) {
 /* ---- the request ---- */
 static size_t common_prefix(const int32_t *a, size_t na, const int32_t *b, size_t nb) { size_t i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
 
+/* true when the peer has closed its end (a read would return 0) */
+static bool peer_closed(int fd) {
+    struct pollfd pf = { fd, POLLIN, 0 };
+    if (poll(&pf, 1, 0) <= 0) return false;
+    char c; const ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR);
+}
+
 static void drop_session(server *S) { lmq_session_free(S->s); S->s = NULL; S->nfed = 0; }
 
 static void progress_note(out_ctx *o, const char *what, size_t done, size_t total) {
     if (o->stream && o->alive) { char b[96]; int k = snprintf(b, sizeof b, ": %s %zu/%zu\n\n", what, done, total); if (!send_all(o->fd, b, (size_t)k)) o->alive = false; }
 }
 
+enum { PF_OK = 0, PF_ABORT = 1, PF_FAIL = 2 };     /* PF_ABORT: the client left or the server is stopping; the session still matches `fed` */
 /* Processes ids[nfed..target) into the live session in blocks. */
-static bool prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, double t0, size_t total_new) {
+static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, double t0, size_t total_new) {
     const size_t first = S->nfed;
     while (S->nfed < target) {
-        if (g_stop) return false;
+        if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; return PF_ABORT; }
         size_t run = target - S->nfed; if (run > LMQ_PREFILL_BLOCK) run = LMQ_PREFILL_BLOCK;
         lmq_prefill_item items[LMQ_PREFILL_BLOCK];
         for (size_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[S->nfed + b], NULL, false, { 0, 0, 0 } };
-        if (!lmq_prefill(S->m, S->s, items, run)) return false;
+        if (!lmq_prefill(S->m, S->s, items, run)) return PF_FAIL;
         memcpy(S->fed + S->nfed, ids + S->nfed, run * sizeof *ids); S->nfed += run;
         if (total_new > LMQ_PREFILL_BLOCK) {
             const double dt = now() - t0, done = (double)(S->nfed - first);
@@ -316,7 +325,7 @@ static bool prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o,
             progress_note(o, "prefill", S->nfed, target);
         }
     }
-    return true;
+    return PF_OK;
 }
 
 static uint64_t prefix_hash(const lmq_model *m, const int32_t *ids, size_t n) {
@@ -415,7 +424,7 @@ static void handle_chat(server *S, int fd, const request *rq) {
         }
     }
     size_t reused = S->nfed;
-    bool failed = false;
+    int failed = PF_OK;
     /* system prompt and tools snapshot (everything before the first user turn) */
     if (S->nfed == 0 && cfg->snapshots && S->have_sdir && lmq_model_snapshot_id(S->m)) {
         const int32_t im_start = lmq_tokenizer_find(S->tok, "<|im_start|>", 12); int32_t uid[4]; const int64_t un = lmq_tokenizer_encode_plain(S->tok, "user", 4, uid, 4);
@@ -428,25 +437,25 @@ static void handle_chat(server *S, int fd, const request *rq) {
                 if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; how = "snapshot"; fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
                 else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; }
             } else {
-                failed = !prefill_to(S, S->ids, pfx, &o, tp, npr);
-                if (!failed) { if (lmq_session_save(S->s, path)) { lmq_snap_prune(S->sdir, 4); fprintf(stderr, "\n  snapshot of the first %zu tokens saved\n", pfx); } }
+                failed = prefill_to(S, S->ids, pfx, &o, tp, npr);
+                if (failed == PF_OK) { if (lmq_session_save(S->s, path)) { lmq_snap_prune(S->sdir, 4); fprintf(stderr, "\n  snapshot of the first %zu tokens saved\n", pfx); } }
             }
         }
     }
     const size_t from = S->nfed; reused = from;
-    if (!failed) failed = !prefill_to(S, S->ids, npr - 1, &o, tp, npr - from);
-    if (!failed && cfg->checkpoints && npr - 1 >= CHECKPOINT_MIN_TOKENS && !(S->ck_n == npr - 1 && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids))) {
+    if (failed == PF_OK) failed = prefill_to(S, S->ids, npr - 1, &o, tp, npr - from);
+    if (failed == PF_OK && cfg->checkpoints && npr - 1 >= CHECKPOINT_MIN_TOKENS && !(S->ck_n == npr - 1 && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids))) {
         const double ts = now();
         if (lmq_session_save(S->s, S->ck_path)) { memcpy(S->ck_ids, S->ids, (npr - 1) * sizeof *S->ids); S->ck_n = npr - 1; if (npr - 1 > 4096) fprintf(stderr, "\n  checkpoint at %zu tokens (%.2f s)\n", npr - 1, now() - ts); }
         else { remove(S->ck_path); S->ck_n = 0; }
     }
-    if (!failed) {
-        failed = !lmq_forward(S->m, S->s, (uint32_t)S->ids[npr - 1], S->full, S->logits);
-        if (!failed) S->fed[S->nfed++] = S->ids[npr - 1];
+    if (failed == PF_OK) {
+        if (lmq_forward(S->m, S->s, (uint32_t)S->ids[npr - 1], S->full, S->logits)) S->fed[S->nfed++] = S->ids[npr - 1]; else failed = PF_FAIL;
     }
+    if (failed == PF_ABORT) { fprintf(stderr, "\n  %s: client left during the prompt (%zu of %zu tokens kept for the retry)\n", id, S->nfed, npr); goto cleanup; }
     if (failed) {
-        const bool interrupted = g_stop; drop_session(S);
-        if (!stream) send_error(fd, 500, "server_error", NULL, interrupted ? "the server is shutting down" : "the model failed while reading the prompt");
+        drop_session(S);
+        if (!stream) send_error(fd, 500, "server_error", NULL, "the model failed while reading the prompt");
         goto cleanup;
     }
     const double prefill_s = now() - tp;

@@ -88,6 +88,8 @@ Optional: `brew install ripgrep` for faster file search, a [SearXNG](https://doc
 
 The setup menu lets you change thinking, effort, context window, memory budget, vision, system prompt, tools, KV precision and tool permissions before the model loads. Inside the chat, `/help` lists the commands; `/quit` or Ctrl-D leaves. Details: [docs/CHAT.md](docs/CHAT.md).
 
+Serve it to other agent CLIs (opencode, pi, anything that speaks the OpenAI chat-completions format) with `./build/lmq serve /path/to/UD-IQ1_S`; see [docs/SERVER.md](docs/SERVER.md).
+
 One-shot use:
 
 ```sh
@@ -112,6 +114,7 @@ Source layout, module dependencies and the data flow of a chat turn are in [docs
 |---|---|
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | source tree, modules, data flow |
 | [CHAT.md](docs/CHAT.md) | chat usage, commands, tools, permissions, defaults |
+| [SERVER.md](docs/SERVER.md) | `lmq serve`, the OpenAI-compatible server, and how to use it with opencode and pi |
 | [BENCHMARKS.md](docs/BENCHMARKS.md) | consolidated results and how to reproduce them |
 | [PERFORMANCE.md](docs/PERFORMANCE.md) | the full optimization log |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | test targets, reference comparisons, generators |
