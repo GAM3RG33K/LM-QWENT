@@ -55,3 +55,12 @@ The conversation is drawn as blocks: your message with a blue bar; the model's t
 ## Where the file tools may go
 
 The workspace is the directory you start in (`--workspace DIR` to change it): relative paths and `run_command` start there. Besides the workspace, the file tools may use absolute paths under `/Users` by default (every user's home folder), so you can point the chat at another project without restarting. `--allow-dir DIR` (repeatable) replaces that list, `--workspace-only` removes it. Paths are resolved (symlinks included) before the check, and anything outside the allowed folders is refused. The welcome block and the system prompt list the allowed folders. Writing and running commands still follow the permission level.
+
+## Sessions, links, progress (2026-12-09)
+
+- **Sessions.** Every interactive chat gets an id (`YYYYMMDD-HHMMSS-xxxx`) and is saved after each turn to `~/.local/share/lmq/sessions/<id>.json` (messages, reasoning, tool calls and results; `LMQ_SESSIONS_DIR` overrides the folder, `--no-save` turns it off). On exit the chat prints the command to continue it. `--resume ID` (a unique start of the id is enough) shows the saved conversation and continues it; `--continue` resumes the most recent session of this workspace. In the chat: `/sessions` lists saved chats, `/session` shows this one, `/resume ID` switches to another at your next message. The model's state is not saved: the conversation is read again on the first message after a resume (the system prompt and tools come from their snapshot).
+- **Thinking** is shown by default in grey italics; `/thinking hide` collapses it to one summary line.
+- **Context use** is shown after every answer ("context 1.6% used") and on the status line above the input (tokens used of the window, speed, memory).
+- **Working directory** is shown on its own line above the input (`▸ ~/ai/lm-quant`).
+- **Clickable paths.** Paths in answers and in tool cards that name an existing file or folder (relative to the workspace, absolute, or `~/...`, with an optional `:line`) are terminal hyperlinks (OSC 8): Cmd-click opens them in iTerm2, Ghostty, WezTerm, kitty or the VS Code terminal. Apple's Terminal shows them as plain text.
+- **Progress.** A spinner with elapsed seconds runs whenever the engine is busy without output: preparing a turn, reading the prompt (with percent and speed), thinking with hidden thinking, preparing or running a tool call, compressing the conversation.

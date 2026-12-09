@@ -47,6 +47,27 @@ bool lmq_conv_add_images(lmq_conv *c, const char *role, const char *content, siz
     return true;
 }
 
+bool lmq_conv_add_msg(lmq_conv *c, const lmq_chat_msg *src) {
+    lmq_chat_msg *m = push(c);
+    m->role = own(c, strdup(src->role ? src->role : "user"));
+    m->content = own(c, strdup(src->content ? src->content : ""));
+    if (src->reasoning) m->reasoning = own(c, strdup(src->reasoning));
+    if (src->tool_call_id) m->tool_call_id = own(c, strdup(src->tool_call_id));
+    if (src->n_tool_calls) {
+        const size_t ai = c->n - 1;
+        c->calls[ai].calls = calloc(src->n_tool_calls, sizeof *c->calls[ai].calls); if (!c->calls[ai].calls) return false;
+        for (size_t i = 0; i < src->n_tool_calls; i++) {
+            lmq_chat_tool_call *tc = &c->calls[ai].calls[i];
+            tc->id = own(c, strdup(src->tool_calls[i].id ? src->tool_calls[i].id : "call"));
+            tc->name = own(c, strdup(src->tool_calls[i].name ? src->tool_calls[i].name : ""));
+            tc->arguments = own(c, strdup(src->tool_calls[i].arguments ? src->tool_calls[i].arguments : "{}"));
+            c->calls[ai].n++;
+        }
+        c->next_call_id += src->n_tool_calls;
+    }
+    return true;
+}
+
 const lmq_chat_msg *lmq_conv_messages(const lmq_conv *c, size_t *n) {
     /* tool_calls pointers live in c->calls; refresh them (the array may have moved) */
     lmq_conv *w = (lmq_conv *)c;

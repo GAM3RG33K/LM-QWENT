@@ -31,6 +31,7 @@
 #include "mtl.h"
 #include "vision.h"
 #include "tui.h"
+#include "sessions.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -120,8 +121,8 @@ static bool tool_is_dangerous(const char *tool) {
 }
 static bool approve_tool(void *ctx, const char *tool, const char *args) {
     const int perm = ctx ? *(const int *)ctx : PERM_ASK;
-    if (perm == PERM_YOLO || (perm == PERM_DANGEROUS && !tool_is_dangerous(tool))) return true;
-    if (tui_active()) return tui_approve(tool, args);
+    if (perm == PERM_YOLO || (perm == PERM_DANGEROUS && !tool_is_dangerous(tool))) { if (tui_active()) tui_progress("running %s…", tool); return true; }
+    if (tui_active()) { const bool ok = tui_approve(tool, args); if (ok) tui_progress("running %s…", tool); return ok; }
     fprintf(stderr, "\nThe model wants to run %s %s\nAllow? [y/N] ", tool, args); fflush(stderr);
     char line[16]; if (!fgets(line, sizeof line, stdin)) return false;
     return line[0] == 'y' || line[0] == 'Y';
@@ -225,6 +226,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
 typedef struct {
     sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
     char queue[8][1024]; int nq; uint64_t *rng; int *perm;
+    char resume[64]; const char *sid;              /* /resume ID waiting for the next message; the current session id */
 } chat_cs;
 
 /* Runs one slash command. Returns 1 to quit, 0 when handled. */
@@ -236,7 +238,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
         "  /think on|off        thinking before the answer (next message)\n  /effort xhigh|high|low|off|default\n  /temp T   /top-k K   /top-p P   /seed S   /max N (reply tokens)\n"
         "  /system TEXT|default|none   new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
         "  /vision PATH|off     image encoder file (loaded only while an image is read)\n  /image PATH          attach an image to your next message\n"
-        "  /permissions ask|dangerous|yolo   tool approval level\n  /thinking show|hide  show the model's thinking text or only a summary line\n  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
+        "  /sessions  /session  /resume ID   saved chats: list, this one, continue another\n  /permissions ask|dangerous|yolo   tool approval level\n  /thinking show|hide  show the model's thinking text or only a summary line\n  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
     if (!strcmp(cmd, "/think")) { if (!strcmp(arg, "on")) *c->think = 1; else if (!strcmp(arg, "off")) *c->think = 0; else { fprintf(stderr, "  /think on|off\n"); return 0; } fprintf(stderr, "  thinking %s\n", arg); return 0; }
     if (!strcmp(cmd, "/effort")) { if (!strcmp(arg, "default") || !arg[0]) *c->effort = NULL; else if (!strcmp(arg, "xhigh") || !strcmp(arg, "high") || !strcmp(arg, "low") || !strcmp(arg, "off")) { static char eb[16]; snprintf(eb, sizeof eb, "%s", arg); *c->effort = eb; } else { fprintf(stderr, "  /effort xhigh|high|low|off|default\n"); return 0; } fprintf(stderr, "  effort %s%s\n", *c->effort ? *c->effort : "default", *c->think == 0 ? " (used when thinking is on)" : ""); return 0; }
     if (!strcmp(cmd, "/temp")) { c->sm->temp = (float)atof(arg); fprintf(stderr, "  temperature %.2f\n", c->sm->temp); return 0; }
@@ -245,6 +247,23 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/seed")) { *c->rng ^= strtoull(arg, NULL, 10) * 0x9E3779B97F4A7C15ull; fprintf(stderr, "  seed set\n"); return 0; }
     if (!strcmp(cmd, "/max")) { if (atoi(arg) > 0) *c->max_tokens = atoi(arg); fprintf(stderr, "  max reply tokens %d\n", *c->max_tokens); return 0; }
     if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = NULL; if (!arg[0] || !strcmp(arg, "default")) *c->system = k_default_system; else if (!strcmp(arg, "none")) *c->system = NULL; else { *c->system_own = strdup(arg); *c->system = *c->system_own; } *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", !*c->system ? "removed" : *c->system == k_default_system ? "set to the default" : "set"); return 0; }
+    if (!strcmp(cmd, "/sessions")) {
+        lmq_session_info list[15]; const int n = lmq_sessions_list(list, 15, NULL);
+        if (!n) { fprintf(stderr, "  no saved sessions yet\n"); return 0; }
+        for (int i = 0; i < n; i++) fprintf(stderr, "  %s  %s  %3d msgs  %s\n", list[i].id, list[i].updated, list[i].n_messages, list[i].title);
+        fprintf(stderr, "  /resume ID (or a unique start of it) continues one; this chat is %s\n", c->sid ? c->sid : "not saved");
+        return 0;
+    }
+    if (!strcmp(cmd, "/session")) { fprintf(stderr, "  session %s · resume it later with: lmq chat MODEL -i --resume %s\n", c->sid ? c->sid : "?", c->sid ? c->sid : "ID"); return 0; }
+    if (!strcmp(cmd, "/resume")) {
+        if (!arg[0]) { fprintf(stderr, "  /resume ID   (/sessions lists them)\n"); return 0; }
+        lmq_conv *tmp = lmq_conv_new(); lmq_session_info info; char full[64], err[200];
+        if (!tmp || !lmq_sessions_load(arg, tmp, &info, full, sizeof full, err, sizeof err)) { fprintf(stderr, "  %s\n", tmp ? err : "out of memory"); lmq_conv_free(tmp); return 0; }
+        lmq_conv_free(tmp);
+        snprintf(c->resume, sizeof c->resume, "%s", full); *c->reset = 1;
+        fprintf(stderr, "  session %s (%d messages, %s) is loaded with your next message\n", full, info.n_messages, info.title);
+        return 0;
+    }
     if (!strcmp(cmd, "/thinking")) { if (!strcmp(arg, "show")) tui_set_show_thinking(true); else if (!strcmp(arg, "hide")) tui_set_show_thinking(false); else { fprintf(stderr, "  /thinking show|hide   (now: %s)\n", tui_show_thinking() ? "shown" : "hidden"); return 0; } fprintf(stderr, "  thinking text %s\n", tui_show_thinking() ? "shown" : "hidden (a one-line summary stays)"); return 0; }
     if (!strcmp(cmd, "/permissions")) { const int p = perm_parse(arg); if (!p) { fprintf(stderr, "  /permissions ask|dangerous|yolo   (now: %s)\n", perm_name(*c->perm)); return 0; } *c->perm = p; fprintf(stderr, "  tool permissions: %s%s\n", perm_name(p), p == PERM_YOLO ? " -- every tool call runs without asking" : ""); return 0; }
     if (!strcmp(cmd, "/reset")) { *c->reset = 1; fprintf(stderr, "  the conversation is cleared at your next message\n"); return 0; }
@@ -448,7 +467,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
     const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL;
-    static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    static const char *allow_dirs[16] = { "/Users" }; int n_allow = 1, allow_set = 0;
+    const char *resume_arg = NULL; int continue_last = 0, no_save = 0; static char sid[64] = "";      /* saved-session id of this chat */      /* folders the file tools may use besides the workspace (default: every user's home) */ const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = INT_MAX, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -469,6 +489,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--workspace") && i + 1 < argc) workspace = argv[++i];
         else if (!strcmp(argv[i], "--allow-dir") && i + 1 < argc) { if (!allow_set) { n_allow = 0; allow_set = 1; } if (n_allow < 16) allow_dirs[n_allow++] = argv[++i]; else ++i; }
         else if (!strcmp(argv[i], "--workspace-only")) { n_allow = 0; allow_set = 1; }
+        else if (!strcmp(argv[i], "--resume") && i + 1 < argc) resume_arg = argv[++i];
+        else if (!strcmp(argv[i], "--continue")) continue_last = 1;
+        else if (!strcmp(argv[i], "--no-save")) no_save = 1;
         else if (!strcmp(argv[i], "--searxng") && i + 1 < argc) searxng = argv[++i];
         else if (!strcmp(argv[i], "--no-search")) no_search = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; tools_flag = 1; }
@@ -500,7 +523,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\033[2J\033[H");
         fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
     }
-    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state, &perm };
+    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state, &perm, "", NULL };
 
     lmq_toolset *ts = NULL; char **schemas = NULL; size_t ns = 0;
     if (use_tools) {
@@ -520,6 +543,17 @@ int main(int argc, char **argv) {
         if (!(interactive && !no_tui && isatty(0) && isatty(1) && isatty(2))) fprintf(stderr, "tools: %zu available", lmq_toolset_count(ts)); if (!(interactive && !no_tui && isatty(0) && isatty(1) && isatty(2))) { for (size_t i = 0; i < lmq_toolset_count(ts); i++) fprintf(stderr, "%s%s", i ? ", " : " (", lmq_toolset_name(ts, i)); fprintf(stderr, ")\n"); }
     }
 
+    if (tui_active()) tui_set_workspace(workspace);
+    lmq_conv *resumed = NULL;
+    if (interactive && (resume_arg || continue_last)) {     /* continue a saved chat: its messages are read again on the first turn */
+        char rid[64] = ""; if (resume_arg) snprintf(rid, sizeof rid, "%s", resume_arg);
+        else { lmq_session_info li[1]; if (lmq_sessions_list(li, 1, workspace) == 1) snprintf(rid, sizeof rid, "%s", li[0].id); }
+        if (!rid[0]) { fprintf(stderr, "no saved session for this workspace\n"); return 1; }
+        lmq_session_info info; char err[200]; resumed = lmq_conv_new();
+        if (!resumed || !lmq_sessions_load(rid, resumed, &info, sid, sizeof sid, err, sizeof err)) { fprintf(stderr, "cannot resume: %s\n", err); return 1; }
+    }
+    if (interactive && !sid[0] && !no_save) lmq_sessions_new_id(sid, sizeof sid);
+    cs.sid = sid[0] ? sid : NULL;
     if (tui_active()) {                       /* who, where, what is available */
         char l0[200], l1[1200], l2[1400], l3[200], l4[200]; char cwd2[PATH_MAX]; const char *ws = workspace ? workspace : getcwd(cwd2, sizeof cwd2);
         snprintf(l0, sizeof l0, "LM-QWENT Chat · powered by %s (%s) · running locally", lmq_model_name(m), strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
@@ -529,7 +563,22 @@ int main(int argc, char **argv) {
         else snprintf(l2 + k, sizeof l2 - k, "off");
         snprintf(l3, sizeof l3, "context      %u tokens · KV %s · thinking %s, effort %s", lmq_model_window(m), lmq_attn_kv_q8() ? "8-bit" : "16-bit", think == 0 ? "off" : "on", effort ? effort : "default");
         snprintf(l4, sizeof l4, "type a message · /help for commands · Ctrl-C stops a reply · Ctrl-D quits");
-        const char *wl[] = { l0, l1, l2, l3, l4 }; tui_welcome(wl, 5);
+        char l5[200]; snprintf(l5, sizeof l5, "session      %s%s", sid[0] ? sid : "not saved (--no-save)", resumed ? "  (resumed)" : "  (resume later with --resume <id>, /sessions lists them)");
+        const char *wl[] = { l0, l1, l2, l5, l3, l4 }; tui_welcome(wl, 6);
+    }
+    if (resumed) {                            /* show the saved conversation */
+        size_t nm; const lmq_chat_msg *mm = lmq_conv_messages(resumed, &nm);
+        for (size_t i = 0; i < nm; i++) {
+            const lmq_chat_msg *x = &mm[i]; if (!x->role) continue;
+            if (!strcmp(x->role, "user")) { if (tui_active()) tui_replay("user", x->content ? x->content : ""); else printf("\n> %s\n", x->content ? x->content : ""); }
+            else if (!strcmp(x->role, "assistant") && x->content && x->content[0]) { if (tui_active()) tui_replay("assistant", x->content); else printf("%s\n", x->content); }
+            else if (!strcmp(x->role, "tool") && tui_active()) {
+                const char *nm2 = "tool", *ar = "{}";
+                for (size_t k = i; k > 0; k--) { const lmq_chat_msg *y = &mm[k - 1]; for (size_t q = 0; q < y->n_tool_calls; q++) if (y->tool_calls[q].id && x->tool_call_id && !strcmp(y->tool_calls[q].id, x->tool_call_id)) { nm2 = y->tool_calls[q].name; ar = y->tool_calls[q].arguments ? y->tool_calls[q].arguments : "{}"; k = 1; break; } }
+                tui_tool_result(nm2, ar, x->content ? x->content : "", false);
+            }
+        }
+        if (tui_active()) tui_note(0, "resumed session %s · the conversation is read again with your next message", sid);
     }
     if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
         if (!next_user_line(&cs, m, lmq_model_window(m), 0, first_line, sizeof first_line)) return 0;
@@ -591,6 +640,7 @@ int main(int argc, char **argv) {
     if (cs.nq) { int got = encode_images(mmproj, cs.queue, cs.nq, image_tokens, (uint32_t)lmq_model_embd(m), imgs + n_imgs, &img_extra, 128 - n_imgs); cs.nq = 0; if (got < 0) return 1; n_imgs += got; }
     lmq_conv *conv = lmq_conv_new();
     if (system) lmq_conv_add(conv, "system", system);
+    if (resumed) { size_t nm; const lmq_chat_msg *mm = lmq_conv_messages(resumed, &nm); for (size_t i = 0; i < nm; i++) if (mm[i].role && strcmp(mm[i].role, "system")) lmq_conv_add_msg(conv, &mm[i]); lmq_conv_free(resumed); resumed = NULL; }
     lmq_conv_add_images(conv, "user", prompt, (size_t)n_imgs, label_ptr);
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; opts.enable_thinking = think;
@@ -705,8 +755,8 @@ int main(int argc, char **argv) {
         }
         reply[rl] = 0; if (!tui) { printf("\n"); if (!isatty(1) && isatty(2)) fprintf(stderr, "\n"); }
         if (getenv("LMQ_PROF")) lmq_prof_report();
-        if (tui) tui_reply_end(gen, now() - tg, stopped); else { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
         if (tui) tui_stats(nfed, window, gen / (now() - tg), (double)phys_footprint() / 1e9);
+        if (tui) tui_reply_end(gen, now() - tg, stopped); else { lmq_model_stats st = lmq_model_get_stats(m); fprintf(stderr, "generated %d tokens in %.1f s (%.2f tok/s); peak footprint %.0f MB; experts: %.1f%% hits, %.2f GB read from SSD, %u of %u slots used\n", gen, now() - tg, gen / (now() - tg), (double)phys_footprint() / 1e6, st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0.0, (double)st.cache_bytes_read / 1e9, st.cache_used, st.cache_slots); }
         if (exit_code) break;
         bool asst_added = false; int tk = 0;
         if (use_tools && stopped) { if (tui_active()) tui_note(0, "stopped: the tool calls of this reply were not run"); }      /* Ctrl-C ends the tool loop too */
@@ -753,8 +803,10 @@ int main(int argc, char **argv) {
                 lmq_session_free(s); s = NULL; nfed = 0; no_inplace = true; phase = 0; budget_cap = 0; pending_n = 0; tool_rounds = 0; tui_stop = 0;
                 if (tui_active()) { tui_progress_clear(); tui_note(2, "that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)"); } else fprintf(stderr, "\n[that message could not be completed; the chat continues (/reset starts a new conversation, /quit or Ctrl-D leaves)]\n");
             }
+            if (cs.sid && !lmq_sessions_save(cs.sid, conv, lmq_model_name(m), workspace) && tui_active()) tui_note(1, "the session could not be saved");
             static char line[65536];
             if (!next_user_line(&cs, m, window, nfed, line, sizeof line)) break;
+            if (tui_active()) tui_progress("preparing…");
             size_t l = strlen(line);
             if (reset_flag) {                       /* /reset or /system: a new conversation starts with this message */
                 reset_flag = 0;
@@ -762,6 +814,12 @@ int main(int argc, char **argv) {
                 int got = 0; if (cs.nq) { got = encode_images(mmproj, cs.queue, cs.nq, image_tokens, (uint32_t)lmq_model_embd(m), imgs, &img_extra, 128); cs.nq = 0; if (got < 0) got = 0; n_imgs = got; }
                 lmq_conv *nc = lmq_conv_new(); bool okc = nc != NULL;
                 if (okc && system) okc = lmq_conv_add(nc, "system", system);
+                if (okc && cs.resume[0]) {         /* /resume: the saved messages come first */
+                    lmq_session_info info; char err[200]; static char rsid[64];
+                    if (lmq_sessions_load(cs.resume, nc, &info, rsid, sizeof rsid, err, sizeof err)) { cs.sid = rsid; if (tui_active()) tui_note(0, "resumed session %s (%d messages)", rsid, info.n_messages); }
+                    else if (tui_active()) tui_note(2, "cannot resume: %s", err);
+                    cs.resume[0] = 0;
+                } else if (okc) { static char nsid[64]; if (!no_save) { lmq_sessions_new_id(nsid, sizeof nsid); cs.sid = nsid; } }
                 if (okc) okc = lmq_conv_add_images(nc, "user", line, (size_t)got, NULL);
                 if (!okc) { fprintf(stderr, "cannot start a new conversation\n"); lmq_conv_free(nc); goto turn_recover; }
                 lmq_conv_free(conv); conv = nc; pending_n = 0; if (tui_active()) tui_note(0, "new conversation"); else fprintf(stderr, "[new conversation]\n");
@@ -796,6 +854,7 @@ int main(int argc, char **argv) {
         break;
     }
     for (int k = 0; k < n_imgs; k++) lmq_vision_image_free(&imgs[k]);
+    if (interactive && cs.sid) { lmq_sessions_save(cs.sid, conv, lmq_model_name(m), workspace); tui_restore(); fprintf(stderr, "session %s saved · continue it with: %s chat %s -i --resume %s\n", cs.sid, argv[0], dir, cs.sid); }
     lmq_session_free(s); lmq_conv_free(conv); lmq_toolset_free_schemas(schemas, ns); lmq_toolset_free(ts); lmq_model_close(m);
     return exit_code;
 }

@@ -1,6 +1,9 @@
 #include "tui.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +29,7 @@
 #define ICODE "\033[38;5;180m"
 #define HEADC "\033[1;38;5;117m"
 #define CODEC "\033[38;5;252m"
-#define THINKC "\033[2;3m"
+#define THINKC "\033[3;38;5;245m"          /* thinking: grey italic */
 
 volatile sig_atomic_t tui_stop;
 
@@ -36,6 +39,7 @@ static struct {
     char left[200], right[160], status[400], prog[400];
     char hist[40][2048]; int nhist;
     bool show_think;
+    char workspace[PATH_MAX]; size_t used; uint32_t window; double prog_t0; int frame; bool spin_run; pthread_t spin;
 } T;
 
 /* streaming renderer state */
@@ -61,6 +65,9 @@ bool tui_show_thinking(void) { return T.show_think; }
  * first message, search, copy). Only two transient things are drawn in place: a one-line progress indicator while nothing
  * else is being written, and the status line plus input line while waiting for a message. */
 static bool prog_shown;
+static pthread_mutex_t M;                 /* every write to the terminal holds it: the spinner thread draws too */
+#define L() pthread_mutex_lock(&M)
+#define U() pthread_mutex_unlock(&M)
 
 static void width_now(void) {
     struct winsize w;
@@ -68,16 +75,26 @@ static void width_now(void) {
     R.width = T.cols - 3; if (R.width > 110) R.width = 110;
 }
 static void clear_prog(void) { if (prog_shown) { fputs("\r\033[K", stdout); prog_shown = false; } }
+static const char *const FRAMES[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 static void draw_prog(void) {
     if (!T.on) return;
     if (!T.prog[0]) { clear_prog(); fflush(stdout); return; }
     if (R.col != 0 && !prog_shown) return;                       /* a line is being written: the progress waits */
-    char t[400]; snprintf(t, sizeof t, "%s", T.prog); if ((int)strlen(t) > T.cols - 4) t[T.cols - 4 > 0 ? T.cols - 4 : 0] = 0;
-    printf("\r\033[K" ACCENT "  %s" RS, t); fflush(stdout); prog_shown = true;
+    char t[400]; snprintf(t, sizeof t, "%s · %.0f s", T.prog, now_s() - T.prog_t0); if ((int)strlen(t) > T.cols - 6) t[T.cols - 6 > 0 ? T.cols - 6 : 0] = 0;
+    printf("\r\033[K" ACCENT "  %s %s" RS, FRAMES[T.frame % 10], t); fflush(stdout); prog_shown = true;
+}
+static void *spinner(void *arg) {         /* keeps the progress line moving while the engine is busy */
+    (void)arg;
+    while (T.spin_run) {
+        usleep(110000);
+        L(); if (T.on && T.prog[0]) { T.frame++; draw_prog(); } U();
+    }
+    return NULL;
 }
 
 void tui_restore(void) {
-    if (!T.on) return; T.on = false;
+    if (!T.on) return;
+    L(); T.on = false; T.spin_run = false; U();
     clear_prog(); fputs(RS "\033[?2004l\033[?25h\n", stdout); fflush(stdout);
     tcsetattr(0, TCSANOW, &T.cooked);
 }
@@ -90,12 +107,14 @@ void tui_start(const char *title, const char *workspace, uint32_t window) {
     snprintf(T.right, sizeof T.right, "ctx 0/%u", window);
     T.on = true; atexit(tui_restore);
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_signal; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
-    width_now();
+    width_now(); T.show_think = true; T.window = window;
+    { pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&M, &at); }
+    T.spin_run = true; pthread_create(&T.spin, NULL, spinner, NULL); pthread_detach(T.spin);
     fputs("\033[?2004h", stdout); fflush(stdout); tcsetattr(0, TCSANOW, &T.noecho);
 }
 
 static void wrap_plain(const char *text, const char *gut, const char *cont, int indent);
-void tui_welcome(const char *const *lines, int n) {
+static void welcome_(const char *const *lines, int n) {
     clear_prog();
     printf("\n");
     for (int i = 0; i < n; i++) wrap_plain(lines[i], i == 0 ? "  " BOLD ACCENT : "  " DIM, i == 0 ? "  " BOLD ACCENT : "  " DIM "             ", i == 0 ? 2 : 15);   /* continuation lines line up under the values */
@@ -103,22 +122,33 @@ void tui_welcome(const char *const *lines, int n) {
     fflush(stdout);
 }
 
-void tui_set_status(const char *text) { snprintf(T.status, sizeof T.status, "%s", text); }
+void tui_set_status(const char *text) { L(); snprintf(T.status, sizeof T.status, "%s", text); U(); }
+void tui_set_workspace(const char *path) { snprintf(T.workspace, sizeof T.workspace, "%s", path ? path : ""); }
 void tui_progress(const char *fmt, ...) {
-    if (!fmt) { T.prog[0] = 0; } else { va_list ap; va_start(ap, fmt); vsnprintf(T.prog, sizeof T.prog, fmt, ap); va_end(ap); }
-    draw_prog();
+    L();
+    if (!fmt) { T.prog[0] = 0; } else { if (!T.prog[0]) T.prog_t0 = now_s(); va_list ap; va_start(ap, fmt); vsnprintf(T.prog, sizeof T.prog, fmt, ap); va_end(ap); }
+    draw_prog(); U();
 }
-void tui_progress_clear(void) { T.prog[0] = 0; clear_prog(); fflush(stdout); }
+void tui_progress_clear(void) { L(); T.prog[0] = 0; clear_prog(); fflush(stdout); U(); }
+static void fmt_count(char *b, size_t cap, size_t v) { if (v >= 1000) snprintf(b, cap, "%zu,%03zu", v / 1000, v % 1000); else snprintf(b, cap, "%zu", v); }
 void tui_stats(size_t used, uint32_t window, double tok_s, double mem_gb) {
-    snprintf(T.right, sizeof T.right, "ctx %zu/%u · %.1f tok/s · mem %.1f GB", used, window, tok_s, mem_gb);
+    L(); T.used = used; T.window = window;
+    char u[32], w[32]; fmt_count(u, sizeof u, used); fmt_count(w, sizeof w, window);
+    snprintf(T.right, sizeof T.right, "context %s / %s (%.1f%%) · %.1f tok/s · mem %.1f GB", u, w, window ? 100.0 * (double)used / window : 0.0, tok_s, mem_gb);
+    U();
 }
+/* the workspace path with the home folder shortened to ~ */
+static void short_path(const char *p, char *out, size_t cap) { const char *h = getenv("HOME"); size_t hl = h ? strlen(h) : 0; if (h && hl && !strncmp(p, h, hl) && (p[hl] == '/' || !p[hl])) snprintf(out, cap, "~%s", p + hl); else snprintf(out, cap, "%s", p); }
 
 /* ---------------- input ---------------- */
 
 int tui_read_line(char *out, size_t cap) {
-    width_now(); clear_prog(); T.prog[0] = 0;
-    { char st[700]; snprintf(st, sizeof st, "%s · %s", T.right, T.status); if ((int)strlen(st) > T.cols - 3) st[T.cols - 3] = 0;
-      printf("\n" DIM "  %s" RS "\n", st); fflush(stdout); }                      /* status line above the prompt */
+    L(); width_now(); clear_prog(); T.prog[0] = 0;
+    { char cwd[PATH_MAX + 4]; short_path(T.workspace, cwd, sizeof cwd);
+      char st[900]; snprintf(st, sizeof st, "%s · %s", T.right, T.status); if ((int)strlen(st) > T.cols - 3) st[T.cols - 3] = 0;
+      if ((int)strlen(cwd) > T.cols - 10) memmove(cwd, cwd + strlen(cwd) - (size_t)(T.cols - 10), (size_t)(T.cols - 9));
+      printf("\n" DIM "  %s" RS "\n" ACCENT "  ▸ %s" RS "\n", st, cwd); fflush(stdout); }     /* status and working-directory lines above the prompt */
+    U();
     struct termios raw = T.cooked; raw.c_lflag &= ~(ICANON | ISIG | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw);
     size_t len = 0, cur = 0; int hi = T.nhist; bool paste = false; int rc = 0;
     if (cap > 65536) cap = 65536;
@@ -161,10 +191,35 @@ int tui_read_line(char *out, size_t cap) {
         if (c >= 32) { if (len + 1 < cap) { memmove(out + cur + 1, out + cur, len - cur + 1); out[cur++] = (char)c; len++; } }
     }
     tcsetattr(0, TCSANOW, &T.noecho);
-    printf("\r\033[K\033[1A\r\033[K\033[1A\r\033[K"); fflush(stdout);       /* remove the prompt, the status line and the blank line above it */
+    printf("\r\033[K\033[1A\r\033[K\033[1A\r\033[K\033[1A\r\033[K"); fflush(stdout);       /* remove the prompt, the two status lines and the blank line above them */
     if (rc == 1) { if (T.nhist < 40) T.nhist++; else memmove(T.hist, T.hist + 1, sizeof T.hist - sizeof T.hist[0]); snprintf(T.hist[T.nhist - 1], sizeof T.hist[0], "%s", out); }
     return rc;
 }
+
+
+/* ---------------- clickable paths (OSC 8 hyperlinks; Cmd-click in iTerm2, Ghostty, WezTerm, kitty, VS Code) ---------------- */
+
+/* cand: a word or a "path:line" prefix. Writes file://... into url when it names an existing file or folder. */
+static bool path_link(const char *cand, size_t n, char *url, size_t cap) {
+    if (n < 2 || n > 900) return false;
+    char p[1024]; memcpy(p, cand, n); p[n] = 0;
+    while (n && strchr(".,;:)]}'\"`*", p[n - 1])) p[--n] = 0;                 /* trailing punctuation */
+    char *c = strchr(p, ':'); if (c && c[1] >= '0' && c[1] <= '9') *c = 0;    /* path:line[:col] */
+    while (*p && strchr("([{'\"`*", *p)) memmove(p, p + 1, strlen(p));
+    if (!*p || (!strchr(p, '/') && !strchr(p, '.'))) return false;
+    if (strstr(p, "://")) return false;
+    char full[PATH_MAX * 2];
+    if (p[0] == '/') snprintf(full, sizeof full, "%s", p);
+    else if (p[0] == '~' && p[1] == '/' && getenv("HOME")) snprintf(full, sizeof full, "%s%s", getenv("HOME"), p + 1);
+    else if (T.workspace[0]) snprintf(full, sizeof full, "%s/%s", T.workspace, p);
+    else return false;
+    struct stat st; char real[PATH_MAX]; if (stat(full, &st) != 0 || !realpath(full, real)) return false;
+    size_t k = (size_t)snprintf(url, cap, "file://");
+    for (const char *q = real; *q && k + 4 < cap; q++) { unsigned char ch = (unsigned char)*q; if (ch == ' ' || ch == '%' || ch == '#' || ch == '?') k += (size_t)snprintf(url + k, cap - k, "%%%02X", ch); else url[k++] = (char)ch; }
+    url[k] = 0; return true;
+}
+static void link_open(const char *url) { printf("\033]8;;%s\033\\", url); }
+static void link_close(void) { fputs("\033]8;;\033\\", stdout); }
 
 /* ---------------- wrapped text output ---------------- */
 
@@ -191,7 +246,15 @@ static void flush_word(void) {
     if (!R.wlen) return;
     ensure_line();
     if (R.col + R.wvis > R.width && R.col > 4) { newline(); gutter(); }
+    char url[2100] = ""; bool linked = false;
+    if (R.mode == 0) {                                   /* a word that names an existing file becomes a link */
+        char plain[1024]; size_t pn = 0;
+        for (int i = 0; i < R.wlen && pn < sizeof plain - 1; i++) { if (R.word[i] == 27) { while (i < R.wlen && R.word[i] != 'm') i++; continue; } plain[pn++] = R.word[i]; }
+        linked = path_link(plain, pn, url, sizeof url);
+    }
+    if (linked) link_open(url);
     fwrite(R.word, 1, (size_t)R.wlen, stdout); R.col += R.wvis; R.wlen = R.wvis = 0;
+    if (linked) link_close();
 }
 static void word_raw(const char *s) { size_t n = strlen(s); if (R.wlen + (int)n < (int)sizeof R.word) { memcpy(R.word + R.wlen, s, n); R.wlen += (int)n; } }
 static void word_char(unsigned char c) {
@@ -304,7 +367,7 @@ static void wrap_plain(const char *text, const char *gut, const char *cont, int 
     if (col) fputs("\n", stdout);
 }
 
-void tui_user(const char *text, int n_images) {
+static void user_(const char *text, int n_images) {
     clear_prog();
     printf("\n");
     wrap_plain(text, USERC "  ▌ " RS BOLD, USERC "  ▌ " RS BOLD, 4);
@@ -312,9 +375,8 @@ void tui_user(const char *text, int n_images) {
     printf(RS "\n"); fflush(stdout);
 }
 
-void tui_note(int kind, const char *fmt, ...) {
+static void note_(int kind, char *b) {
     clear_prog();
-    char b[1200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     size_t n = strlen(b); while (n && (b[n - 1] == '\n')) b[--n] = 0;
     char *s = b; while (*s == '\n') s++;
     if (!*s) return;
@@ -322,16 +384,16 @@ void tui_note(int kind, const char *fmt, ...) {
     wrap_plain(s, g, kind == 2 ? ERRC "    " : kind == 1 ? WARNC "    " : DIM "    ", 4); printf(RS); fflush(stdout);
 }
 
-void tui_command_echo(const char *line) { clear_prog(); printf("\n" DIM "  ❯ %s" RS "\n", line); fflush(stdout); }
-void tui_command_output_begin(void) { fflush(stdout); fputs(DIM, stderr); }
-void tui_command_output_end(void) { fputs(RS, stderr); fflush(stderr); }
+void tui_command_echo(const char *line) { L(); clear_prog(); U(); printf("\n" DIM "  ❯ %s" RS "\n", line); fflush(stdout); }
+void tui_command_output_begin(void) { L(); fflush(stdout); fputs(DIM, stderr); }
+void tui_command_output_end(void) { fputs(RS, stderr); fflush(stderr); U(); }
 
-void tui_reply_begin(bool thinking) {
+static void reply_begin_(bool thinking) {
     memset(&R.word, 0, sizeof R.word);
     const int width = R.width;
     memset(&R, 0, sizeof R); R.width = width ? width : 76;
     R.mode = thinking ? 1 : 0; R.line_start = true; R.t0 = R.think_t0 = now_s();
-    if (thinking && !T.show_think) tui_progress("thinking…");
+    tui_progress(thinking ? "thinking…" : "writing…");
     fflush(stdout);
 }
 
@@ -344,7 +406,7 @@ static void end_thinking(void) {
     tui_progress_clear();
 }
 
-void tui_reply_text(const char *p, size_t n) {
+static void reply_text_(const char *p, size_t n) {
     R.tokens++;
     if (n == 8 && !memcmp(p, "</think>", 8)) { if (R.mode == 1) end_thinking(); fflush(stdout); return; }
     if (n == 11 && !memcmp(p, "<tool_call>", 11)) { if (R.mode == 1) end_thinking(); flush_word(); if (R.col) newline(); R.mode = 2; tui_progress("preparing a tool call…"); fflush(stdout); return; }
@@ -352,7 +414,7 @@ void tui_reply_text(const char *p, size_t n) {
     if (R.mode == 2) return;
     if (R.mode == 1) {
         R.think_tokens++;
-        if (T.show_think) clear_prog();
+        if (T.show_think && prog_shown) { clear_prog(); T.prog[0] = 0; }
         if (!T.show_think && (R.think_tokens % 4) == 1) tui_progress("thinking… %d tokens · %.0f s   (Ctrl-C stops)", R.think_tokens, now_s() - R.think_t0);
         for (size_t i = 0; i < n; i++) think_char((unsigned char)p[i]);
     } else {
@@ -362,14 +424,14 @@ void tui_reply_text(const char *p, size_t n) {
     fflush(stdout);
 }
 
-void tui_reply_end(int tokens, double seconds, bool stopped) {
+static void reply_end_(int tokens, double seconds, bool stopped) {
     clear_prog();
     if (R.mode == 1) { flush_word(); if (R.col) newline(); if (!T.show_think) printf(DIM "  ◇ thinking stopped after %d tokens" RS "\n", R.think_tokens); }
     if (R.llen) { const int k = R.llen; R.llen = 0; for (int i = 0; i < k; i++) inline_char((unsigned char)R.lead[i]); }
     if (R.star) { R.star = false; word_char('*'); }
     flush_word(); if (R.col) newline();
     if (R.code) { fputs(RS DIM "  ╰─" RS "\n", stdout); }
-    if (R.any || stopped) printf(RS DIM "  %d tokens · %.1f tok/s · %.1f s%s" RS "\n", tokens, seconds > 0 ? tokens / seconds : 0.0, seconds, stopped ? " · stopped" : "");
+    if (R.any || stopped) printf(RS DIM "  %d tokens · %.1f tok/s · %.1f s · context %.1f%% used%s" RS "\n", tokens, seconds > 0 ? tokens / seconds : 0.0, seconds, T.window ? 100.0 * (double)T.used / T.window : 0.0, stopped ? " · stopped" : "");
     fflush(stdout); tui_progress_clear();
 }
 
@@ -394,16 +456,23 @@ static void args_summary(const char *args, char *out, size_t cap) {
     lmq_json_free(j);
 }
 
-void tui_tool_result(const char *name, const char *args, const char *result, bool bad) {
+static void tool_result_(const char *name, const char *args, const char *result, bool bad) {
     clear_prog();
     char sum[400]; args_summary(args, sum, sizeof sum);
     int lines = 0; for (const char *c = result; *c; c++) if (*c == '\n') lines++; if (result[0] && result[strlen(result) - 1] != '\n') lines++;
-    printf(TOOLC "  ◆ %s" RS " %s%s" RS "  %s\n", name, DIM, sum, bad ? ERRC "✗" RS : OKC "✓" RS);
+    { char url[2100]; char first[420]; snprintf(first, sizeof first, "%s", sum); char *sp = strstr(first, "  "); if (sp) *sp = 0;
+      printf(TOOLC "  ◆ %s" RS " " DIM, name);
+      if (path_link(first, strlen(first), url, sizeof url)) { link_open(url); fputs(sum, stdout); link_close(); } else fputs(sum, stdout);
+      printf(RS "  %s\n", bad ? ERRC "✗" RS : OKC "✓" RS); }
     const char *p = result; int shown = 0;
     while (*p && shown < (bad ? 3 : 4)) {
         const char *e = strchr(p, '\n'); size_t l = e ? (size_t)(e - p) : strlen(p);
         int vis = 0; size_t cut = 0; while (cut < l && vis < R.width - 6) { if (((unsigned char)p[cut] & 0xC0) != 0x80) vis++; cut++; }
-        printf("%s    %.*s%s" RS "\n", bad ? ERRC : DIM, (int)cut, p, cut < l ? "…" : "");
+        { char url[2100]; size_t pre = 0; while (pre < cut && p[pre] != ':' && p[pre] != ' ' && p[pre] != '\t') pre++;
+          const bool lk = !bad && pre > 1 && path_link(p, pre, url, sizeof url);
+          printf("%s    ", bad ? ERRC : DIM);
+          if (lk) { link_open(url); fwrite(p, 1, pre, stdout); link_close(); fwrite(p + pre, 1, cut - pre, stdout); } else fwrite(p, 1, cut, stdout);
+          printf("%s" RS "\n", cut < l ? "…" : ""); }
         shown++; if (!e) break; p = e + 1;
     }
     if (lines > shown) printf(DIM "    … %d more line%s" RS "\n", lines - shown, lines - shown == 1 ? "" : "s");
@@ -411,7 +480,7 @@ void tui_tool_result(const char *name, const char *args, const char *result, boo
     printf("\n"); fflush(stdout);
 }
 
-bool tui_approve(const char *name, const char *args) {
+static bool approve_(const char *name, const char *args) {
     clear_prog();
     char sum[400]; args_summary(args, sum, sizeof sum);
     printf(WARNC "  ? %s" RS " %s\n" WARNC "    allow?" RS " [y]es / [n]o " , name, sum); fflush(stdout);
@@ -423,4 +492,26 @@ bool tui_approve(const char *name, const char *args) {
     printf("%s\n\n", yes ? OKC "allowed" RS : ERRC "declined" RS); fflush(stdout);
     tui_progress_clear();
     return yes;
+}
+
+/* ---------------- locked entry points ---------------- */
+void tui_welcome(const char *const *lines, int n) { L(); welcome_(lines, n); U(); }
+void tui_user(const char *text, int n_images) { L(); user_(text, n_images); U(); }
+void tui_reply_begin(bool thinking) { L(); reply_begin_(thinking); U(); }
+void tui_reply_text(const char *p, size_t n) { L(); reply_text_(p, n); U(); }
+void tui_reply_end(int tokens, double seconds, bool stopped) { L(); reply_end_(tokens, seconds, stopped); U(); }
+void tui_tool_result(const char *name, const char *args, const char *result, bool bad) { L(); tool_result_(name, args, result, bad); U(); }
+bool tui_approve(const char *name, const char *args) { L(); const bool r = approve_(name, args); U(); return r; }
+void tui_note(int kind, const char *fmt, ...) { char b[1200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap); L(); note_(kind, b); U(); }
+void tui_replay(const char *role, const char *text) {
+    L();
+    if (!strcmp(role, "user")) { user_(text, 0); U(); return; }
+    const int width = R.width; memset(&R, 0, sizeof R); R.width = width ? width : 76; R.line_start = true;
+    clear_prog();
+    for (const char *c = text; *c; c++) answer_char((unsigned char)*c);
+    if (R.llen) { const int k = R.llen; R.llen = 0; for (int i = 0; i < k; i++) inline_char((unsigned char)R.lead[i]); }
+    if (R.star) { R.star = false; word_char('*'); }
+    flush_word(); if (R.col) newline();
+    if (R.code) fputs(RS DIM "  ╰─" RS "\n", stdout);
+    fputs(RS "\n", stdout); fflush(stdout); U();
 }

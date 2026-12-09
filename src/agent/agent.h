@@ -16,6 +16,8 @@ lmq_conv *lmq_conv_new(void);
 void lmq_conv_free(lmq_conv *c);
 bool lmq_conv_add(lmq_conv *c, const char *role, const char *content);          /* system, user */
 bool lmq_conv_add_images(lmq_conv *c, const char *role, const char *content, size_t n_images, const char *const *labels); /* labels: NULL or n_images strings (copied) */ /* user: images precede the text */
+/* Appends a copy of a whole message: role, content, reasoning, tool calls and tool_call_id (images are not copied). */
+bool lmq_conv_add_msg(lmq_conv *c, const lmq_chat_msg *m);
 const lmq_chat_msg *lmq_conv_messages(const lmq_conv *c, size_t *n);             /* valid until the next add */
 
 /* Called before each tool runs; return false to refuse (the model is told the user declined). */
