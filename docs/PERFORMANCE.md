@@ -135,3 +135,19 @@ Same 300-token greedy decode, `--expert-cache-mb 1000`, machine busy with a game
 Past 2048 positions the GPU attention kernel is out of range. Now only the attention block of the 10 attention layers runs on the CPU (batched prefill: token by token inside the block, causal; decode: between two GPU command buffers); delta-net layers, experts, router and head stay on the GPU. The CPU attention was single-threaded scalar double precision; it now uses float dots with four partial sums, KV head groups in parallel (when the KV is in RAM) and the indexer block scores split over 8 threads. Default `--context` is now 8192 (about 385 MB of KV, charged to the ledger).
 
 2300-token check against llama.cpp (same reference logits as before, game running in the background): top-1 10/10, mean KL 0.0040 (was 0.0080 with a CPU tail; 0.0035 and 0.0040 with the first two hybrid versions); wall time 65 s (was 76 s with the CPU tail, 91 s and 103 s for the first hybrid versions); tail past 2048 about 13 tok/s prefill. A 2319-token prompt through `lmq chat --context 3072`: prefill 74.6 s (31 tok/s, was 104.9 s before the CPU attention speedup), then decode 8.9 tok/s with the expert cache still cold after prefill (40% hits over the run).
+
+### Idle-machine re-measurement (2026-12-09, game closed; supersedes the cache sweep, the page-cache A/B and the 17 to 19 tok/s figures above)
+Several earlier runs today were taken while a game was running on the same machine, which cut decode speed by a third or more and exaggerated SSD sensitivity. Same 300-token greedy decode, default context 8192, M2 Pro 16 GB, nothing else heavy running:
+
+| Expert cache | Peak footprint | Expert hits | SSD read | Decode (os-cache on / off) |
+|---|---|---|---|---|
+| 250 MB | 2.6 GB | 0% | 71.6 GB | 16.2 / 17.2 tok/s |
+| 500 MB | 2.8 GB | 53.2% | 33.4 GB | 26.3 / 26.2 |
+| 750 MB | 3.1 GB | 63.7% | 25.9 GB | 26.8 / 26.7 |
+| 1000 MB | 3.3 GB | 71.7% | 20.1 GB | 24.9 and 27.2 / 27.2 |
+| 1500 MB | 3.9 GB | 82.5% | 12.4 GB | 27.6 (on) |
+| 2000 MB | 4.4 GB | 88.2% | 8.4 GB | (off) 26.4 |
+| 3000 MB | 5.4 GB | 93.7% | 4.5 GB | 26.6 (on) |
+| default (18081 slots) | 7.8 GB | 94.6% | 3.9 GB | 25.3, 25.4 / 26.6 |
+
+Decode is about 26 to 27 tok/s from a 500 MB expert cache upward, so the engine runs at full speed inside 3 GB; the SSD sustains about 3 GB/s of reads and only a cache below about 500 MB makes it the limit (16 to 17 tok/s). The OS page cache makes no measurable difference on an idle machine (the +31 to +44% seen earlier was under game load). Consequence for the 45 to 50% budget: expert cache beyond about 1 GB buys nothing for decode, so the remaining budget is better spent on context, prefill chunk size and prompt snapshots.
