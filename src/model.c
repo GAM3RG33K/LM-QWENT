@@ -351,7 +351,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     {
         lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false, NULL, 0 };
         m->max_context = o.max_context ? o.max_context : 2048;
-        if (!o.headroom_bytes) o.headroom_bytes = 1000000000ull;
+        if (!o.headroom_bytes) o.headroom_bytes = 250000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
         uint64_t hot = 0, expert_total = 0; uint32_t slot = 0;
         for (size_t i = 0; i < m->n; i++) for (uint64_t k = 0; k < m->g[i]->tensor_count; k++) {

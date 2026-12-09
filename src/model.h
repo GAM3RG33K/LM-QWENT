@@ -11,7 +11,7 @@ typedef struct lmq_model lmq_model;
 typedef struct lmq_session lmq_session;
 
 typedef struct {
-    uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 1 GB */
+    uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 250 MB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */
     bool use_gpu;                 /* run large matrix-vector products on Metal when available (results match the CPU to float rounding) */
     bool ggml_compat;             /* llama.cpp-compatible rounding of activations and half-precision KV (see lmq_set_ggml_compat); off = full float */
