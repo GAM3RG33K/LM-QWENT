@@ -50,7 +50,8 @@ const lmq_tokenizer *lmq_model_tokenizer(const lmq_model *m);
 uint32_t lmq_model_vocab(const lmq_model *m);
 uint32_t lmq_model_embd(const lmq_model *m);      /* hidden size */
 uint32_t lmq_model_layers(const lmq_model *m);    /* layers run per token (MTP layer excluded) */
-uint32_t lmq_model_window(const lmq_model *m);    /* positions a session can hold (the max_context option) */
+uint32_t lmq_model_window(const lmq_model *m);
+const char *lmq_model_name(const lmq_model *m);      /* the checkpoint's general.name, e.g. Qwen4-35B-A3B */    /* positions a session can hold (the max_context option) */
 
 /* One sequence: recurrent state, attention caches, PLE history, position. */
 lmq_session *lmq_session_new(const lmq_model *m);

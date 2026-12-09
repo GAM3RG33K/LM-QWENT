@@ -86,7 +86,7 @@ static void layout(void) {
 void tui_start(const char *title, const char *workspace, uint32_t window) {
     (void)workspace;
     tcgetattr(0, &T.cooked); T.noecho = T.cooked; T.noecho.c_lflag &= ~ECHO;
-    snprintf(T.left, sizeof T.left, "lmq  %s", title);
+    snprintf(T.left, sizeof T.left, "%s", title);
     snprintf(T.right, sizeof T.right, "ctx 0/%u", window);
     T.on = true; atexit(tui_restore);
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_signal; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);

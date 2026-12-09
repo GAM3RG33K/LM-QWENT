@@ -80,7 +80,8 @@ struct lmq_model {
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
-    uint64_t snap_model_id;                         /* identity of the weight files (sizes and modification times), part of a snapshot's signature */
+    uint64_t snap_model_id;
+    char name[128];                                 /* general.name of the checkpoint */                         /* identity of the weight files (sizes and modification times), part of a snapshot's signature */
 };
 
 struct lmq_session {
@@ -236,6 +237,7 @@ uint32_t lmq_model_vocab(const lmq_model *m) { return m->cfg.vocab; }
 uint32_t lmq_model_embd(const lmq_model *m) { return m->cfg.n_embd; }
 uint32_t lmq_model_layers(const lmq_model *m) { return m->run_layers; }
 uint32_t lmq_model_window(const lmq_model *m) { return m->max_context; }
+const char *lmq_model_name(const lmq_model *m) { return m->name; }
 
 lmq_model *lmq_model_open(const char *const *paths, size_t n_shards, char *msg, size_t msg_size) { return lmq_model_open_ex(paths, n_shards, NULL, msg, msg_size); }
 
@@ -280,6 +282,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
     { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
       if (!lmq_qwen4_check_tensors(&m->cfg, gs, n_shards, msg, msg_size)) goto fail; }
+    if (!lmq_gguf_get_string(m->g[0], m->fd[0], "general.name", m->name, sizeof m->name) || !m->name[0]) snprintf(m->name, sizeof m->name, "Qwen4");
     PROGRESS("loading the tokenizer", 0, 0);
     m->tok = lmq_tokenizer_load(m->g[0], m->fd[0], msg, msg_size);
     if (!m->tok) goto fail;
