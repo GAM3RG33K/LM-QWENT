@@ -63,6 +63,8 @@
 !/scripts/embed_metal.py
 !/scripts/verify_qwen4.py
 !/scripts/verify_qwen4.sh
+!/scripts/serve_smoke_tools.py
+!/scripts/serve_smoke_reuse.py
 !/scripts/cachesim.py
 !/scripts/guarded_run.sh
 !/docs/DESIGN-TOOLS.md
