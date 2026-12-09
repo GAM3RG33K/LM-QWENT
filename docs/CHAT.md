@@ -63,6 +63,6 @@ Permission levels (`--permissions ask|dangerous|yolo`, menu item 11, `/permissio
 
 Checked 2026-12-09: `make test` (tool tests cover reads with offsets, writes and edits inside the workspace, refusals through `..` and symlinks, glob, grep, the shell with exit codes and timeouts); in chat the model found `lmq_session_save` with grep, read the lines around it, and answered a web question from SearXNG results.
 
-## Chat screen rendering (2026-12-09, `src/tui.c`)
+## Chat screen rendering (2026-12-09, `src/app/tui.c`)
 
 The conversation is drawn as blocks: your message with a blue bar; the model's thinking collapsed to one line ("thought for 2.1 s · 32 tokens") or shown dimmed with `/thinking show`; the answer with light markdown (headings, bullet and numbered lists, **bold**, `inline code`, fenced code blocks in a framed gutter, quotes, word wrap); tool calls as cards (`◆ grep lmq_session_load ✓` with the first lines of the result) and approval cards (`? run_command make test  allow? [y]es / [n]o`, a single key); a dim line with tokens, speed and time after each answer. Reading the prompt, thinking and writing progress, snapshot restores and speed go to the status bar and the header instead of the conversation. A welcome block lists the model, workspace, tools, permission level and context. Checked in a 110x44 pseudo-terminal rendered with a virtual screen.

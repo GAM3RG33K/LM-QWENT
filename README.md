@@ -1,17 +1,18 @@
 # lm-quant
 
-A local Qwen4-35B-A3B inference engine under development for Apple Silicon MacBook Pros with 16 GB of unified memory. The [design](docs/PLAN.md) and [checklist](docs/CHECKLIST.md) describe the target. The current binaries test Metal execution, allocation accounting and SSD access patterns. Model loading and token generation are pending.
+A local inference engine and coding-agent chat for Qwen4-35B-A3B (Unsloth UD-IQ1_S GGUF) on Apple silicon, written in C, Objective-C and Metal. On a 16 GB M2 Pro it decodes at about 25 tok/s inside an 8 GB budget, streams experts from the SSD, supports contexts up to 131K tokens by default (256K with `--ram-gb 12`), images, tools (files, shell, web search through SearXNG) and a full-screen terminal chat. See [the architecture](docs/ARCHITECTURE.md) for the source layout, [the chat guide](docs/CHAT.md) for usage and [the performance log](docs/PERFORMANCE.md) for measurements.
 
-## Build and verify
+## Build and run
 
-On Apple Silicon macOS with the macOS SDK, Clang, make and Python 3:
+On Apple silicon macOS with the macOS SDK (Clang, make) and Python 3:
 
 ```sh
-make
+make build/lmq
 make test
+./build/lmq chat /path/to/UD-IQ1_S -i
 ```
 
-The tests generate temporary, weight-free inputs. The Metal probe compiles a kernel at runtime, dispatches it on shared memory and checks the result on the CPU. It prints process-footprint measurements. The serial ledger tests admission at the 8,000,000,000-byte boundary. Establishing an engine-wide bound also requires measuring every inference path under load.
+Optional: `brew install ripgrep` (faster file search for the agent tools) and a local SearXNG instance on port 8888 (web search).
 
 ## Replay expert reads
 

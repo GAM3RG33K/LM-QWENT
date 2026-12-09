@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embeds Metal sources as one C string (src/metal_src.h) so the engine compiles them at run time.
+"""Embeds Metal sources as one C string (src/gpu/metal_src.h) so the engine compiles them at run time.
 usage: embed_metal.py out.h in1.metal [in2.metal ...]"""
 import sys
 out, ins = sys.argv[1], sys.argv[2:]

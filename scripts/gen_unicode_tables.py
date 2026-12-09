@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Extract Unicode category ranges and the whitespace set from a pinned
-llama.cpp src/unicode-data.cpp into src/unicode_tables.h.
+llama.cpp src/unicode-data.cpp into src/text/unicode_tables.h.
 
 Usage: gen_unicode_tables.py PATH/TO/unicode-data.cpp
 The tokenizer must classify code points exactly as the reference does, so the
@@ -44,5 +44,5 @@ out += ["};", "", "#define LMQ_UNICODE_WHITESPACE %d" % len(ws),
 for i in range(0, len(ws), 8):
     out.append("    " + ", ".join("0x%06X" % c for c in ws[i:i + 8]) + ",")
 out += ["};", "#endif", ""]
-open("src/unicode_tables.h", "w").write("\n".join(out))
+open("src/text/unicode_tables.h", "w").write("\n".join(out))
 print("ranges", len(ranges), "whitespace", len(ws), "ascii uppercase sources", len(sources))

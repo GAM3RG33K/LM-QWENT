@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract lookup tables from a pinned llama.cpp ggml-common.h into src/.
+"""Extract lookup tables from a pinned llama.cpp ggml-common.h into src/format/.
 
 Usage: gen_iq_tables.py PATH/TO/ggml-common.h
 Tables are MIT licensed (Copyright The ggml authors) and are committed as
@@ -29,4 +29,4 @@ for name, n in sizes.items():
         out.append("    " + ", ".join(v + suffix for v in vals[i:i + 8]) + ",")
     out.append("};")
 out.append("#endif")
-open("src/iq_tables.h", "w").write("\n".join(out) + "\n")
+open("src/format/iq_tables.h", "w").write("\n".join(out) + "\n")
