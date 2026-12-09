@@ -29,3 +29,7 @@ Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when 
 ## Snapshots of the system prompt and tools
 
 With a system prompt or tools, the state after that block (everything before the first user turn) is saved to `~/.cache/lmq/` (`--snap-dir DIR` to change, `--no-snap` to turn off; the newest 4 files are kept, tens to hundreds of MB each) and restored in the next session instead of being read again. A snapshot is keyed by the weight files, the context window, the KV format and the exact tokens of the block, so changing any of them reads the block afresh. Checked 2026-12-09 with the three built-in tools (392 tokens, 77 MB): first run reads the block and saves in 0.13 s; later runs restore it in 0.03 s instead of about 6 s; greedy output identical with and without the snapshot. The engine API is `lmq_session_save` / `lmq_session_load` (GPU engine, KV in memory).
+
+## KV cache precision
+
+`--kv-bits 8` (menu item 11) halves the memory of the conversation cache (about 11 KB instead of 22 KB per position), so 256K context fits the default budget. Accuracy check on 2300 tokens against llama.cpp: top-1 10/10, mean KL 0.0045 against 0.0038 with half precision. Default stays 16-bit until the 130K needle test passes with 8-bit.

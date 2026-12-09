@@ -46,11 +46,16 @@ static void rope_m(float *v, uint32_t rope_dims, const uint32_t rp[3], const uin
     }
 }
 
+static bool g_kv_q8;
+void lmq_attn_set_kv_q8(bool on) { g_kv_q8 = on; }
+bool lmq_attn_kv_q8(void) { return g_kv_q8 || getenv("LMQ_KV_Q8") != NULL; }     /* LMQ_KV_Q8=1: same as --kv-bits 8, for the test tools */
+static bool use_q8(const lmq_attn *a, const lmq_attn_cache_opts *o) { return lmq_attn_kv_q8() && !(o && o->ssd_dir) && a->dim % 32 == 0 && ((size_t)a->n_head_kv * a->dim) % 32 == 0; }
+
 static void geometry(const lmq_attn *a, uint32_t capacity, const lmq_attn_cache_opts *o, uint32_t *pg, uint32_t *n_pages, size_t *page_bytes, size_t *row) {
     *pg = o && o->page_positions ? o->page_positions : 128;
     *n_pages = (capacity + *pg - 1) / *pg;
     *row = (size_t)a->n_head_kv * a->dim;
-    *page_bytes = 2 * (size_t)*pg * *row * (a->kv_half ? 2 : 4);
+    *page_bytes = use_q8(a, o) ? 2 * (size_t)*pg * *row + 4 * (size_t)*pg * (*row / 32) : 2 * (size_t)*pg * *row * (a->kv_half ? 2 : 4);
 }
 
 static void *(*g_gpu_alloc)(size_t); static void (*g_gpu_free)(void *);
@@ -70,7 +75,7 @@ bool lmq_attn_cache_init(const lmq_attn *a, lmq_attn_cache *c, uint32_t capacity
 bool lmq_attn_cache_init_ex(const lmq_attn *a, lmq_attn_cache *c, uint32_t capacity, const lmq_attn_cache_opts *o) {
     memset(c, 0, sizeof *c);
     geometry(a, capacity, o, &c->page_positions, &c->n_pages, &c->page_bytes, &c->row);
-    c->capacity = capacity; c->half = a->kv_half; c->esize = a->kv_half ? 2 : 4;
+    c->capacity = capacity; c->half = a->kv_half; c->q8 = use_q8(a, o); c->esize = a->kv_half ? 2 : 4;
     c->pages = calloc(c->n_pages ? c->n_pages : 1, sizeof *c->pages); c->last_use = calloc(c->n_pages ? c->n_pages : 1, sizeof *c->last_use); c->flushed = calloc(c->n_pages ? c->n_pages : 1, 1);
     if (!c->pages || !c->last_use || !c->flushed) { lmq_attn_cache_free(c); return false; }
     c->kv.fd = -1;
@@ -145,6 +150,33 @@ static uint8_t *page_get(lmq_attn_cache *c, uint32_t pi, bool create) {
 static inline float load_el(const uint8_t *p, bool half, size_t i) { if (half) { _Float16 h; memcpy(&h, p + i * 2, 2); return (float)h; } float f; memcpy(&f, p + i * 4, 4); return f; }
 static inline void store_el(uint8_t *p, bool half, size_t i, float v) { if (half) { _Float16 h = (_Float16)v; memcpy(p + i * 2, &h, 2); } else memcpy(p + i * 4, &v, 4); }
 
+/* one position's row of one kind (which 0 key, 1 value) for kv-head kh: D floats out of a page / a whole row into a page */
+static void kv_load_vec(const uint8_t *pg, bool q8, bool half, size_t PG, size_t row, int which, uint32_t pp, uint32_t kh, uint32_t D, float *out) {
+    if (q8) {
+        const int8_t *q = (const int8_t *)pg + (size_t)which * PG * row + (size_t)pp * row + (size_t)kh * D;
+        const _Float16 *sc = (const _Float16 *)(const void *)(pg + 2 * PG * row) + (size_t)which * PG * (row / 32) + (size_t)pp * (row / 32) + (size_t)kh * (D / 32);
+        for (uint32_t d = 0; d < D; d++) out[d] = (float)q[d] * (float)sc[d / 32];
+        return;
+    }
+    const size_t off = (size_t)which * PG * row + (size_t)pp * row + (size_t)kh * D;
+    for (uint32_t d = 0; d < D; d++) out[d] = load_el(pg, half, off + d);
+}
+static void kv_store_row(uint8_t *pg, bool q8, bool half, size_t PG, size_t row, int which, uint32_t pp, const float *v) {
+    if (q8) {
+        int8_t *q = (int8_t *)pg + (size_t)which * PG * row + (size_t)pp * row;
+        _Float16 *sc = (_Float16 *)(void *)(pg + 2 * PG * row) + (size_t)which * PG * (row / 32) + (size_t)pp * (row / 32);
+        for (size_t b = 0; b < row / 32; b++) {
+            float m = 0; for (int i = 0; i < 32; i++) { const float a = fabsf(v[b * 32 + i]); if (a > m) m = a; }
+            const _Float16 sh = (_Float16)(m / 127.0f); const float s = (float)sh, inv = s > 0 ? 1.0f / s : 0.0f;
+            sc[b] = sh;
+            for (int i = 0; i < 32; i++) { float r = nearbyintf(v[b * 32 + i] * inv); if (r > 127.0f) r = 127.0f; if (r < -127.0f) r = -127.0f; q[b * 32 + i] = (int8_t)r; }
+        }
+        return;
+    }
+    const size_t off = (size_t)which * PG * row + (size_t)pp * row;
+    for (size_t i = 0; i < row; i++) store_el(pg, half, off + i, v[i]);
+}
+
 /* float dot with four partial sums (vectorizes); the attention and indexer loops below use it */
 static inline float dotf(const float *a, const float *b, uint32_t n) {
     float s0 = 0, s1 = 0, s2 = 0, s3 = 0; uint32_t i = 0;
@@ -167,12 +199,12 @@ static void run_score(void *ctx, size_t c) {
 }
 
 /* attention of one KV head group over the selected positions (pages already resolved); groups are independent */
-typedef struct { uint8_t *const *pages; const uint32_t *sel; uint32_t n_sel, D, PG, group; size_t row; bool half; const float *q; float *att, *mx, *lsum; float scale; } attn_job;
+typedef struct { uint8_t *const *pages; const uint32_t *sel; uint32_t n_sel, D, PG, group; size_t row; bool half, q8; const float *q; float *att, *mx, *lsum; float scale; } attn_job;
 static void run_kh(void *ctx, size_t kh) {
     const attn_job *j = ctx; const uint32_t D = j->D; float kb[1024], vb[1024];
     for (uint32_t i = 0; i < j->n_sel; i++) {
-        const uint8_t *pg = j->pages[j->sel[i] / j->PG]; const size_t off = (size_t)(j->sel[i] % j->PG) * j->row;
-        for (uint32_t d = 0; d < D; d++) { kb[d] = load_el(pg, j->half, off + kh * D + d); vb[d] = load_el(pg, j->half, (size_t)j->PG * j->row + off + kh * D + d); }
+        const uint8_t *pg = j->pages[j->sel[i] / j->PG]; const uint32_t pp = j->sel[i] % j->PG;
+        kv_load_vec(pg, j->q8, j->half, j->PG, j->row, 0, pp, (uint32_t)kh, D, kb); kv_load_vec(pg, j->q8, j->half, j->PG, j->row, 1, pp, (uint32_t)kh, D, vb);
         for (uint32_t g = 0; g < j->group; g++) {
             const uint32_t h = (uint32_t)kh * j->group + g; const float *qh = j->q + (size_t)h * D;
             const float sc = dotf(qh, kb, D) * j->scale, m2 = sc > j->mx[h] ? sc : j->mx[h];
@@ -232,8 +264,7 @@ bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos
         uint8_t *pg = page_get(cache, pos / (uint32_t)PG, true);
         if (!pg) ok = false;
         else {
-            size_t off = (size_t)(pos % PG) * row;
-            for (size_t i = 0; i < row; i++) { store_el(pg, cache->half, off + i, kn[i]); store_el(pg, cache->half, PG * row + off + i, vn[i]); }
+            kv_store_row(pg, cache->q8, cache->half, PG, row, 0, pos % (uint32_t)PG, kn); kv_store_row(pg, cache->q8, cache->half, PG, row, 1, pos % (uint32_t)PG, vn);
         }
     }
     /* ---- which positions does this token attend to ---- */
@@ -282,7 +313,7 @@ bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos
             ok = pp != NULL;
             for (uint32_t k = 0; ok && k < n_sel; k++) { const uint32_t pi = sel[k] / (uint32_t)PG; if (!pp[pi]) { pp[pi] = page_get(cache, pi, false); if (!pp[pi]) ok = false; } }
             if (ok) {
-                attn_job aj = { pp, sel, n_sel, D, (uint32_t)PG, group, row, cache->half, q, att, mx, lsum, scale };
+                attn_job aj = { pp, sel, n_sel, D, (uint32_t)PG, group, row, cache->half, cache->q8, q, att, mx, lsum, scale };
                 if (KH > 1) dispatch_apply_f(KH, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &aj, run_kh); else run_kh(&aj, 0);
                 i = n_sel;
             }
@@ -293,9 +324,9 @@ bool lmq_attn_forward_pos(const lmq_attn *a, lmq_attn_cache *cache, uint32_t pos
             const uint8_t *pg = page_get(cache, pi, false);
             if (!pg) { ok = false; break; }
             for (; i < n_sel && sel[i] / (uint32_t)PG == pi; i++) {
-                const size_t off = (size_t)(sel[i] % PG) * row;
+                const uint32_t pp = sel[i] % (uint32_t)PG;
                 for (uint32_t kh = 0; kh < KH; kh++) {
-                    for (uint32_t d = 0; d < D; d++) { kb[d] = load_el(pg, cache->half, off + (size_t)kh * D + d); vb[d] = load_el(pg, cache->half, PG * row + off + (size_t)kh * D + d); }
+                    kv_load_vec(pg, cache->q8, cache->half, PG, row, 0, pp, kh, D, kb); kv_load_vec(pg, cache->q8, cache->half, PG, row, 1, pp, kh, D, vb);
                     for (uint32_t g = 0; g < group; g++) {
                         const uint32_t h = kh * group + g; const float *qh = q + (size_t)h * D;
                         double dot = 0; for (uint32_t d = 0; d < D; d++) dot += (double)qh[d] * kb[d];

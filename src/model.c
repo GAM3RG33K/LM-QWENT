@@ -490,6 +490,7 @@ static uint64_t snap_sig(const lmq_model *m) {
     uint64_t h = 1469598103934665603ull;
     const uint64_t v[] = { m->cfg.n_embd, m->cfg.n_layers, m->cfg.vocab, m->cfg.hc_count, m->max_context, m->run_layers, m->layer[0].recurrent, (uint64_t)m->kvopt.page_positions, m->snap_model_id };
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) { h ^= v[i]; h *= 1099511628211ull; }
+    h ^= lmq_attn_kv_q8() ? 7u : 11u; h *= 1099511628211ull;
     for (uint32_t il = 0; il < m->run_layers; il++) { h ^= m->layer[il].recurrent ? 1u : 2u; h *= 1099511628211ull; if (!m->layer[il].recurrent) { h ^= m->layer[il].attn.kv_half ? 3u : 5u; h *= 1099511628211ull; } }
     return h;
 }

@@ -20,6 +20,7 @@
 #include "chat.h"
 #include "linear.h"
 #include "model.h"
+#include "attn.h"
 #include "budget.h"
 #include "mtl.h"
 #include "vision.h"
@@ -133,7 +134,7 @@ static const char *answer_of(const char *reply) {
 static void usage(void) {
     fprintf(stderr, "usage: lmq info MODEL_DIR\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 
@@ -159,7 +160,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
                         "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n  10) tools             %s   (built-in tools; each call asks you first)\n",
-                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off");
+                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
         char v[2048];
@@ -178,6 +179,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
         case 8: fprintf(stderr, "  audio input is not supported by this checkpoint\n"); break;
         case 9: read_text("  system prompt (empty = none): ", sys, sizeof sys); mt->set |= 32; break;
         case 10: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
+        case 11: read_text("  KV cache bits (8 or 16): ", v, sizeof v); if (atoi(v) == 8) lmq_attn_set_kv_q8(true); else if (atoi(v) == 16) lmq_attn_set_kv_q8(false); break;
         default: fprintf(stderr, "  unknown choice\n");
         }
     }
@@ -339,6 +341,7 @@ int main(int argc, char **argv) {
             if (cap < 2000000000ull || (mem75 && cap > mem75) || (rec && cap > rec)) { fprintf(stderr, "--ram-gb must be between 2 and %.1f (75%% of memory, Metal working set %.1f)\n", (double)(rec && rec < mem75 ? rec : mem75) / 1e9, (double)rec / 1e9); return 2; }
             lmq_budget_set_cap(cap);
         }
+        if (!strcmp(argv[i], "--kv-bits") && i + 1 < argc) { if (atoi(argv[i + 1]) == 8) lmq_attn_set_kv_q8(true); else if (atoi(argv[i + 1]) == 16) lmq_attn_set_kv_q8(false); else { fprintf(stderr, "--kv-bits 8 or 16\n"); return 2; } }
         if (!strcmp(argv[i], "--gpu")) mopt.use_gpu = true;
         if (!strcmp(argv[i], "--cpu")) cpu_only = true;
         if (!strcmp(argv[i], "--expert-cache-mb") && i + 1 < argc) mopt.expert_cache_bytes = strtoull(argv[i + 1], NULL, 10) << 20;
@@ -391,7 +394,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--video-frames") && i + 1 < argc) video_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
-        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++; /* read before the model opens */
+        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot") || !strcmp(argv[i], "--cpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }

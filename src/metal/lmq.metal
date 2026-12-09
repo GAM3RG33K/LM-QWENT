@@ -140,6 +140,27 @@ struct attn_prep_args { uint H; uint KH; uint D; uint rope_dims; float base; flo
 // KV pages: [K plane: PG rows | V plane: PG rows] of KH*D elements, pages back to back
 static inline uint lmq_kidx(uint p, uint kh, uint i, uint PG, uint KH, uint D) { return (p / PG) * (2 * PG * KH * D) + (p % PG) * (KH * D) + kh * D + i; }
 static inline uint lmq_vidx(uint p, uint kh, uint i, uint PG, uint KH, uint D) { return lmq_kidx(p, kh, i, PG, KH, D) + PG * KH * D; }
+// Key/value access for the three storage modes: 0 float, 1 half, 2 int8 with a half scale per 32 values (page: [K int8 | V int8 | K scales | V scales]).
+static inline float lmq_kv_get(device const void *c, uint mode, uint which, uint p, uint kh, uint i, uint PG, uint KH, uint D) {
+    if (mode < 2) {
+        const uint idx = lmq_kidx(p, kh, i, PG, KH, D) + which * PG * KH * D;
+        return mode ? (float)((device const half *)c)[idx] : ((device const float *)c)[idx];
+    }
+    const uint row = KH * D, pp = p % PG;
+    device const char *pg = (device const char *)c + (ulong)(p / PG) * (ulong)(2 * PG * row + 4 * PG * (row / 32));
+    const float sc = (float)((device const half *)(pg + 2 * PG * row))[which * PG * (row / 32) + pp * (row / 32) + kh * (D / 32) + i / 32];
+    return (float)((device const char *)pg)[which * PG * row + pp * row + kh * D + i] * sc;
+}
+// All 32 lanes of a simdgroup must call this together with the 32 consecutive values i0..i0+31 of one row (the q8 mode takes the block's largest magnitude).
+static inline void lmq_kv_put(device void *c, uint mode, uint which, uint p, uint kh, uint i, float v, uint PG, uint KH, uint D) {
+    if (mode < 2) { const uint idx = lmq_kidx(p, kh, i, PG, KH, D) + which * PG * KH * D; if (mode) ((device half *)c)[idx] = (half)v; else ((device float *)c)[idx] = v; return; }
+    const float m = simd_max(fabs(v));
+    const half sh = (half)(m / 127.0f); const float sc = (float)sh, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const uint row = KH * D, pp = p % PG;
+    device char *pg = (device char *)c + (ulong)(p / PG) * (ulong)(2 * PG * row + 4 * PG * (row / 32));
+    pg[which * PG * row + pp * row + kh * D + i] = (char)clamp(rint(v * inv), -127.0f, 127.0f);
+    if ((i & 31) == 0) ((device half *)(pg + 2 * PG * row))[which * PG * (row / 32) + pp * (row / 32) + kh * (D / 32) + i / 32] = sh;
+}
 static inline void lmq_store_kv(device void *cache, uint idx, float v, uint half_) {
     if (half_) ((device half *)cache)[idx] = (half)v; else ((device float *)cache)[idx] = v;
 }
@@ -181,13 +202,14 @@ kernel void lmq_attn_prep(constant attn_prep_args &a [[buffer(0)]], device const
         }
         if (is_q) qo[(size_t)head * a.D + i] = val;
         else {
-            lmq_store_kv(kc, lmq_kidx(a.pos, head, i, a.PG, a.KH, a.D), val, a.kv_half);
-            lmq_store_kv(vc, lmq_vidx(a.pos, head, i, a.PG, a.KH, a.D), vn[(size_t)head * a.D + i], a.kv_half);
+            lmq_kv_put(kc, a.kv_half, 0, a.pos, head, i, val, a.PG, a.KH, a.D);
+            lmq_kv_put(kc, a.kv_half, 1, a.pos, head, i, vn[(size_t)head * a.D + i], a.PG, a.KH, a.D);
         }
     }
 }
 
 struct attn_dec_args { uint H; uint KH; uint D; uint n; uint kv_half; uint PG; };
+
 static inline float lmq_load_kv(device const void *cache, uint idx, uint half_) { return half_ ? (float)((device const half *)cache)[idx] : ((device const float *)cache)[idx]; }
 // One threadgroup (256 threads) per query head: dense causal softmax attention over n cached positions, times sigmoid(gate).
 kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device const float *qo [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf [[buffer(4)]], device float *out [[buffer(5)]],
@@ -202,8 +224,7 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     float mx = -INFINITY;
     for (uint p = tid; p < a.n; p += ntg) {
         float dot_ = 0;
-        const uint base = lmq_kidx(p, kh, 0, a.PG, a.KH, a.D);
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
+        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -218,7 +239,7 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_load_kv(vc, lmq_vidx(p, kh, d, a.PG, a.KH, a.D), a.kv_half);
+        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
@@ -384,8 +405,8 @@ kernel void lmq_attn_prep_n(constant attn_prepn_args &a [[buffer(0)]], device co
         }
         if (is_q) qo[(size_t)head * a.D + i] = val;
         else {
-            lmq_store_kv(kc, lmq_kidx(pos, head, i, a.PG, a.KH, a.D), val, a.kv_half);
-            lmq_store_kv(vc, lmq_vidx(pos, head, i, a.PG, a.KH, a.D), vn[(size_t)head * a.D + i], a.kv_half);
+            lmq_kv_put(kc, a.kv_half, 0, pos, head, i, val, a.PG, a.KH, a.D);
+            lmq_kv_put(kc, a.kv_half, 1, pos, head, i, vn[(size_t)head * a.D + i], a.PG, a.KH, a.D);
         }
     }
 }
@@ -407,8 +428,7 @@ kernel void lmq_attn_decode_n(constant attn_decn_args &a [[buffer(0)]], device c
     float mx = -INFINITY;
     for (uint p = tid; p < n; p += ntg) {
         float dot_ = 0;
-        const uint base = lmq_kidx(p, kh, 0, a.PG, a.KH, a.D);
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
+        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -423,7 +443,7 @@ kernel void lmq_attn_decode_n(constant attn_decn_args &a [[buffer(0)]], device c
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_load_kv(vc, lmq_vidx(p, kh, d, a.PG, a.KH, a.D), a.kv_half);
+        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
@@ -627,8 +647,7 @@ kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], dev
     float mx = -INFINITY;
     for (uint p = tid; p < n; p += ntg) {
         float dot_ = 0;
-        const uint base = lmq_kidx(sel[p], kh, 0, a.PG, a.KH, a.D);
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_load_kv(kc, base + i, a.kv_half);
+        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, sel[p], kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -643,7 +662,7 @@ kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], dev
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_load_kv(vc, lmq_vidx(sel[p], kh, d, a.PG, a.KH, a.D), a.kv_half);
+        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, sel[p], kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }

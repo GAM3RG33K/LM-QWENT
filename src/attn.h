@@ -50,12 +50,17 @@ typedef struct {
 
 /* Allocator for GPU-visible (shared) memory, used when lmq_attn_cache_opts.gpu is set. Returned memory is zeroed. */
 void lmq_attn_set_gpu_alloc(void *(*alloc)(size_t), void (*release)(void *));
+/* 8-bit key/value storage for caches created afterwards (needs dim and kv-heads * dim to be multiples of 32; not with a spill file): int8 values with one half scale per
+ * 32 values, page layout [K int8 | V int8 | K scales | V scales]. About half the memory of half precision. */
+void lmq_attn_set_kv_q8(bool on);
+bool lmq_attn_kv_q8(void);
 
 #define LMQ_IDX_SCORE_TOKENS 8
 
 typedef struct lmq_attn_cache {
     uint32_t capacity, page_positions, n_pages, max_resident, resident;
     bool half, paged;                   /* half: keys and values stored as 16-bit floats */
+    bool q8;                            /* keys and values stored as int8 with a half scale per 32 values (see lmq_attn_set_kv_q8) */
     size_t esize, row, page_bytes;
     uint8_t **pages; uint64_t *last_use; uint8_t *flushed; uint64_t tick;
     lmq_kv kv;                          /* spill file (paged only) */
