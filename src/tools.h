@@ -11,7 +11,7 @@
  * MCP servers. Every call is validated against the tool's JSON schema (object, required
  * properties present, types match, no unknown properties) before it runs, results are
  * truncated to max_result_bytes, and any failure becomes an error string for the model
- * rather than a crash. Nothing here executes a shell or arbitrary code of its own; MCP
+ * rather than a crash. A shell (run_command) is only added when allow_shell is set; MCP
  * servers are processes the user configured. */
 typedef struct lmq_toolset lmq_toolset;
 
@@ -24,6 +24,7 @@ typedef struct {
     bool allow_private_network;                         /* fetch_url may reach loopback and private addresses */
     size_t max_result_bytes;                            /* 0 selects 16 KiB */
     int timeout_seconds;                                /* network and MCP calls; 0 selects 20 */
+    bool allow_shell;                                   /* add run_command (a shell in the first root) */
 } lmq_tools_config;
 
 lmq_toolset *lmq_toolset_new(const lmq_tools_config *cfg);

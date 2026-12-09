@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #include "linear.h"
 #include "model.h"
 #include "attn.h"
+#include "http.h"
 #include "budget.h"
 #include "mtl.h"
 #include "vision.h"
@@ -105,8 +107,19 @@ static void emit(utf8out *u, const char *p, size_t n) {
     memmove(u->pend, u->pend + cut, u->n - cut); u->n -= cut;
 }
 
+/* Tool permission levels: 1 ask before every call, 2 ask only for dangerous tools, 3 full access (never ask). */
+enum { PERM_ASK = 1, PERM_DANGEROUS = 2, PERM_YOLO = 3 };
+static const char *perm_name(int p) { return p == PERM_YOLO ? "full access (yolo)" : p == PERM_DANGEROUS ? "ask for dangerous tools" : "always ask"; }
+static int perm_parse(const char *v) { return !strcmp(v, "ask") || !strcmp(v, "1") ? PERM_ASK : !strcmp(v, "dangerous") || !strcmp(v, "2") ? PERM_DANGEROUS : !strcmp(v, "yolo") || !strcmp(v, "full") || !strcmp(v, "3") ? PERM_YOLO : 0; }
+/* Safe tools only compute, or read inside the workspace; writing files, running commands, the network and outside servers (configured and MCP tools) are dangerous. */
+static bool tool_is_dangerous(const char *tool) {
+    static const char *safe[] = { "calculator", "current_time", "read_file", "list_dir", "glob", "grep" };     /* read-only, inside the workspace */
+    for (size_t i = 0; i < sizeof safe / sizeof *safe; i++) if (!strcmp(tool, safe[i])) return false;
+    return true;
+}
 static bool approve_tool(void *ctx, const char *tool, const char *args) {
-    (void)ctx;
+    const int perm = ctx ? *(const int *)ctx : PERM_ASK;
+    if (perm == PERM_YOLO || (perm == PERM_DANGEROUS && !tool_is_dangerous(tool))) return true;
     fprintf(stderr, "\nThe model wants to run %s %s\nAllow? [y/N] ", tool, args); fflush(stderr);
     char line[16]; if (!fgets(line, sizeof line, stdin)) return false;
     return line[0] == 'y' || line[0] == 'Y';
@@ -152,7 +165,7 @@ static const char k_default_system[] =
 
 typedef struct {
     int set;                    /* bit flags of what the menu changed: 1 think, 2 effort, 4 temp, 8 max tokens, 16 mmproj, 32 system, 64 tools */
-    int tools;
+    int tools, perm;
     int think; char effort[16]; float temp; int max_tokens; char mmproj[512]; char system[2048];
 } menu_t;
 
@@ -164,13 +177,13 @@ static void read_text(const char *prompt, char *out, size_t cap) {
 
 /* Text menu shown before the model loads (the settings that decide what is loaded and reserved). Enter on an empty line starts. */
 static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
-    int think = 1; char effort[16] = "low"; float temp = 0.7f; int maxt = 32768; uint32_t ctx = mopt->max_context ? mopt->max_context : 131072; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 1;
+    int think = 1; char effort[16] = "low"; float temp = 0.7f; int maxt = 32768; uint32_t ctx = mopt->max_context ? mopt->max_context : 131072; char mm[512] = ""; char sys[2048] = ""; double ram = 0; int tools = 1, perm = PERM_ASK;
     for (;;) {
         fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
-                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) system prompt     %s\n   9) tools             %s   (built-in tools; each call asks you first)\n  10) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n",
-                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", !sys[0] ? "default (assistant and coding agent)" : !strcmp(sys, "none") ? "none" : "custom", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
+                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) system prompt     %s\n   9) tools             %s   (built-in tools; each call asks you first)\n  10) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n  11) permissions       %s   (ask | dangerous | yolo)\n",
+                think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", !sys[0] ? "default (assistant and coding agent)" : !strcmp(sys, "none") ? "none" : "custom", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit", perm_name(perm));
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
         char v[2048];
@@ -188,12 +201,13 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
         case 7: read_text("  path of the vision projector (mmproj .gguf), empty = off: ", mm, sizeof mm); mt->set |= 16; break;
         case 8: read_text("  system prompt (empty = the default, \"none\" = no system prompt): ", sys, sizeof sys); mt->set |= 32; break;
         case 9: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
+        case 11: read_text("  permissions (ask = before every tool call, dangerous = only for network/file/shell tools, yolo = never ask): ", v, sizeof v); if (perm_parse(v)) perm = perm_parse(v); else fprintf(stderr, "  not accepted\n"); break;
         case 10: read_text("  KV cache bits (8 or 16): ", v, sizeof v); if (atoi(v) == 8) lmq_attn_set_kv_q8(true); else if (atoi(v) == 16) lmq_attn_set_kv_q8(false); break;
         default: fprintf(stderr, "  unknown choice\n");
         }
     }
-    mopt->max_context = ctx; mt->tools = tools; mt->think = think; snprintf(mt->effort, sizeof mt->effort, "%s", effort); mt->temp = temp; mt->max_tokens = maxt; snprintf(mt->mmproj, sizeof mt->mmproj, "%s", mm); snprintf(mt->system, sizeof mt->system, "%s", sys);
-    mt->set |= 1 | 2 | 4 | 8 | 16 | 32 | 64;      /* the menu's values win over command-line defaults */
+    mopt->max_context = ctx; mt->tools = tools; mt->perm = perm; mt->think = think; snprintf(mt->effort, sizeof mt->effort, "%s", effort); mt->temp = temp; mt->max_tokens = maxt; snprintf(mt->mmproj, sizeof mt->mmproj, "%s", mm); snprintf(mt->system, sizeof mt->system, "%s", sys);
+    mt->set |= 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128;      /* the menu's values win over command-line defaults */
 }
 
 
@@ -287,7 +301,7 @@ static int tui_read_line(char *out, size_t cap) {
 
 typedef struct {
     sampler *sm; const char **effort; int *think; int *max_tokens; const char **system; char **system_own; int *reset; const char **mmproj;
-    char queue[8][1024]; int nq; uint64_t *rng;
+    char queue[8][1024]; int nq; uint64_t *rng; int *perm;
 } chat_cs;
 
 /* Runs one slash command. Returns 1 to quit, 0 when handled. */
@@ -299,7 +313,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
         "  /think on|off        thinking before the answer (next message)\n  /effort xhigh|high|low|off|default\n  /temp T   /top-k K   /top-p P   /seed S   /max N (reply tokens)\n"
         "  /system TEXT|default|none   new system prompt (starts a new conversation at your next message)\n  /reset               forget the conversation\n"
         "  /vision PATH|off     image encoder file (loaded only while an image is read)\n  /image PATH          attach an image to your next message\n"
-        "  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
+        "  /permissions ask|dangerous|yolo   tool approval level\n  /status  /stats      settings, context use, memory and cache numbers\n  /quit\n"); return 0; }
     if (!strcmp(cmd, "/think")) { if (!strcmp(arg, "on")) *c->think = 1; else if (!strcmp(arg, "off")) *c->think = 0; else { fprintf(stderr, "  /think on|off\n"); return 0; } fprintf(stderr, "  thinking %s\n", arg); return 0; }
     if (!strcmp(cmd, "/effort")) { if (!strcmp(arg, "default") || !arg[0]) *c->effort = NULL; else if (!strcmp(arg, "xhigh") || !strcmp(arg, "high") || !strcmp(arg, "low") || !strcmp(arg, "off")) { static char eb[16]; snprintf(eb, sizeof eb, "%s", arg); *c->effort = eb; } else { fprintf(stderr, "  /effort xhigh|high|low|off|default\n"); return 0; } fprintf(stderr, "  effort %s%s\n", *c->effort ? *c->effort : "default", *c->think == 0 ? " (used when thinking is on)" : ""); return 0; }
     if (!strcmp(cmd, "/temp")) { c->sm->temp = (float)atof(arg); fprintf(stderr, "  temperature %.2f\n", c->sm->temp); return 0; }
@@ -308,6 +322,7 @@ static int chat_command(chat_cs *c, char *line, lmq_model *m, uint32_t window, s
     if (!strcmp(cmd, "/seed")) { *c->rng ^= strtoull(arg, NULL, 10) * 0x9E3779B97F4A7C15ull; fprintf(stderr, "  seed set\n"); return 0; }
     if (!strcmp(cmd, "/max")) { if (atoi(arg) > 0) *c->max_tokens = atoi(arg); fprintf(stderr, "  max reply tokens %d\n", *c->max_tokens); return 0; }
     if (!strcmp(cmd, "/system")) { free(*c->system_own); *c->system_own = NULL; if (!arg[0] || !strcmp(arg, "default")) *c->system = k_default_system; else if (!strcmp(arg, "none")) *c->system = NULL; else { *c->system_own = strdup(arg); *c->system = *c->system_own; } *c->reset = 1; fprintf(stderr, "  system prompt %s; applies from your next message, which starts a new conversation\n", !*c->system ? "removed" : *c->system == k_default_system ? "set to the default" : "set"); return 0; }
+    if (!strcmp(cmd, "/permissions")) { const int p = perm_parse(arg); if (!p) { fprintf(stderr, "  /permissions ask|dangerous|yolo   (now: %s)\n", perm_name(*c->perm)); return 0; } *c->perm = p; fprintf(stderr, "  tool permissions: %s%s\n", perm_name(p), p == PERM_YOLO ? " -- every tool call runs without asking" : ""); return 0; }
     if (!strcmp(cmd, "/reset")) { *c->reset = 1; fprintf(stderr, "  the conversation is cleared at your next message\n"); return 0; }
     if (!strcmp(cmd, "/vision")) { static char mb[512]; if (!strcmp(arg, "off") || !arg[0]) { *c->mmproj = NULL; fprintf(stderr, "  vision off (no image encoder is loaded)\n"); } else { FILE *f = fopen(arg, "rb"); if (!f) { fprintf(stderr, "  cannot open %s\n", arg); return 0; } fclose(f); snprintf(mb, sizeof mb, "%s", arg); *c->mmproj = mb; fprintf(stderr, "  vision on: %s\n", mb); } return 0; }
     if (!strcmp(cmd, "/image")) {
@@ -331,8 +346,8 @@ static int next_user_line(chat_cs *c, lmq_model *m, uint32_t window, size_t used
     for (;;) {
         size_t l;
         if (T.on) {
-            snprintf(T.status, sizeof T.status, " thinking %s  effort %s  temp %.2f  max %d  vision %s   /help  Ctrl-C stops a reply  Ctrl-D quits",
-                     *c->think == 0 ? "off" : "on", *c->effort ? *c->effort : "default", c->sm->temp, *c->max_tokens, *c->mmproj ? "on" : "off");
+            snprintf(T.status, sizeof T.status, " thinking %s  effort %s  temp %.2f  max %d  vision %s  tools: %s   /help  Ctrl-C stops a reply  Ctrl-D quits",
+                     *c->think == 0 ? "off" : "on", *c->effort ? *c->effort : "default", c->sm->temp, *c->max_tokens, *c->mmproj ? "on" : "off", *c->perm == PERM_YOLO ? "YOLO" : *c->perm == PERM_DANGEROUS ? "ask if dangerous" : "always ask");
             int r = tui_read_line(line, cap);
             if (r == 0) return 0;
             if (r == 2) continue;
@@ -502,7 +517,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "chat")) { usage(); return 2; }
 
-    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, yes_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
+    const char *system = k_default_system, *prompt = NULL, *effort = "low", *tools_config = NULL; int max_tokens = 32768, no_tools_flag = 0, tools_flag = 0; int snap_on = 1, no_tui = 0, perm = PERM_ASK, no_search = 0; const char *workspace = NULL, *searxng = NULL; const char *snap_dir = NULL; int no_think = 0, no_batch = 0, use_tools = 0, max_rounds = 6, interactive = 0; const char *mmproj = NULL, *img_files[8], *video_file = NULL; int n_img_files = 0, image_tokens = 256, video_frames = 8, video_tokens = 512; sampler sm = { 0, 40, 0.95f };
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--system") && i + 1 < argc) { system = argv[++i]; if (!strcmp(system, "none")) system = NULL; }
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
@@ -520,8 +535,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) snap_dir = argv[++i];
         else if (!strcmp(argv[i], "--tools")) { use_tools = 1; tools_flag = 1; }
         else if (!strcmp(argv[i], "--no-tools")) no_tools_flag = 1;
+        else if (!strcmp(argv[i], "--workspace") && i + 1 < argc) workspace = argv[++i];
+        else if (!strcmp(argv[i], "--searxng") && i + 1 < argc) searxng = argv[++i];
+        else if (!strcmp(argv[i], "--no-search")) no_search = 1;
         else if (!strcmp(argv[i], "--tools-config") && i + 1 < argc) { tools_config = argv[++i]; use_tools = 1; tools_flag = 1; }
-        else if (!strcmp(argv[i], "--yes-tools")) yes_tools = 1;
+        else if (!strcmp(argv[i], "--yes-tools")) perm = PERM_YOLO;          /* same as --permissions yolo */
+        else if (!strcmp(argv[i], "--permissions") && i + 1 < argc) { perm = perm_parse(argv[++i]); if (!perm) { fprintf(stderr, "--permissions ask|dangerous|yolo\n"); return 2; } }
         else if (!strcmp(argv[i], "--max-rounds") && i + 1 < argc) max_rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) { if (n_img_files >= 8) { fprintf(stderr, "at most 8 images\n"); return 2; } img_files[n_img_files++] = argv[++i]; }
@@ -538,14 +557,14 @@ int main(int argc, char **argv) {
     int think = no_think ? 0 : -1, reset_flag = 0; char *system_own = NULL;
     if (interactive && !tools_flag && !no_tools_flag) use_tools = 1;      /* chat default: the built-in tools on (each call asks first) */
     if (mt.set) {                                   /* what the setup menu chose */
-        if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
+        if (mt.set & 128) perm = mt.perm; if (mt.set & 64) use_tools = mt.tools; if (no_tools_flag) use_tools = 0; think = mt.think ? -1 : 0; effort = strcmp(mt.effort, "default") ? mt.effort : NULL; sm.temp = mt.temp; max_tokens = mt.max_tokens; mmproj = mt.mmproj[0] ? mt.mmproj : NULL; system = !mt.system[0] ? k_default_system : strcmp(mt.system, "none") ? mt.system : NULL;
     }
     if (interactive && !no_tui && isatty(0) && isatty(1) && isatty(2)) tui_start(strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m));
     else if (mt.set && isatty(2) && isatty(0)) {      /* plain screen: the setup menu and the loading feed give way to a header */
         fprintf(stderr, "\033[2J\033[H");
         fprintf(stderr, "  lmq chat   Qwen4 35B-A3B (%s)   context %u   %s\n  /help lists the commands, /quit leaves\n  ------------------------------------------------------------\n", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir, lmq_model_window(m), lmq_attn_kv_q8() ? "KV 8-bit" : "KV 16-bit");
     }
-    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state };
+    chat_cs cs = { &sm, &effort, &think, &max_tokens, &system, &system_own, &reset_flag, &mmproj, {{0}}, 0, &rng_state, &perm };
     if (interactive && !prompt) {            /* the first message comes from the terminal (slash commands work before it) */
         if (!next_user_line(&cs, m, lmq_model_window(m), 0, first_line, sizeof first_line)) return 0;
         prompt = first_line; reset_flag = 0;
@@ -556,7 +575,13 @@ int main(int argc, char **argv) {
     if (use_tools) {
         char terr[300], *warn = NULL;
         if (tools_config) ts = lmq_toolset_from_config_file(tools_config, &warn, terr, sizeof terr);
-        else { lmq_tools_config tc; memset(&tc, 0, sizeof tc); ts = lmq_toolset_new(&tc); if (ts && !lmq_toolset_add_builtins(ts)) { lmq_toolset_free(ts); ts = NULL; snprintf(terr, sizeof terr, "cannot set up the built-in tools"); } }
+        else {          /* chat default: file tools in the workspace (the current directory unless --workspace), a shell, web search through SearXNG when one answers */
+            static char cwd[PATH_MAX]; static const char *roots[1]; if (!workspace) workspace = getcwd(cwd, sizeof cwd); roots[0] = workspace;
+            lmq_tools_config tc; memset(&tc, 0, sizeof tc); tc.allowed_roots = roots; tc.n_roots = workspace ? 1 : 0; tc.allow_shell = true;
+            if (!searxng && !no_search) { lmq_http_response hr; char he[128]; static const char *hh[] = { "Accept: application/json", NULL };
+                if (lmq_http_request("GET", "http://localhost:8888/search?q=ping&format=json", hh, NULL, 0, 2, 65536, true, &hr, he, sizeof he)) { if (hr.status == 200) searxng = "http://localhost:8888"; lmq_http_free(&hr); } }
+            tc.searxng_url = no_search ? NULL : searxng;
+            ts = lmq_toolset_new(&tc); if (ts && !lmq_toolset_add_builtins(ts)) { lmq_toolset_free(ts); ts = NULL; snprintf(terr, sizeof terr, "cannot set up the built-in tools"); } }
         if (!ts) { fprintf(stderr, "tools: %s\n", terr); return 1; }
         if (warn) { fprintf(stderr, "tools: warning: %s", warn); free(warn); }
         schemas = lmq_toolset_schemas(ts, &ns);
@@ -621,7 +646,7 @@ int main(int argc, char **argv) {
     lmq_chat_opts opts = lmq_chat_default_opts();
     opts.reasoning_effort = effort; opts.enable_thinking = think;
     opts.tools = (const char *const *)schemas; opts.n_tools = ns;
-    lmq_agent agent = { ts, yes_tools ? NULL : approve_tool, NULL, show_tool, NULL, schemas, ns, 0 };
+    lmq_agent agent = { ts, approve_tool, &perm, show_tool, NULL, schemas, ns, 0 };
     const lmq_tokenizer *tok = lmq_model_tokenizer(m);
     const uint32_t window = lmq_model_window(m), full = lmq_model_layers(m), V = lmq_model_vocab(m);
     int32_t *ids = malloc(window * sizeof *ids), *fed = malloc(window * sizeof *fed); size_t nfed = 0;

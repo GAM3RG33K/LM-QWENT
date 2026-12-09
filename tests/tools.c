@@ -28,12 +28,12 @@ int main(int argc, char **argv) {
     char dlink[400]; snprintf(dlink, sizeof dlink, "%s/dirlink", root); symlink(outside, dlink);
 
     const char *roots[] = { root };
-    lmq_tools_config cfg = { roots, 1, NULL, true, 4096, 5 };
+    lmq_tools_config cfg = { roots, 1, NULL, true, 4096, 5, true };
     lmq_toolset *t = lmq_toolset_new(&cfg); CHECK(lmq_toolset_add_builtins(t), "builtins");
     bool e; char *r;
 
     /* registry */
-    CHECK(lmq_toolset_count(t) == 5 || lmq_toolset_count(t) == 4, "tool count %zu", lmq_toolset_count(t));
+    CHECK(lmq_toolset_count(t) == 10, "tool count %zu", lmq_toolset_count(t));   /* calculator, time, read, list, glob, grep, write, edit, shell, fetch */
     CHECK(!lmq_toolset_add(t, "calculator", "dup", "{}", NULL, NULL, NULL), "duplicate or null function accepted");
     CHECK(!lmq_toolset_add(t, "bad name!", "x", "{}", (lmq_tool_fn)1, NULL, NULL), "invalid name accepted");
     { size_t n; char **s = lmq_toolset_schemas(t, &n); CHECK(n == lmq_toolset_count(t) && strstr(s[0], "\"type\": \"function\"") && strstr(s[0], "\"name\": \"calculator\""), "schema form: %s", s[0]); lmq_toolset_free_schemas(s, n); }
@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     r = call(t, "current_time", "{\"timezone\": \"local\"}", &e); CHECK(!e && strlen(r) == 24, "local time %s", r); free(r);
 
     /* files */
-    r = call(t, "read_file", "{\"path\": \"notes.txt\"}", &e); CHECK(!e && !strcmp(r, "hello notes\ncaf\xc3\xa9\n"), "read relative: %s", r); free(r);
+    r = call(t, "read_file", "{\"path\": \"notes.txt\"}", &e); CHECK(!e && !strcmp(r, "     1\thello notes\n     2\tcaf\xc3\xa9\n"), "read relative: %s", r); free(r);
     snprintf(path, sizeof path, "{\"path\": \"%s/notes.txt\"}", root); r = call(t, "read_file", path, &e); CHECK(!e && strstr(r, "hello"), "read absolute"); free(r);
     r = call(t, "read_file", "{\"path\": \"../outside/secret.txt\"}", &e); CHECK(e && strstr(r, "outside the allowed"), "dotdot: %s", r); free(r);
     snprintf(path, sizeof path, "{\"path\": \"%s/secret.txt\"}", outside); r = call(t, "read_file", path, &e); CHECK(e && strstr(r, "outside the allowed"), "absolute outside: %s", r); free(r);
@@ -69,8 +69,26 @@ int main(int argc, char **argv) {
     r = call(t, "read_file", "{\"path\": \"bin.dat\"}", &e); CHECK(e && strstr(r, "binary"), "binary: %s", r); free(r);
     r = call(t, "read_file", "{\"path\": \"sub\"}", &e); CHECK(e && strstr(r, "not a regular file"), "directory read: %s", r); free(r);
     r = call(t, "read_file", "{\"path\": \"missing.txt\"}", &e); CHECK(e && strstr(r, "no such file"), "missing: %s", r); free(r);
-    r = call(t, "read_file", "{\"path\": \"big.txt\", \"max_bytes\": 100}", &e); CHECK(!e && strstr(r, "[truncated: first 100 of 165000 bytes]"), "max_bytes truncation: %.80s", r); free(r);
-    r = call(t, "read_file", "{\"path\": \"big.txt\", \"max_bytes\": 200000}", &e); CHECK(!e && strstr(r, "[truncated: %zu of") == NULL && strstr(r, "truncated") != NULL && strlen(r) <= 4096 + 80, "result cap applied: len %zu", strlen(r)); free(r);
+    r = call(t, "read_file", "{\"path\": \"big.txt\", \"offset\": 4999, \"limit\": 5}", &e); CHECK(!e && strstr(r, "  4999\t") && strstr(r, "  5000\t") && !strstr(r, "[showing"), "offset read: %.120s", r); free(r);
+    r = call(t, "read_file", "{\"path\": \"big.txt\", \"limit\": 3}", &e); CHECK(!e && strstr(r, "[showing lines 1-3 of 5000"), "limit note: %.200s", r); free(r);
+    r = call(t, "read_file", "{\"path\": \"big.txt\"}", &e); CHECK(!e && strstr(r, "truncated") != NULL && strlen(r) <= 4096 + 80, "result cap applied: len %zu", strlen(r)); free(r);
+    /* write, edit, glob, grep, shell */
+    r = call(t, "write_file", "{\"path\": \"new/dir/a.c\", \"content\": \"int x = 1;\\nint y = 1;\\n\"}", &e); CHECK(!e && strstr(r, "created"), "write new: %s", r); free(r);
+    r = call(t, "write_file", "{\"path\": \"../outside/evil.txt\", \"content\": \"x\"}", &e); CHECK(e && strstr(r, "outside"), "write outside: %s", r); free(r);
+    r = call(t, "write_file", "{\"path\": \"dirlink/evil.txt\", \"content\": \"x\"}", &e); CHECK(e && strstr(r, "outside"), "write through symlink: %s", r); free(r);
+    r = call(t, "edit_file", "{\"path\": \"new/dir/a.c\", \"old_string\": \" = 1;\", \"new_string\": \" = 2;\"}", &e); CHECK(e && strstr(r, "occurs 2 times"), "edit ambiguous: %s", r); free(r);
+    r = call(t, "edit_file", "{\"path\": \"new/dir/a.c\", \"old_string\": \"int y = 1;\", \"new_string\": \"int y = 3;\"}", &e); CHECK(!e && strstr(r, "replaced 1 occurrence"), "edit unique: %s", r); free(r);
+    r = call(t, "edit_file", "{\"path\": \"new/dir/a.c\", \"old_string\": \"nope\", \"new_string\": \"x\"}", &e); CHECK(e && strstr(r, "not found"), "edit missing: %s", r); free(r);
+    r = call(t, "edit_file", "{\"path\": \"new/dir/a.c\", \"old_string\": \" = \", \"new_string\": \"=\", \"replace_all\": true}", &e); CHECK(!e && strstr(r, "replaced 2 occurrences"), "edit all: %s", r); free(r);
+    r = call(t, "read_file", "{\"path\": \"new/dir/a.c\"}", &e); CHECK(!e && strstr(r, "int x=1;") && strstr(r, "int y=3;"), "edited content: %s", r); free(r);
+    r = call(t, "glob", "{\"pattern\": \"*.c\"}", &e); CHECK(!e && strstr(r, "new/dir/a.c"), "glob: %s", r); free(r);
+    r = call(t, "glob", "{\"pattern\": \"**/*.txt\"}", &e); CHECK(!e && strstr(r, "notes.txt") && strstr(r, "big.txt") && !strstr(r, "secret"), "glob path: %s", r); free(r);
+    r = call(t, "grep", "{\"pattern\": \"y=3\"}", &e); CHECK(!e && strstr(r, "new/dir/a.c:2: int y=3;"), "grep: %s", r); free(r);
+    r = call(t, "grep", "{\"pattern\": \"HELLO\", \"ignore_case\": true, \"include\": \"*.txt\"}", &e); CHECK(!e && strstr(r, "notes.txt:1:"), "grep icase: %s", r); free(r);
+    r = call(t, "grep", "{\"pattern\": \"top secret\"}", &e); CHECK(!e && !strcmp(r, "No matches."), "grep stays inside: %s", r); free(r);
+    r = call(t, "grep", "{\"pattern\": \"(\"}", &e); CHECK(e && strstr(r, "regular expression"), "grep bad regex: %s", r); free(r);
+    r = call(t, "run_command", "{\"command\": \"pwd; echo out; echo err 1>&2; exit 3\"}", &e); CHECK(!e && strstr(r, "exit code 3") && strstr(r, "/root") && strstr(r, "out") && strstr(r, "err"), "shell: %s", r); free(r);
+    r = call(t, "run_command", "{\"command\": \"sleep 5\", \"timeout_seconds\": 1}", &e); CHECK(!e && strstr(r, "stopped after 1 s"), "shell timeout: %s", r); free(r);
     r = call(t, "list_dir", "{}", &e); CHECK(!e && strstr(r, "notes.txt\n") && strstr(r, "sub/\n") && strstr(r, "big.txt"), "list: %s", r); free(r);
     r = call(t, "list_dir", "{\"path\": \"..\"}", &e); CHECK(e && strstr(r, "outside the allowed"), "list parent: %s", r); free(r);
     r = call(t, "list_dir", "{\"path\": \"sub\"}", &e); CHECK(!e && !strcmp(r, "(empty)"), "empty dir: %s", r); free(r);
@@ -80,7 +98,7 @@ int main(int argc, char **argv) {
         char cmd[400]; snprintf(cmd, sizeof cmd, "echo $$; exec python3 %s", argv[1]); FILE *srv = popen(cmd, "r"); char line[100]; int port = 0, spid = 0;
         if (!srv || !fgets(line, sizeof line, srv) || sscanf(line, "%d", &spid) != 1 || !fgets(line, sizeof line, srv) || sscanf(line, "PORT %d", &port) != 1) { printf("mock server failed to start\n"); return 2; }
         char su[100]; snprintf(su, sizeof su, "http://127.0.0.1:%d", port);
-        lmq_tools_config nc = { roots, 1, su, true, 8192, 3 };
+        lmq_tools_config nc = { roots, 1, su, true, 8192, 3, false };
         lmq_toolset *n = lmq_toolset_new(&nc); lmq_toolset_add_builtins(n);
         char a[300];
         r = call(n, "web_search", "{\"query\": \"mixture of experts\", \"max_results\": 3}", &e); CHECK(!e && strstr(r, "1. Result 1 for mixture of experts") && strstr(r, "3. Result 3") && !strstr(r, "4. Result 4") && strstr(r, "http://example.test/1") && strstr(r, "..."), "search: %s", r); free(r);
@@ -96,7 +114,7 @@ int main(int argc, char **argv) {
         snprintf(a, sizeof a, "{\"url\": \"%s/redirect-private\"}", su); r = call(n, "fetch_url", a, &e); CHECK(e, "redirect to a private address followed: %s", r); free(r);
         r = call(n, "fetch_url", "{\"url\": \"file:///etc/passwd\"}", &e); CHECK(e && strstr(r, "only http"), "file url: %s", r); free(r);
         r = call(n, "fetch_url", "{\"url\": \"ftp://example.com/x\"}", &e); CHECK(e && strstr(r, "only http"), "ftp url: %s", r); free(r);
-        lmq_tools_config strict = { roots, 1, su, false, 8192, 3 };
+        lmq_tools_config strict = { roots, 1, su, false, 8192, 3, false };
         lmq_toolset *s = lmq_toolset_new(&strict); lmq_toolset_add_builtins(s);
         snprintf(a, sizeof a, "{\"url\": \"%s/text\"}", su); r = call(s, "fetch_url", a, &e); CHECK(e && strstr(r, "private"), "loopback allowed by default: %s", r); free(r);
         r = call(s, "fetch_url", "{\"url\": \"http://169.254.169.254/latest/meta-data\"}", &e); CHECK(e && strstr(r, "private"), "metadata address allowed: %s", r); free(r);

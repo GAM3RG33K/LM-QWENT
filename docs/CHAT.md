@@ -51,3 +51,14 @@ Keys: Enter sends (an empty line is ignored), Ctrl-C clears the line while typin
 ## Leaving the chat
 
 Only the user ends a chat: `/quit`, or Ctrl-D on an empty input line. An empty Enter is ignored, `/exit` is not a command, Ctrl-C clears the line or stops a reply, and a failed turn (a message that does not fit the window, a read or render error) is reported and the chat continues; the next message re-reads the conversation, `/reset` starts a new one. When input is piped from a file instead of a terminal, the end of that file also ends the chat (there is no user to wait for). Cmd-D cannot be used: macOS terminals keep Command shortcuts for themselves (Cmd-D splits the window in Terminal and iTerm2) and never pass them to the program.
+
+## Tools and permissions (2026-12-09)
+
+Default chat tools (11): calculator, current_time; read_file (numbered lines, offset/limit), list_dir, glob, grep (POSIX regex, skips hidden/build/dependency directories) - all limited to the workspace (the current directory, or `--workspace DIR`, symlinks resolved); write_file, edit_file (exact, unique match unless replace_all), run_command (zsh in the workspace, timeout, output head and tail); web_search through SearXNG (`--searxng URL`; `http://localhost:8888` is used automatically when it answers, `--no-search` turns it off); fetch_url (HTML to text with the page title, a note for pages that need JavaScript).
+
+Permission levels (`--permissions ask|dangerous|yolo`, menu item 11, `/permissions` in chat, shown in the status bar):
+- ask (default): every tool call asks first.
+- dangerous: read-only tools inside the workspace (calculator, current_time, read_file, list_dir, glob, grep) run without asking; writing files, running commands, the network and configured/MCP tools ask.
+- yolo: nothing asks (`--yes-tools` is the same). run_command can then do anything your user account can.
+
+Checked 2026-12-09: `make test` (tool tests cover reads with offsets, writes and edits inside the workspace, refusals through `..` and symlinks, glob, grep, the shell with exit codes and timeouts); in chat the model found `lmq_session_save` with grep, read the lines around it, and answered a web question from SearXNG results.

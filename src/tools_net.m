@@ -79,6 +79,12 @@ static int tool_fetch_url(void *ctx, const lmq_json *args, char **res, char *err
     bool html = strstr(r.content_type, "html") != NULL, text = html || strstr(r.content_type, "text/") || strstr(r.content_type, "json") || strstr(r.content_type, "xml") || !r.content_type[0];
     if (!text) { snprintf(err, en, "content type %s is not text", r.content_type); lmq_http_free(&r); return 1; }
     char *out = html ? html_to_text(r.body, r.body_len) : strndup(r.body, r.body_len);
+    if (html && out) {        /* the page title (inside <head>, which the text drops) and a note for pages that need JavaScript */
+        char title[300] = ""; const char *a = strcasestr(r.body, "<title"); if (a) { a = strchr(a, '>'); const char *b = a ? strcasestr(a, "</title>") : NULL; if (a && b && b - a - 1 < 299) { snprintf(title, sizeof title, "%.*s", (int)(b - a - 1), a + 1); } }
+        size_t vis = 0; for (const char *c = out; *c; c++) if (!isspace((unsigned char)*c)) vis++;
+        size_t need = strlen(out) + strlen(title) + 200; char *x = malloc(need);
+        if (x) { snprintf(x, need, "%s%s%s%s", title[0] ? "Title: " : "", title, title[0] ? "\n\n" : "", vis < 8 ? "[the page has almost no text without JavaScript; try another source or a search]" : out); free(out); out = x; }
+    }
     if (r.truncated && out) { size_t k = strlen(out); char *x = realloc(out, k + 48); if (x) { out = x; strcpy(out + k, "\n[page cut at 512 KiB]"); } }
     lmq_http_free(&r); if (!out) { snprintf(err, en, "out of memory"); return 1; }
     *res = out; return 0;

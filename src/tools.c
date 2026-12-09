@@ -1,6 +1,7 @@
 #include "tools.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <dirent.h>
 #include <limits.h>
 #include <math.h>
@@ -10,6 +11,12 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <regex.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #include "tools_internal.h"
 
@@ -224,21 +231,6 @@ static bool resolve(lmq_toolset *t, const char *path, char out[PATH_MAX], char *
     return true;
 }
 
-static int tool_read_file(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
-    lmq_toolset *t = ctx; size_t l; char real[PATH_MAX];
-    if (!resolve(t, lmq_json_string(lmq_json_get(args, "path"), &l), real, err, en)) return 1;
-    struct stat st; if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) { snprintf(err, en, "not a regular file"); return 1; }
-    const lmq_json *mb = lmq_json_get(args, "max_bytes"); size_t cap = mb ? (size_t)lmq_json_number(mb) : 32768;
-    if (cap < 1) cap = 1; if (cap > 262144) cap = 262144;
-    FILE *f = fopen(real, "rb"); if (!f) { snprintf(err, en, "cannot open file"); return 1; }
-    char *buf = malloc(cap + 1); size_t n = buf ? fread(buf, 1, cap, f) : 0; fclose(f);
-    if (!buf) { snprintf(err, en, "out of memory"); return 1; }
-    for (size_t i = 0; i < n; i++) if (buf[i] == 0) { free(buf); snprintf(err, en, "file looks binary"); return 1; }
-    buf[n] = 0; if ((off_t)n < st.st_size) { size_t k = n; while (k > 0 && ((unsigned char)buf[k] & 0xc0) == 0x80) k--; buf[k] = 0; }
-    if ((off_t)n < st.st_size) { char *o = malloc(strlen(buf) + 80); snprintf(o, strlen(buf) + 80, "%s\n[truncated: first %zu of %lld bytes]", buf, n, (long long)st.st_size); free(buf); buf = o; }
-    *res = buf; return 0;
-}
-
 static int tool_list_dir(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
     lmq_toolset *t = ctx; size_t l; char real[PATH_MAX]; const lmq_json *p = lmq_json_get(args, "path");
     if (!resolve(t, p ? lmq_json_string(p, &l) : ".", real, err, en)) return 1;
@@ -254,6 +246,201 @@ static int tool_list_dir(void *ctx, const lmq_json *args, char **res, char *err,
     *res = out; return 0;
 }
 
+
+/* a path that may not exist yet: its directory must resolve inside the roots (missing directories are created inside the root) */
+static bool resolve_new(lmq_toolset *t, const char *path, char out[PATH_MAX], char *err, size_t en) {
+    char joined[PATH_MAX];
+    if (path[0] == '/') snprintf(joined, sizeof joined, "%s", path); else snprintf(joined, sizeof joined, "%s/%s", t->roots[0], path);
+    if (realpath(joined, out)) { if (!within_roots(t, out)) { snprintf(err, en, "path is outside the allowed directories"); return false; } return true; }
+    char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s", joined); char *sl = strrchr(dir, '/'); if (!sl || !sl[1]) { snprintf(err, en, "bad path"); return false; }
+    *sl = 0; const char *base = sl + 1;
+    if (!strcmp(base, "..") || !strcmp(base, ".")) { snprintf(err, en, "bad file name"); return false; }
+    /* walk up to the deepest existing ancestor, check it, then create the missing directories */
+    char anc[PATH_MAX]; snprintf(anc, sizeof anc, "%s", dir[0] ? dir : "/");
+    char real[PATH_MAX];
+    while (!realpath(anc, real)) { char *p = strrchr(anc, '/'); if (!p || p == anc) { snprintf(anc, sizeof anc, "/"); if (!realpath(anc, real)) { snprintf(err, en, "bad path"); return false; } break; } *p = 0; }
+    if (!within_roots(t, real)) { snprintf(err, en, "path is outside the allowed directories"); return false; }
+    if (strstr(dir + strlen(anc), "/..")) { snprintf(err, en, "path may not contain .."); return false; }
+    for (char *p = dir + strlen(anc) + 1; p && *p; ) { char *q = strchr(p, '/'); if (q) *q = 0; if (mkdir(dir, 0755) != 0 && errno != EEXIST) { snprintf(err, en, "cannot create directory %s", dir); return false; } if (q) { *q = '/'; p = q + 1; } else break; }
+    if (!realpath(dir, real) || !within_roots(t, real)) { snprintf(err, en, "path is outside the allowed directories"); return false; }
+    snprintf(out, PATH_MAX, "%s/%s", real, base);
+    return true;
+}
+
+static char *slurp(const char *path, size_t *len, char *err, size_t en) {
+    FILE *f = fopen(path, "rb"); if (!f) { snprintf(err, en, "cannot open file"); return NULL; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n < 0 || n > (64l << 20)) { fclose(f); snprintf(err, en, "file too large"); return NULL; }
+    char *b = malloc((size_t)n + 1); if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); snprintf(err, en, "cannot read file"); return NULL; }
+    fclose(f); b[n] = 0; *len = (size_t)n; return b;
+}
+
+/* growing output buffer */
+typedef struct { char *s; size_t n, cap; bool full; size_t limit; } obuf;
+static void ob_add(obuf *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void ob_add(obuf *o, const char *fmt, ...) {
+    if (o->full) return;
+    va_list ap; va_start(ap, fmt); char tmp[4096]; int k = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap); if (k < 0) return; if ((size_t)k >= sizeof tmp) k = sizeof tmp - 1;
+    if (o->n + (size_t)k + 1 > o->limit) { o->full = true; return; }
+    if (o->n + (size_t)k + 1 > o->cap) { size_t c = o->cap ? o->cap * 2 : 4096; while (c < o->n + (size_t)k + 1) c *= 2; char *x = realloc(o->s, c); if (!x) { o->full = true; return; } o->s = x; o->cap = c; }
+    memcpy(o->s + o->n, tmp, (size_t)k); o->n += (size_t)k; o->s[o->n] = 0;
+}
+
+static int tool_read_lines(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l; char real[PATH_MAX];
+    if (!resolve(t, lmq_json_string(lmq_json_get(args, "path"), &l), real, err, en)) return 1;
+    struct stat st; if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) { snprintf(err, en, "not a regular file (use list_dir for directories)"); return 1; }
+    size_t n; char *b = slurp(real, &n, err, en); if (!b) return 1;
+    for (size_t i = 0; i < n && i < 8192; i++) if (b[i] == 0) { free(b); snprintf(err, en, "file looks binary"); return 1; }
+    const lmq_json *oj = lmq_json_get(args, "offset"), *lj = lmq_json_get(args, "limit");
+    long off = oj ? (long)lmq_json_number(oj) : 1, lim = lj ? (long)lmq_json_number(lj) : 2000; if (off < 1) off = 1; if (lim < 1) lim = 1; if (lim > 5000) lim = 5000;
+    obuf o = { NULL, 0, 0, false, 60000 }; long line = 1, shown = 0; const char *p = b, *end = b + n;
+    while (p < end && shown < lim) {
+        const char *q = memchr(p, '\n', (size_t)(end - p)); size_t ll = q ? (size_t)(q - p) : (size_t)(end - p);
+        if (line >= off) { ob_add(&o, "%6ld\t%.*s%s\n", line, (int)(ll > 2000 ? 2000 : ll), p, ll > 2000 ? " [line cut]" : ""); shown++; if (o.full) break; }
+        line++; p = q ? q + 1 : end;
+    }
+    long total = line - 1; while (p < end) { const char *q = memchr(p, '\n', (size_t)(end - p)); total++; p = q ? q + 1 : end; }
+    free(b);
+    if (!o.s) { *res = strdup(off > 1 ? "(no lines at that offset)" : "(empty file)"); return 0; }
+    if (off + shown - 1 < total) { size_t k = strlen(o.s); char *x = realloc(o.s, k + 120); if (x) { o.s = x; snprintf(o.s + k, 120, "[showing lines %ld-%ld of %ld; use offset to read more]", off, off + shown - 1, total); } }
+    *res = o.s; return 0;
+}
+
+static int tool_write_file(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l, cl; char real[PATH_MAX];
+    if (!resolve_new(t, lmq_json_string(lmq_json_get(args, "path"), &l), real, err, en)) return 1;
+    const char *c = lmq_json_string(lmq_json_get(args, "content"), &cl);
+    struct stat st; bool existed = stat(real, &st) == 0;
+    if (existed && !S_ISREG(st.st_mode)) { snprintf(err, en, "not a regular file"); return 1; }
+    char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof tmp, "%s.lmqtmp", real);
+    FILE *f = fopen(tmp, "wb"); if (!f) { snprintf(err, en, "cannot write %s", real); return 1; }
+    bool ok = fwrite(c, 1, cl, f) == cl; ok = (fclose(f) == 0) && ok;
+    if (!ok || rename(tmp, real) != 0) { remove(tmp); snprintf(err, en, "cannot write %s", real); return 1; }
+    char b[PATH_MAX + 80]; snprintf(b, sizeof b, "%s %s (%zu bytes)", existed ? "overwrote" : "created", real, cl); *res = strdup(b); return 0;
+}
+
+static int tool_edit_file(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l, ol, nl; char real[PATH_MAX];
+    if (!resolve(t, lmq_json_string(lmq_json_get(args, "path"), &l), real, err, en)) return 1;
+    const char *old = lmq_json_string(lmq_json_get(args, "old_string"), &ol), *neu = lmq_json_string(lmq_json_get(args, "new_string"), &nl);
+    const lmq_json *ra = lmq_json_get(args, "replace_all"); const bool all = ra && lmq_json_get_type(ra) == LMQ_JSON_BOOL && lmq_json_bool(ra);
+    if (!ol) { snprintf(err, en, "old_string is empty (use write_file to create a file)"); return 1; }
+    if (ol == nl && !memcmp(old, neu, ol)) { snprintf(err, en, "old_string and new_string are the same"); return 1; }
+    size_t n; char *b = slurp(real, &n, err, en); if (!b) return 1;
+    size_t count = 0; for (const char *p = b; (p = strstr(p, old)); p += ol) count++;
+    if (!count) { free(b); snprintf(err, en, "old_string was not found (it must match exactly, including spaces and indentation; read the file first)"); return 1; }
+    if (count > 1 && !all) { free(b); snprintf(err, en, "old_string occurs %zu times; add surrounding lines to make it unique or set replace_all", count); return 1; }
+    size_t outn = n + (nl > ol ? (nl - ol) * count : 0); char *o = malloc(outn + 1); if (!o) { free(b); snprintf(err, en, "out of memory"); return 1; }
+    size_t k = 0; const char *p = b, *q; size_t done = 0;
+    while ((q = strstr(p, old)) && (all || done < 1)) { memcpy(o + k, p, (size_t)(q - p)); k += (size_t)(q - p); memcpy(o + k, neu, nl); k += nl; p = q + ol; done++; }
+    size_t rest = strlen(p); memcpy(o + k, p, rest); k += rest; o[k] = 0;
+    long line = 1; for (const char *z = b; z < b + (strstr(b, old) - b); z++) if (*z == '\n') line++;
+    free(b);
+    char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof tmp, "%s.lmqtmp", real);
+    FILE *f = fopen(tmp, "wb"); bool ok = f && fwrite(o, 1, k, f) == k; if (f) ok = (fclose(f) == 0) && ok; free(o);
+    if (!ok || rename(tmp, real) != 0) { remove(tmp); snprintf(err, en, "cannot write %s", real); return 1; }
+    char m[PATH_MAX + 120]; snprintf(m, sizeof m, "edited %s: replaced %zu occurrence%s (first at line %ld)", real, done, done == 1 ? "" : "s", line); *res = strdup(m); return 0;
+}
+
+static bool skip_dir(const char *name) { return name[0] == '.' || !strcmp(name, "node_modules") || !strcmp(name, "build") || !strcmp(name, "dist") || !strcmp(name, "target") || !strcmp(name, "__pycache__") || !strcmp(name, "venv"); }
+
+typedef struct { regex_t re; const char *include; obuf *o; int matches, files; const char *root; size_t rootlen; int mode; const char *pattern; } walk_ctx;   /* mode 0 grep, 1 glob */
+
+static void walk(walk_ctx *w, const char *dir, int depth) {
+    if (depth > 24 || w->o->full) return;
+    DIR *d = opendir(dir); if (!d) return; struct dirent *e;
+    while ((e = readdir(d)) && !w->o->full) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st; if (lstat(p, &st) != 0) continue;
+        const char *rel = p + w->rootlen + (p[w->rootlen] == '/' ? 1 : 0);
+        if (S_ISDIR(st.st_mode)) { if (!skip_dir(e->d_name)) walk(w, p, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (w->mode == 1) {
+            const bool hit = strchr(w->pattern, '/') ? fnmatch(w->pattern, rel, 0) == 0 || (!strncmp(w->pattern, "**/", 3) && fnmatch(w->pattern + 3, rel, 0) == 0) : fnmatch(w->pattern, e->d_name, 0) == 0;
+            if (hit) { if (w->matches >= 500) { w->o->full = true; break; } ob_add(w->o, "%s\n", rel); w->matches++; }
+            continue;
+        }
+        if (w->include && fnmatch(w->include, e->d_name, 0) != 0) continue;
+        if (st.st_size > (8 << 20)) continue;
+        size_t n; char er[64]; char *b = slurp(p, &n, er, sizeof er); if (!b) continue;
+        bool bin = false; for (size_t i = 0; i < n && i < 4096; i++) if (!b[i]) { bin = true; break; }
+        if (!bin) {
+            long line = 1; char *s = b; int infile = 0;
+            while (*s && !w->o->full) {
+                char *q = strchr(s, '\n'); if (q) *q = 0;
+                if (regexec(&w->re, s, 0, NULL, 0) == 0) { ob_add(w->o, "%s:%ld: %.300s\n", rel, line, s); w->matches++; infile++; if (w->matches >= 300) { w->o->full = true; } }
+                line++; if (!q) break; s = q + 1;
+            }
+            if (infile) w->files++;
+        }
+        free(b);
+    }
+    closedir(d);
+}
+
+static int tool_grep(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l; char real[PATH_MAX]; const lmq_json *pj = lmq_json_get(args, "path"), *ij = lmq_json_get(args, "include"), *cj = lmq_json_get(args, "ignore_case");
+    if (!resolve(t, pj ? lmq_json_string(pj, &l) : ".", real, err, en)) return 1;
+    walk_ctx w; memset(&w, 0, sizeof w);
+    const char *pat = lmq_json_string(lmq_json_get(args, "pattern"), &l);
+    int rc = regcomp(&w.re, pat, REG_EXTENDED | REG_NOSUB | (cj && lmq_json_get_type(cj) == LMQ_JSON_BOOL && lmq_json_bool(cj) ? REG_ICASE : 0));
+    if (rc) { char m[200]; regerror(rc, &w.re, m, sizeof m); snprintf(err, en, "bad regular expression: %s", m); return 1; }
+    obuf o = { NULL, 0, 0, false, 24000 }; w.o = &o; w.include = ij ? lmq_json_string(ij, &l) : NULL; w.root = real; w.rootlen = strlen(real); w.mode = 0;
+    struct stat st; if (stat(real, &st) == 0 && S_ISREG(st.st_mode)) { char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s", real); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; w.rootlen = strlen(dir); w.include = strrchr(real, '/') + 1; walk(&w, dir, 24); }
+    else walk(&w, real, 0);
+    regfree(&w.re);
+    if (!o.s) { *res = strdup("No matches."); return 0; }
+    if (o.full) { size_t k = strlen(o.s); char *x = realloc(o.s, k + 80); if (x) { o.s = x; snprintf(o.s + k, 80, "[stopped after %d matches; narrow the pattern or path]", w.matches); } }
+    *res = o.s; return 0;
+}
+
+static int tool_glob(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l; char real[PATH_MAX]; const lmq_json *pj = lmq_json_get(args, "path");
+    if (!resolve(t, pj ? lmq_json_string(pj, &l) : ".", real, err, en)) return 1;
+    walk_ctx w; memset(&w, 0, sizeof w); obuf o = { NULL, 0, 0, false, 24000 };
+    w.o = &o; w.root = real; w.rootlen = strlen(real); w.mode = 1; w.pattern = lmq_json_string(lmq_json_get(args, "pattern"), &l);
+    walk(&w, real, 0);
+    if (!o.s) { *res = strdup("No files matched."); return 0; }
+    if (o.full) { size_t k = strlen(o.s); char *x = realloc(o.s, k + 60); if (x) { o.s = x; strcpy(o.s + k, "[stopped at 500 files]"); } }
+    *res = o.s; return 0;
+}
+
+/* runs a shell command in the first root with a timeout; output (stdout and stderr together) is kept as head and tail */
+static int tool_run_command(void *ctx, const lmq_json *args, char **res, char *err, size_t en) {
+    lmq_toolset *t = ctx; size_t l; const char *cmd = lmq_json_string(lmq_json_get(args, "command"), &l);
+    const lmq_json *tj = lmq_json_get(args, "timeout_seconds"); int tmo = tj ? (int)lmq_json_number(tj) : 60; if (tmo < 1) tmo = 1; if (tmo > 600) tmo = 600;
+    int pfd[2]; if (pipe(pfd) != 0) { snprintf(err, en, "cannot create a pipe"); return 1; }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); snprintf(err, en, "cannot start the shell"); return 1; }
+    if (pid == 0) {
+        setpgid(0, 0); if (chdir(t->roots[0]) != 0) _exit(126);
+        int nul = open("/dev/null", O_RDONLY); if (nul >= 0) { dup2(nul, 0); close(nul); }
+        dup2(pfd[1], 1); dup2(pfd[1], 2); close(pfd[0]); close(pfd[1]);
+        execl("/bin/zsh", "zsh", "-c", cmd, (char *)NULL); _exit(127);
+    }
+    close(pfd[1]); fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    const size_t HEAD = 8000, TAIL = 8000; char *head = malloc(HEAD + 1), *tail = malloc(TAIL + 1); size_t hn = 0, tn = 0, total = 0;
+    time_t t0 = time(NULL); int status = 0; bool done = false, timed_out = false;
+    while (!done) {
+        char buf[8192]; ssize_t k = read(pfd[0], buf, sizeof buf);
+        if (k > 0) { for (ssize_t i = 0; i < k; i++) { if (hn < HEAD) head[hn++] = buf[i]; else { if (tn == TAIL) { memmove(tail, tail + 1, TAIL - 1); tn--; } tail[tn++] = buf[i]; } } total += (size_t)k; continue; }
+        if (k == 0) { waitpid(pid, &status, 0); done = true; break; }
+        if (errno != EAGAIN) { waitpid(pid, &status, 0); done = true; break; }
+        if (time(NULL) - t0 > tmo) { kill(-pid, SIGKILL); waitpid(pid, &status, 0); timed_out = true; break; }
+        usleep(20000);
+    }
+    close(pfd[0]);
+    obuf o = { NULL, 0, 0, false, HEAD + TAIL + 400 };
+    if (timed_out) ob_add(&o, "[stopped after %d s]\n", tmo); else ob_add(&o, "exit code %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+    head[hn] = 0; tail[tn] = 0;
+    ob_add(&o, "%s", hn ? "" : "(no output)\n");
+    if (o.s) { size_t k = o.n; char *x = realloc(o.s, k + hn + tn + 100); if (x) { o.s = x; memcpy(o.s + k, head, hn); k += hn; if (tn) k += (size_t)sprintf(o.s + k, "\n[... %zu bytes skipped ...]\n", total - hn - tn), memcpy(o.s + k, tail, tn), k += tn; o.s[k] = 0; } }
+    free(head); free(tail);
+    *res = o.s ? o.s : strdup("(no output)"); return 0;
+}
+
 bool lmq_toolset_add_builtins(lmq_toolset *t) {
     bool ok = true;
     ok = ok && lmq_toolset_add(t, "calculator", "Evaluate an arithmetic expression. Supports + - * / % ^, parentheses, pi, e and the functions sqrt, abs, sin, cos, tan, ln, log10, exp, floor, ceil, round, min, max, pow.",
@@ -261,10 +448,20 @@ bool lmq_toolset_add_builtins(lmq_toolset *t) {
     ok = ok && lmq_toolset_add(t, "current_time", "Get the current date and time in ISO 8601 format.",
         "{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\",\"enum\":[\"utc\",\"local\"],\"description\":\"utc (default) or local\"}}}", tool_time, NULL, NULL);
     if (t->cfg.n_roots) {
-        ok = ok && lmq_toolset_add(t, "read_file", "Read a text file from the allowed directories.",
-            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path; relative paths start at the first allowed directory\"},\"max_bytes\":{\"type\":\"integer\",\"description\":\"At most this many bytes (default 32768, maximum 262144)\"}},\"required\":[\"path\"]}", tool_read_file, t, NULL);
-        ok = ok && lmq_toolset_add(t, "list_dir", "List the entries of a directory inside the allowed directories (directories end with /).",
-            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: the first allowed directory)\"}}}", tool_list_dir, t, NULL);
+        ok = ok && lmq_toolset_add(t, "read_file", "Read a text file with line numbers. Use offset and limit for long files. Read a file before editing it.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path (relative to the workspace or absolute)\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to show (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Number of lines (default 2000)\"}},\"required\":[\"path\"]}", tool_read_lines, t, NULL);
+        ok = ok && lmq_toolset_add(t, "list_dir", "List the entries of a directory (directories end with /).",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: the workspace)\"}}}", tool_list_dir, t, NULL);
+        ok = ok && lmq_toolset_add(t, "glob", "Find files by name pattern, e.g. *.c or src/**/*.h. Skips hidden, build and dependency directories.",
+            "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Shell pattern for the file name, or for the path when it contains /\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: the workspace)\"}},\"required\":[\"pattern\"]}", tool_glob, t, NULL);
+        ok = ok && lmq_toolset_add(t, "grep", "Search file contents with a regular expression (POSIX extended). Returns file:line: text for each match.",
+            "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regular expression\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory (default: the workspace)\"},\"include\":{\"type\":\"string\",\"description\":\"Only files whose name matches this pattern, e.g. *.c\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}", tool_grep, t, NULL);
+        ok = ok && lmq_toolset_add(t, "write_file", "Create or overwrite a file with the given content (directories are created). Prefer edit_file for changes to an existing file.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"content\":{\"type\":\"string\",\"description\":\"The complete new file content\"}},\"required\":[\"path\",\"content\"]}", tool_write_file, t, NULL);
+        ok = ok && lmq_toolset_add(t, "edit_file", "Replace an exact piece of text in a file. old_string must match exactly (including indentation) and be unique unless replace_all is true.",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path\"},\"old_string\":{\"type\":\"string\",\"description\":\"Exact text to replace\"},\"new_string\":{\"type\":\"string\",\"description\":\"Replacement text\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace every occurrence (default false)\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}", tool_edit_file, t, NULL);
+        if (t->cfg.allow_shell) ok = ok && lmq_toolset_add(t, "run_command", "Run a shell command (zsh) in the workspace and return its exit code and output (stdout and stderr). Use for builds, tests, git and similar.",
+            "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command line\"},\"timeout_seconds\":{\"type\":\"integer\",\"description\":\"Stop after this many seconds (default 60, at most 600)\"}},\"required\":[\"command\"]}", tool_run_command, t, NULL);
     }
     return ok && lmq_tools_add_net(t);
 }
