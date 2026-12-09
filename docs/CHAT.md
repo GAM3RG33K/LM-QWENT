@@ -6,4 +6,18 @@
 
 Context compression: when the next message plus the reply limit would pass 90% of the window (windows of 4096 tokens or more), the model first writes a summary of the conversation (up to 700 tokens, thinking off). The conversation is then rebuilt as the system prompt, the summary and the last messages, read once into a fresh session, and your message is answered from there. Checked 2026-12-09 with `--context 4096`: a codeword given in the first message was kept in the summary and recalled after the compression.
 
-Not yet in interactive mode: `--tools`, images and video, and in-chat commands to change thinking, effort or sampling (planned, see the notes in the project plan).
+## Setup menu and in-chat commands
+
+In a terminal, `-i` first shows a setup menu (skip it with `--no-menu`): thinking on/off, effort, temperature, max reply tokens, context window, memory budget (GB), vision (path of the projector file), audio (not available: the checkpoint has no audio encoder) and a system prompt. The context window and memory budget are applied when the model loads, so they can only be set here or on the command line.
+
+Commands inside the chat (also usable before the first message):
+
+    /think on|off      /effort xhigh|high|low|off|default (used when thinking is on)
+    /temp T  /top-k K  /top-p P  /seed S  /max N
+    /system TEXT       new system prompt; the next message starts a new conversation
+    /reset             forget the conversation
+    /vision PATH|off   projector file; /image PATH attaches an image to the next message
+    /status  /stats    settings, context use, memory, cache hits and misses
+    /help  /quit
+
+Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when an image is attached and freed right after (it adds up to a few hundred MB of footprint during the encode; a 640x488 image took 4.6 s). Checked 2026-12-09: a news-page image gave "MEN WALK ON MOON" and a follow-up in the same session "July 21, 1969". Images are dropped when the conversation is compressed or reset. Video and tools are not available in interactive mode yet.
