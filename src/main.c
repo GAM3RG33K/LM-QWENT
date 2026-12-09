@@ -159,7 +159,7 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
         fprintf(stderr, "\n  lmq chat setup  (type a number to change it, Enter to start)\n"
                         "   1) thinking          %s\n   2) effort            %s   (xhigh | high | low | off | default)\n   3) temperature       %.2f\n   4) max reply tokens  %d\n"
                         "   5) context window    %u tokens   (more = more memory; 131072 needs a few GB)\n   6) memory budget     %s\n"
-                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) audio             not available (this checkpoint has no audio encoder)\n   9) system prompt     %s\n  10) tools             %s   (built-in tools; each call asks you first)\n  11) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n",
+                        "   7) vision            %s   (the 0.9 GB image encoder is loaded only while an image is read, then freed)\n   8) system prompt     %s\n   9) tools             %s   (built-in tools; each call asks you first)\n  10) KV cache          %s   (8-bit halves the memory of long contexts; 16 = half precision)\n",
                 think ? "on" : "off", effort, temp, maxt, ctx, ram > 0 ? "set" : "default (about 46% of RAM)", mm[0] ? mm : "off", sys[0] ? "set" : "none", tools ? "on" : "off", lmq_attn_kv_q8() ? "8-bit" : "16-bit");
         char in[64]; read_text("  > ", in, sizeof in);
         if (!in[0]) break;
@@ -176,10 +176,9 @@ static void startup_menu(lmq_model_options *mopt, menu_t *mt) {
                   if (cap < 2000000000ull || (mem75 && cap > mem75) || (rec && cap > rec)) fprintf(stderr, "  not accepted (2 GB up to 75%% of memory / Metal's working set)\n"); else { ram = gb; lmq_budget_set_cap(cap); } }
                 break;
         case 7: read_text("  path of the vision projector (mmproj .gguf), empty = off: ", mm, sizeof mm); mt->set |= 16; break;
-        case 8: fprintf(stderr, "  audio input is not supported by this checkpoint\n"); break;
-        case 9: read_text("  system prompt (empty = none): ", sys, sizeof sys); mt->set |= 32; break;
-        case 10: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
-        case 11: read_text("  KV cache bits (8 or 16): ", v, sizeof v); if (atoi(v) == 8) lmq_attn_set_kv_q8(true); else if (atoi(v) == 16) lmq_attn_set_kv_q8(false); break;
+        case 8: read_text("  system prompt (empty = none): ", sys, sizeof sys); mt->set |= 32; break;
+        case 9: read_text("  tools on or off: ", v, sizeof v); tools = !strcmp(v, "on"); mt->set |= 64; break;
+        case 10: read_text("  KV cache bits (8 or 16): ", v, sizeof v); if (atoi(v) == 8) lmq_attn_set_kv_q8(true); else if (atoi(v) == 16) lmq_attn_set_kv_q8(false); break;
         default: fprintf(stderr, "  unknown choice\n");
         }
     }

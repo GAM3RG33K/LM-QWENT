@@ -8,7 +8,7 @@ Context compression: when the next message plus the reply limit would pass 90% o
 
 ## Setup menu and in-chat commands
 
-In a terminal, `-i` first shows a setup menu (skip it with `--no-menu`): thinking on/off, effort, temperature, max reply tokens, context window, memory budget (GB), vision (path of the projector file), audio (not available: the checkpoint has no audio encoder) and a system prompt. The context window and memory budget are applied when the model loads, so they can only be set here or on the command line.
+In a terminal, `-i` first shows a setup menu (skip it with `--no-menu`): thinking on/off, effort, temperature, max reply tokens, context window, memory budget (GB), vision (path of the projector file) and a system prompt. The context window and memory budget are applied when the model loads, so they can only be set here or on the command line.
 
 Commands inside the chat (also usable before the first message):
 
@@ -24,7 +24,7 @@ Vision weights cost nothing while idle: the 0.9 GB image encoder is opened when 
 
 ## Tools in chat
 
-`-i --tools` (or menu item 10) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. `--max-rounds N` limits tool rounds per message.
+`-i --tools` (or menu item 9) gives the model the built-in tools (calculator, current_time, fetch_url; `--tools-config FILE` for others, `--yes-tools` to stop asking before each call). Tool results are appended to the session like any other message, so a tool round costs only the new tokens (checked 2026-12-09: four tool turns, each round read 17 to 40 new tokens). Tool results are encoded as plain text, so a web page cannot inject control tokens. `--max-rounds N` limits tool rounds per message.
 
 ## Snapshots of the system prompt and tools
 
@@ -32,4 +32,4 @@ With a system prompt or tools, the state after that block (everything before the
 
 ## KV cache precision
 
-`--kv-bits 8` (menu item 11) halves the memory of the conversation cache (about 11 KB instead of 22 KB per position), so 256K context fits the default budget. Accuracy check on 2300 tokens against llama.cpp: top-1 10/10, mean KL 0.0045 against 0.0038 with half precision. Default stays 16-bit until the 130K needle test passes with 8-bit.
+`--kv-bits 8` (menu item 10) halves the memory of the conversation cache (about 11 KB instead of 22 KB per position), so 256K context fits the default budget. Accuracy check on 2300 tokens against llama.cpp: top-1 10/10, mean KL 0.0045 against 0.0038 with half precision. Default stays 16-bit until the 130K needle test passes with 8-bit.
