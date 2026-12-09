@@ -115,3 +115,15 @@ Per-layer host involvement costs 220 to 390 µs regardless of mechanism (microbe
 
 ### Ledger headroom 1 GB to 250 MB (2026-12-09)
 Measured peak footprint stays under the cap with the smaller guard: default cap (8.0 GB) peak 7780 MB with 18938 cache slots (previously 7030 MB, 16464 slots); `--ram-fraction 0.45` (7731 MB) peak 7507 MB. The extra 0.75 GB of cache is not used by the 300-token benchmark (16062 slots touched), so it gives no speed there; it matters when the cap or workload is larger. Benchmarks taken while a game was running on the same machine were 17 to 19 tok/s for both the old and new guard (versus 24.6 to 25.6 on an idle machine), so compare only runs taken on an idle machine.
+
+### Cache policy replay (2026-12-09)
+`LMQ_ROUTE_TRACE=file` records every decode layer step's experts; `scripts/cachesim.py` replays traces against policies (capacity counted in experts, 3 slices each; 1 GB of cache is about 1130 experts out of 10240). Two 400-token traces (a story and a coding prompt, temperature 0.7, 128320 expert requests each, 4900 and 6100 distinct experts):
+
+| Cache (experts) | LRU | LFU | SLRU | pinned hot set + LRU | Belady (optimal) |
+|---|---|---|---|---|---|
+| 800 | 63.2 / 62.0% | 62.2 / 54.4% | 63.7 / 62.3% | 46.2 / 45.2% | 80.3 / 79.2% |
+| 1130 | 72.3 / 71.2% | 72.1 / 63.6% | 73.7 / 72.3% | 57.8 / 56.9% | 86.2 / 84.4% |
+| 1700 | 83.1 / 80.8% | 83.4 / 75.1% | 84.0 / 81.1% | 71.5 / 71.1% | 91.6 / 89.4% |
+| 2500 | 91.0 / 87.2% | 91.4 / 85.0% | 91.5 / 87.6% | 84.4 / 82.9% | 94.9 / 92.9% |
+
+(story / code). Cold start is included. Conclusions: a smarter eviction rule buys at most about 1.5 points over LRU, and a hot set learned from another prompt is worse than plain LRU, so frequency-aware eviction and pinning are not worth building. The gap to the optimal policy (10 to 13 points at 1 GB) can only be closed by predicting which experts the next layers will use (prefetch), which this trace cannot evaluate because it lacks hidden states, or by making each miss cheaper (fewer, larger reads; reads overlapped with compute; the OS page cache as a second level).

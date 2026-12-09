@@ -555,6 +555,16 @@ static lmq_mtl_cmd *gpu_encode_head(const lmq_model *m) {
     return cb;
 }
 
+/* LMQ_ROUTE_TRACE=file: append one record per layer step (uint8 layer, uint8 count, uint16 expert ids) for offline cache-policy replay (scripts/cachesim.py) */
+static void route_trace(uint32_t il, const uint32_t *ex, uint32_t n) {
+    static FILE *f; static int init;
+    if (!init) { init = 1; const char *p = getenv("LMQ_ROUTE_TRACE"); if (p && *p) f = fopen(p, "wb"); }
+    if (!f) return;
+    uint8_t hdr[2] = { (uint8_t)il, (uint8_t)n }; uint16_t e[64];
+    for (uint32_t i = 0; i < n && i < 64; i++) e[i] = (uint16_t)ex[i];
+    fwrite(hdr, 1, 2, f); fwrite(e, 2, n, f); fflush(f);
+}
+
 static bool gpu_layers(const lmq_model *m, lmq_session *s, const float *ple_emb, const uint32_t *rp, bool want_logits, float *logits_out) {
     gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
     const uint32_t E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NL = m->run_layers; const size_t HD = (size_t)E * HC;
@@ -574,6 +584,7 @@ static bool gpu_layers(const lmq_model *m, lmq_session *s, const float *ple_emb,
         size_t ids[64]; float wts[64]; uint32_t ex[64];
         if (!lmq_qwen4_route(g->logits_r, c->n_expert, U, 1.0f, ids, wts)) return false;
         for (uint32_t i = 0; i < U; i++) ex[i] = (uint32_t)ids[i];
+        route_trace(il, ex, U);
         int jobs[3 * 64]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, ex, U, jobs);
         if (!pf) return false;
         /* resident experts first: they and the shared expert run while the missing slices are still being read */
