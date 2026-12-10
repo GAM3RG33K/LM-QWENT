@@ -89,6 +89,12 @@ static bool kernel_info(uint32_t type, uint64_t cols, kinfo *k, bool *split) {
     case 13: *k = (kinfo){ "q5_K_f32", 2, 1, 1, 0, true, false }; return true;
     case 16: *k = (kinfo){ "iq2_xxs_f32", 2, 4, 8, 256 * 8 + 128, true, true }; break;
     case 17: *k = (kinfo){ "iq2_xs_f32", 2, 4, 8, 512 * 8 + 128, true, true }; break;
+    case 2:  *k = (kinfo){ "q4_0_f32", 2, 4, 4, 0, true, false }; return true;
+    case 14: *k = (kinfo){ "q6_K_f32", 2, 2, 2, 0, true, false }; return true;
+    case 18: *k = (kinfo){ "iq3_xxs_f32", 2, 4, 8, 256 * 4 + 128, true, true }; break;
+    case 21: *k = (kinfo){ "iq3_s_f32", 2, 4, 8, 512 * 4, true, true }; break;
+    case 22: *k = (kinfo){ "iq2_s_f32", 2, 4, 8, 0, true, true }; break;
+    case 23: *k = (kinfo){ "iq4_xs_f32", 2, 2, 2, 32 * 4, true, false }; return true;
     case 19: *k = (kinfo){ "iq1_s_f32", 2, 4, 8, 0, true, true }; break;
     case 29: *k = (kinfo){ "iq1_m_f32", 2, 4, 8, 0, true, true }; break;
     default: return false;
@@ -96,6 +102,13 @@ static bool kernel_info(uint32_t type, uint64_t cols, kinfo *k, bool *split) {
     const uint64_t nb32 = cols / 32;
     if (nb32 < 32 && nb32 && (32 % nb32) == 0) { *split = true; k->nr0 = k->nr0_split; }
     return true;
+}
+
+/* bytes of one quantization block (ggml's nb00). Only the kernels that walk a row block by block read it (IQ4_NL, IQ4_XS divide the row stride by it); every other kernel gets 0 as before. */
+static uint64_t block_bytes(uint32_t type) {
+    if (type == 20) return lmq_gguf_row_bytes(type, 32);
+    if (type == 23) return lmq_gguf_row_bytes(type, 256);
+    return 0;
 }
 
 bool lmq_mtl_supports_mv(uint32_t t) { kinfo k; bool s; return kernel_info(t, 2048, &k, &s); }
@@ -130,6 +143,7 @@ struct lmq_mtl_cmd { id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> enc; 
 static const char *mm_name(uint32_t type) {
     switch (type) {
     case 0: return "f32"; case 1: return "f16"; case 30: return "bf16"; case 8: return "q8_0"; case 12: return "q4_K"; case 13: return "q5_K";
+    case 2: return "q4_0"; case 14: return "q6_K"; case 18: return "iq3_xxs"; case 21: return "iq3_s"; case 22: return "iq2_s"; case 23: return "iq4_xs";
     case 16: return "iq2_xxs"; case 17: return "iq2_xs"; case 19: return "iq1_s"; case 29: return "iq1_m"; default: return NULL;
     }
 }
@@ -208,7 +222,7 @@ bool lmq_mtl_enc_mv(lmq_mtl_cmd *c, uint32_t type, const void *w, uint64_t rows,
     if (!rb || !find(w, rows * rb, &bw, &ow) || !find(x, cols * 4, &bx, &ox) || !find(y, rows * 4, &by, &oy)) { c->failed = true; return false; }
     id<MTLComputePipelineState> ps = pipeline("kernel_mul_mv_", &k, split);
     if (!ps) { c->failed = true; return false; }
-    kargs_mv a = { (int32_t)cols, (int32_t)rows, 1, 0, rb, rb * rows, rb * rows, (int32_t)cols, 1, 1, 0, cols * 4, cols * 4, cols * 4, (int32_t)rows, 1, k.nr0, 1, 1 };
+    kargs_mv a = { (int32_t)cols, (int32_t)rows, 1, block_bytes(type), rb, rb * rows, rb * rows, (int32_t)cols, 1, 1, 0, cols * 4, cols * 4, cols * 4, (int32_t)rows, 1, k.nr0, 1, 1 };
     [c->enc setComputePipelineState:ps];
     [c->enc setBytes:&a length:sizeof a atIndex:0];
     [c->enc setBuffer:bw offset:ow atIndex:1];
@@ -230,7 +244,7 @@ bool lmq_mtl_enc_mv_id(lmq_mtl_cmd *c, uint32_t type, const void *slab, uint64_t
         !find(y, (size_t)rows * 4 * n_ids, &by, &oy) || !find(ids, n_ids * 4, &bi, &oi)) { c->failed = true; return false; }
     id<MTLComputePipelineState> ps = pipeline("kernel_mul_mv_id_", &k, split);
     if (!ps) { c->failed = true; return false; }
-    kargs_mv_id a = { (int32_t)n_ids, 1, n_ids * 4, (int32_t)cols, (int32_t)rows, 1, 0, rb, slot_bytes, (int32_t)cols, x_stride ? (int32_t)n_ids : 1, 1, 1, 4, x_stride * 4, x_stride * 4 * (x_stride ? n_ids : 1), (int32_t)rows, 1, rows * 4, k.nr0 };
+    kargs_mv_id a = { (int32_t)n_ids, 1, n_ids * 4, (int32_t)cols, (int32_t)rows, 1, block_bytes(type), rb, slot_bytes, (int32_t)cols, x_stride ? (int32_t)n_ids : 1, 1, 1, 4, x_stride * 4, x_stride * 4 * (x_stride ? n_ids : 1), (int32_t)rows, 1, rows * 4, k.nr0 };
     [c->enc setComputePipelineState:ps];
     [c->enc setBytes:&a length:sizeof a atIndex:0];
     [c->enc setBuffer:bw offset:ow atIndex:1];

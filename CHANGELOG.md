@@ -4,6 +4,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+## 0.2.3 - 2026-12-10
+
+### Models
+- The OpenUncensored `IQ1_M` fine-tune now loads and answers on the Metal engine. Its file mixes codecs the engine had no Metal kernels for; Q4_0, Q6_K, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS are now wired in (the kernels were already in the Metal source), and IQ4_XS gets the block size its kernel divides by. `make test-mtl` against the file: every new codec matches the CPU path to about 1e-7 for single vectors and for the expert-indexed kernels, and to about 1e-6 for the matrix kernels; the one exception is the Q4_K matrix kernel on a 2048x2048 tensor (3.8e-3 against the CPU, the single-vector kernel on the same data is exact), which is still under investigation. Checked with one short prompt (coherent answer, about 9 tok/s decode on a short context); speed and accuracy against llama.cpp are not measured.
+
 ## 0.2.2 - 2026-12-10
 
 ### Fixes

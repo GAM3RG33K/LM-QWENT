@@ -35,7 +35,7 @@
 
 The model is Unsloth's 1-bit `UD-IQ1_S` build of Qwen4-35B-A3B, about 22 GB on disk. It never sits in memory whole. The engine keeps the 1.9 GB of weights every token needs on the GPU and streams the experts a token picks (8 of 256 per layer) from the SSD through a small cache, inside a memory budget you control (45 to 50% of RAM by default). Decode already runs at full speed with a 500 MB cache.
 
-> **Latest release: [v0.2.2](https://github.com/GAM3RG33K/LM-QWENT/tags)** (2026-12-10): fixes for `lmq setup --auto` (download progress screen, uncensored model detection) on top of 0.2.0 and 0.2.1: Homebrew install and `lmq update`, `lmq setup --auto` (checks the machine and the disk space, downloads and verifies the model, saves your settings), `lmq serve` for OpenAI, Anthropic and Responses clients, `lmq launch` for pi, opencode, Claude Code and Codex, `lmq warm-up`, streaming tool calls, prompt snapshots that survive restarts, and a prefill about 3.5 times faster than before. Full list: [CHANGELOG.md](CHANGELOG.md). Check your copy with `lmq --version`.
+> **Latest release: [v0.2.3](https://github.com/GAM3RG33K/LM-QWENT/tags)** (2026-12-10): the OpenUncensored `IQ1_M` model now runs (six more codecs on Metal), on top of 0.2.0 to 0.2.2: Homebrew install and `lmq update`, `lmq setup --auto` (checks the machine and the disk space, downloads and verifies the model, saves your settings), `lmq serve` for OpenAI, Anthropic and Responses clients, `lmq launch` for pi, opencode, Claude Code and Codex, `lmq warm-up`, streaming tool calls, prompt snapshots that survive restarts, and a prefill about 3.5 times faster than before. Full list: [CHANGELOG.md](CHANGELOG.md). Check your copy with `lmq --version`.
 
 ## What is in the box
 
@@ -97,7 +97,7 @@ python3 $(brew --prefix)/share/lmq/download_tui.py ~/models/qwen4     # Homebrew
 python3 scripts/download_tui.py ~/models/qwen4                         # checkout
 ```
 
-An uncensored fine-tune (OpenUncensored `IQ1_M`, 21.8 GB, Apache-2.0, same architecture and size class) is available with `--uncensored`; it lands in `~/models/qwen4/uncensored`. It is a community model this project has not evaluated: its tensor names and types match what the engine supports, but loading it has not been run yet.
+An uncensored fine-tune (OpenUncensored `IQ1_M`, 21.8 GB, Apache-2.0, same architecture and size class) is available with `--uncensored`; it lands in `~/models/qwen4/uncensored`. It is a community model this project has barely evaluated: it loads and answers on the engine (one short prompt, 2026-12-10), nothing more has been measured.
 
 **Uninstall:** `brew uninstall lmq` (and `brew untap GAM3RG33K/tap` if you like). The engine keeps its caches in `~/.cache/lmq` and its settings in `~/.config/lmq`; delete them by hand to remove everything.
 
@@ -251,7 +251,7 @@ Source layout, module dependencies and the data flow of a chat turn: [docs/ARCHI
 
 ## Limitations
 
-- **One model only.** The engine is written for the architecture of Qwen4-35B-A3B and nothing else: a different model (Llama, Mistral, other Qwen generations) will not load. The downloader sets up two checkpoints: the Unsloth `UD-IQ1_S` build, on which every measurement here was made, and the OpenUncensored `IQ1_M` fine-tune, which downloads and has matching tensor types but has not been run yet. Another quantization of the same model loads only if all its tensor types are implemented (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4), and even then its speed, memory use and accuracy are untested: the memory plan, the SSD streaming and the snapshot sizes are tuned to `UD-IQ1_S`. Warm-up snapshots are tied to the model file, so a different model needs a new `lmq warm-up`.
+- **One model only.** The engine is written for the architecture of Qwen4-35B-A3B and nothing else: a different model (Llama, Mistral, other Qwen generations) will not load. The downloader sets up two checkpoints: the Unsloth `UD-IQ1_S` build, on which every measurement here was made, and the OpenUncensored `IQ1_M` fine-tune, which loads and answers on the engine (checked with one short prompt, about 9 tok/s decode; its speed and accuracy have not been measured beyond that). Another quantization of the same model loads only if all its tensor types are implemented (F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4), and even then its speed, memory use and accuracy are untested: the memory plan, the SSD streaming and the snapshot sizes are tuned to `UD-IQ1_S`. Warm-up snapshots are tied to the model file, so a different model needs a new `lmq warm-up`.
 - Built and tested on one machine (M2 Pro, 16 GB). Apple silicon only.
 - The weights are 1-bit. Expect more mistakes than from a hosted frontier model: in the agent runs the stories were coherent, but Claude Code's final message quoted a first line that was not in the file it had written. Long-range recall was checked with a needle test, not full benchmarks.
 - Generation runs at about 13 tok/s once the context is long (about 26 tok/s on short ones), so a long file-writing tool call takes tens of seconds; tool calls stream while they are written.
