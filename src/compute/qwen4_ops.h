@@ -49,5 +49,7 @@ size_t lmq_ple_history_floats(const lmq_ple_weights *w);
  * oldest first, and is updated (zero-initialize it at sequence start). On
  * success streams is replaced by hidden + gated + conv_out. */
 bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, float *streams);
+/* The same for n consecutive tokens: emb rows are emb_stride floats apart, stream rows streams_stride apart; the key and value projections of all tokens are computed as matrix products. */
+bool lmq_ple_apply_block(const lmq_ple_weights *w, const float *emb, size_t emb_stride, uint32_t n, float *history, float *streams, size_t streams_stride);
 
 #endif

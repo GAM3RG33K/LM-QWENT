@@ -1,6 +1,8 @@
 #include "debug.h"
 #include "model.h"
 
+#include <dispatch/dispatch.h>
+
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -822,27 +824,38 @@ bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uin
 static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it, size_t nsz) {
     gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
     const uint32_t n = (uint32_t)nsz, E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NE = c->n_expert, NL = m->run_layers; const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
-    float *ple = malloc(n * PD * 4), *emb = malloc(E * 4);
-    bool ok = ple && emb;
+    float *ple = malloc(n * PD * 4);
+    uint32_t *toks = malloc((size_t)n * sizeof *toks), *rows_all = malloc((size_t)n * LMQ_NGRAM_HEADS * sizeof *rows_all);
+    bool ok = ple && toks && rows_all;
     lmq_ngram_history h = s->hist; uint32_t np = s->next_pos; double tw = wall();
-    for (uint32_t t = 0; ok && t < n; t++) {
+    for (uint32_t t = 0; ok && t < n; t++) {          /* the n-gram rows depend on the tokens before: in order, cheap */
         const uint32_t tok = it[t].embd ? c->ple_image : it[t].token;
         if (tok >= c->vocab) { ok = false; break; }
-        if (it[t].embd) memcpy(emb, it[t].embd, (size_t)E * 4); else ok = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &tok, 1, emb);
-        if (!ok) break;
-        lmq_hc_init(emb, E, HC, g->streams_n + (size_t)t * HD);
-        uint64_t rows64[LMQ_NGRAM_HEADS]; uint32_t rows[LMQ_NGRAM_HEADS];
+        toks[t] = tok;
+        uint64_t rows64[LMQ_NGRAM_HEADS];
         ok = lmq_ngram_step(&m->ngram, &h, tok, rows64);
-        for (int i = 0; ok && i < LMQ_NGRAM_HEADS; i++) { if (rows64[i] >= m->ple_table.rows) ok = false; else rows[i] = (uint32_t)rows64[i]; }
-        if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple + (size_t)t * PD);
+        for (int i = 0; ok && i < LMQ_NGRAM_HEADS; i++) { if (rows64[i] >= m->ple_table.rows) ok = false; else rows_all[(size_t)t * LMQ_NGRAM_HEADS + i] = (uint32_t)rows64[i]; }
         if (it[t].embd && it[t].has_rp) memcpy(g->rps_n + t * 3, it[t].rp, 12); else { g->rps_n[t * 3] = g->rps_n[t * 3 + 1] = g->rps_n[t * 3 + 2] = np; if (!it[t].embd) np++; }
+    }
+    if (ok) {                                         /* the table reads (one row each from two big tensors per token) wait on the disk: all cores at once */
+        __block int bad = 0;
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+            if (bad) return;
+            float *emb = malloc((size_t)E * 4); bool good = emb != NULL;
+            if (good) { if (it[t].embd) memcpy(emb, it[t].embd, (size_t)E * 4); else good = lmq_gather_rows(m->nfd[m->tok_shard], m->tok_t, &toks[t], 1, emb); }
+            if (good) lmq_hc_init(emb, E, HC, g->streams_n + t * HD);
+            if (good) good = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows_all + t * LMQ_NGRAM_HEADS, LMQ_NGRAM_HEADS, ple + t * PD);
+            free(emb);
+            if (!good) bad = 1;
+        });
+        ok = !bad;
     }
     g_pf_setup += wall() - tw;
     lmq_mtl_cmd *dense = NULL;
     for (uint32_t il = 0; ok && il < NL; il++) {
         const layer_t *L = &m->layer[il]; const double tl0 = wall();
         if (!dense) {
-            if (il == c->ple_layer) { lmq_mtl_sync(); for (uint32_t t = 0; ok && t < n; t++) ok = lmq_ple_apply(&m->ple, ple + (size_t)t * PD, s->ple_hist, g->streams_n + (size_t)t * HD); if (!ok) break; }
+            if (il == c->ple_layer) { lmq_mtl_sync(); ok = lmq_ple_apply_block(&m->ple, ple, PD, n, s->ple_hist, g->streams_n, HD); if (!ok) break; }
             dense = lmq_mtl_begin();
             ok = dense != NULL;
         }
@@ -917,7 +930,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
     }
     lmq_mtl_sync();
     if (ok) { s->hist = h; s->pos += n; s->next_pos = np; memcpy(s->h_last, g->streams_n + (size_t)(n - 1) * HD, HD * sizeof(float)); }
-    free(ple); free(emb);
+    free(ple); free(toks); free(rows_all);
     return ok;
 }
 

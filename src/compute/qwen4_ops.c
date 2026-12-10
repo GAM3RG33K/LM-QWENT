@@ -73,14 +73,15 @@ size_t lmq_ple_history_floats(const lmq_ple_weights *w) {
     return (size_t)(w->kernel - 1) * w->dilation * w->hc * w->n_embd;
 }
 
-bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, float *streams) {
+static bool ple_apply(const lmq_ple_weights *w, const float *emb, const float *kpre, const float *vpre, float *history, float *streams) {
     const uint32_t E = w->n_embd, hc = w->hc, K = w->kernel, D = w->dilation;
     const size_t hd = (size_t)hc * E;
     const size_t hist = (size_t)(K - 1) * D;
     float *key = malloc(hd * 4), *value = malloc(E * 4), *keyn = malloc(hd * 4), *query = malloc(hd * 4);
     float *gated = malloc(hd * 4), *normalized = malloc(hd * 4), *out = malloc(hd * 4);
     bool ok = key && value && keyn && query && gated && normalized && out;
-    if (ok) ok = w->key.rows == hd && w->value.rows == E && lmq_matvec(&w->key, emb, key) && lmq_matvec(&w->value, emb, value);
+    if (ok && kpre) { memcpy(key, kpre, hd * 4); memcpy(value, vpre, (size_t)E * 4); }       /* projections computed for a whole block of tokens */
+    else if (ok) ok = w->key.rows == hd && w->value.rows == E && lmq_matvec(&w->key, emb, key) && lmq_matvec(&w->value, emb, value);
     if (ok) {
         grouped_norm(key, w->norm_key, E, hc, w->eps, keyn);
         grouped_norm(streams, w->norm_query, E, hc, w->eps, query);
@@ -114,5 +115,20 @@ bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, f
         for (size_t c = 0; c < hd; c++) streams[c] = streams[c] + gated[c] + out[c];
     }
     free(key); free(value); free(keyn); free(query); free(gated); free(normalized); free(out);
+    return ok;
+}
+
+bool lmq_ple_apply(const lmq_ple_weights *w, const float *emb, float *history, float *streams) { return ple_apply(w, emb, NULL, NULL, history, streams); }
+
+bool lmq_ple_apply_block(const lmq_ple_weights *w, const float *emb, size_t emb_stride, uint32_t n, float *history, float *streams, size_t streams_stride) {
+    const size_t hd = (size_t)w->hc * w->n_embd;
+    if (w->key.rows != hd || w->value.rows != w->n_embd || w->key.cols != emb_stride || w->value.cols != emb_stride) {
+        for (uint32_t t = 0; t < n; t++) if (!lmq_ple_apply(w, emb + (size_t)t * emb_stride, history, streams + (size_t)t * streams_stride)) return false;
+        return true;
+    }
+    float *key = malloc((size_t)n * hd * 4), *value = malloc((size_t)n * w->n_embd * 4);
+    bool ok = key && value && lmq_matmat(&w->key, emb, n, key) && lmq_matmat(&w->value, emb, n, value);      /* the weights are read once for the block */
+    for (uint32_t t = 0; ok && t < n; t++) ok = ple_apply(w, NULL, key + (size_t)t * hd, value + (size_t)t * w->n_embd, history, streams + (size_t)t * streams_stride);
+    free(key); free(value);
     return ok;
 }
