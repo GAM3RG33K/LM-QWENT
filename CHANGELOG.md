@@ -14,6 +14,7 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 
 ### Server
+- Sampling is random from run to run (the generator is seeded from the clock and the process id at start); `--seed N` or a request's `seed` repeats a run exactly. A seed now names the whole stream (before, seeding XORed into the running state, so the same seed twice did not repeat).
 - Prompt-tail snapshots (`*.lmqtail`): the end of each prompt is kept on disk, so a restarted server or a resumed chat restores it and reads only what is new (the rolling checkpoint used to live and die with the process).
 - `lmq warm-up` skips tools whose version and snapshot are unchanged (`--force` overrides); `lmq launch` warns when the tool's version differs from the warmed-up one, when no warm-up exists, or when its snapshot is gone.
 - Live screens at a terminal: `lmq serve` and `lmq chat` show the model load (stage, bar, elapsed), and every long prompt being read (who sent it, tokens to read, how many came from the cache, bar, speed, ETA, elapsed) in the same style as `lmq warm-up`. Piped or logged output, `NO_COLOR` and `NO_PANEL=1` keep plain lines.

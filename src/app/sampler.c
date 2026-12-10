@@ -1,11 +1,17 @@
 #include "sampler.h"
 
+#include <time.h>
+#include <unistd.h>
+
 #include <math.h>
 
 static uint64_t rng_state = 88172645463325252ull;
 static double urand(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return (double)(rng_state >> 11) / 9007199254740992.0; }
 
-void lmq_rng_seed(uint64_t seed) { rng_state ^= seed * 0x9E3779B97F4A7C15ull; if (!rng_state) rng_state = 88172645463325252ull; }
+/* a seed names the whole stream: the same seed always gives the same samples */
+void lmq_rng_seed(uint64_t seed) { rng_state = (seed * 0x9E3779B97F4A7C15ull) ^ 88172645463325252ull; if (!rng_state) rng_state = 88172645463325252ull; }
+/* from the clock (nanoseconds) and the process id: every run differs unless a seed is given afterwards */
+void lmq_rng_randomize(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); lmq_rng_seed((uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec + ((uint64_t)getpid() << 40)); }
 
 uint32_t lmq_sample(const lmq_sampler *s, const float *logits, uint32_t vocab, float *scratch, uint32_t *idx) {
     if (s->temp <= 0) { uint32_t b = 0; for (uint32_t i = 1; i < vocab; i++) if (logits[i] > logits[b]) b = i; return b; }

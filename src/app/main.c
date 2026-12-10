@@ -397,6 +397,7 @@ static bool set_ram_gb(double gb) {
 }
 
 int main(int argc, char **argv) {
+    lmq_rng_randomize();                           /* sampling differs from run to run; --seed N (or a request's "seed") makes it repeatable */
     if (argc >= 2 && !strcmp(argv[1], "launch")) return lmq_launch(argc, argv);
     if (argc >= 2 && (!strcmp(argv[1], "warm-up") || !strcmp(argv[1], "warmup") || !strcmp(argv[1], "warm"))) return lmq_warm(argc, argv);
     if (argc < 2) { usage(); return 2; }
