@@ -852,8 +852,19 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
     }
     g_pf_setup += wall() - tw;
     lmq_mtl_cmd *dense = NULL;
+    /* A block of hundreds of tokens routes to nearly every expert of a layer, so the whole layer's experts are read from the SSD while the GPU runs that layer's dense half
+     * (instead of after it): the reads are started first and awaited just before the expert step. The cache must hold two layers' slices at once so that the reads
+     * cannot evict slices an earlier expert step is still using. */
+    void *spec[32]; int nspec = 0;
+    const bool speculate = n >= 256 && lmq_ecache_stats_get(m->ecache).slots >= 3u * NE * 3u && !getenv("LMQ_NO_SPEC_READ");
+#define END_SPEC() do { for (int q_ = 0; q_ < nspec; q_++) if (!m->layer[0].moe.prefetch_end(spec[q_])) ok = false; nspec = 0; } while (0)
     for (uint32_t il = 0; ok && il < NL; il++) {
         const layer_t *L = &m->layer[il]; const double tl0 = wall();
+        if (speculate) for (uint32_t c0 = 0; c0 < NE && nspec < 32; c0 += 16) {
+            uint32_t ex[16]; for (uint32_t k = 0; k < 16; k++) ex[k] = c0 + k < NE ? c0 + k : c0;
+            int jobs[3 * 16]; void *h = L->moe.prefetch_begin(L->moe.fetch_ctx, ex, c0 + 16 <= NE ? 16 : NE - c0, jobs);
+            if (h) spec[nspec++] = h;
+        }
         if (!dense) {
             if (il == c->ple_layer) { lmq_mtl_sync(); ok = lmq_ple_apply_block(&m->ple, ple, PD, n, s->ple_hist, g->streams_n, HD); if (!ok) break; }
             dense = lmq_mtl_begin();
@@ -892,6 +903,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
             for (uint32_t t = 0; t < n; t++) for (uint32_t k = 0; k < U; k++) { const uint32_t e = (uint32_t)ids[(size_t)t * U + k], i = start[e] + fill[e]++; g->tok_n[i] = t; g->dst_n[i] = t * U + k; }
         }
         const double tl2 = wall(); g_pf_route += tl2 - tl1;
+        END_SPEC();
         /* make the chosen slices resident, 16 experts per batch of parallel reads. A layer touches 3 slices per expert; when the cache has fewer slots than that,
          * a later batch would evict an earlier batch's slots before the GPU used them, so each batch is then run and finished before the next is read. */
         uint32_t used[256], nused = 0; uint32_t slots[256][3]; uint32_t types[3] = { 0, 0, 0 };
@@ -928,6 +940,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
         g_pf_expert += wall() - tl3;
         free(cnt); free(start); free(fill); free(ids); free(rw);
     }
+    END_SPEC();
     lmq_mtl_sync();
     if (ok) { s->hist = h; s->pos += n; s->next_pos = np; memcpy(s->h_last, g->streams_n + (size_t)(n - 1) * HD, HD * sizeof(float)); }
     free(ple); free(toks); free(rows_all);
