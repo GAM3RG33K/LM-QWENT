@@ -79,3 +79,8 @@
 .DS_Store
 *.gguf
 *.bin
+!/VERSION
+!/packaging/
+!/packaging/**
+!/scripts/release.sh
+!/docs/RELEASING.md

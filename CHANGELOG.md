@@ -4,6 +4,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-10
+
+### Releases and updates
+- Versioned releases: `VERSION` is the single source, `lmq --version` prints it with the commit, `make install PREFIX=...` installs the binary. Install with Homebrew (`brew install GAM3RG33K/tap/lmq`; the tap builds from the tagged source) and update with `lmq update` (it asks Homebrew; `lmq update --check` only reports) or `brew upgrade lmq`. `scripts/release.sh` tags a release and updates the tap; see docs/RELEASING.md.
+
 ### lmq-modelfile
 - `lmq chat` and `lmq serve` ask once for the model folder and defaults, save them in an lmq-modelfile and need no arguments afterwards. `lmq setup` re-asks, `--modelfile FILE` selects a file, flags override the file. `lmq launch` reads the model folder and port from it.
 

@@ -47,6 +47,17 @@ The model is Unsloth's 1-bit `UD-IQ1_S` build of Qwen4-35B-A3B, about 22 GB on d
 
 You need an Apple silicon Mac, macOS with the Xcode command-line tools, and the two `UD-IQ1_S` GGUF shards of Qwen4-35B-A3B (about 22 GB) in one folder. Python 3 is only used by the test suite and the download helper.
 
+**With Homebrew** (builds from the tagged source on your machine):
+
+```sh
+brew install GAM3RG33K/tap/lmq
+python3 $(brew --prefix)/share/lmq/download_tui.py ~/models/qwen4    # the model, once
+lmq chat
+lmq update            # later: upgrades through Homebrew (lmq update --check only reports)
+```
+
+**From a checkout:**
+
 ```sh
 python3 scripts/download_tui.py ~/models/qwen4     # optional: fetches the pinned shards and the vision projector, checks hashes
 make build/lmq && make test

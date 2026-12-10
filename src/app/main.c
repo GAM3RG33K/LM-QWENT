@@ -36,6 +36,7 @@
 #include "snapshots.h"
 #include "serve.h"
 #include "warmup.h"
+#include "update.h"
 #include "launch.h"
 #include "modelfile.h"
 
@@ -144,6 +145,8 @@ static void usage(void) {
                     "       lmq serve [MODEL_DIR] ...                     (OpenAI/Anthropic/Responses server from the lmq-modelfile)\n"
                     "       common: --modelfile FILE  --setup  --no-modelfile\n"
                     "       lmq info MODEL_DIR\n"
+                    "       lmq update [--check]                           (upgrades lmq through Homebrew: GAM3RG33K/tap/lmq)\n"
+                    "       lmq --version\n"
                     "       lmq warm-up [pi|opencode|claude|codex]...      (reads each installed tool's system prompt once and saves its snapshot, so the first real session starts in seconds)\n"
                     "       lmq launch pi|opencode|claude|codex [--model DIR] [--port N] [-- CLIENT ARGS]   (starts lmq serve and runs the agent against it; lmq launch --list)\n"
                     "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
@@ -398,6 +401,8 @@ static bool set_ram_gb(double gb) {
 
 int main(int argc, char **argv) {
     lmq_rng_randomize();                           /* sampling differs from run to run; --seed N (or a request's "seed") makes it repeatable */
+    if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V") || !strcmp(argv[1], "version"))) { printf("%s\n", lmq_version_string()); return 0; }
+    if (argc >= 2 && !strcmp(argv[1], "update")) return lmq_update(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "launch")) return lmq_launch(argc, argv);
     if (argc >= 2 && (!strcmp(argv[1], "warm-up") || !strcmp(argv[1], "warmup") || !strcmp(argv[1], "warm"))) return lmq_warm(argc, argv);
     if (argc < 2) { usage(); return 2; }

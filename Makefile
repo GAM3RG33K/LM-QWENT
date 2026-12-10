@@ -1,11 +1,15 @@
 CC := xcrun clang
+VERSION ?= $(shell cat VERSION)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null)
+PREFIX ?= /usr/local
+VERSION_FLAGS := -DLMQ_VERSION='"$(VERSION)"' -DLMQ_COMMIT='"$(COMMIT)"'
 WARN := -Wall -Wextra -Werror
 METAL_LIBS := -framework Foundation -framework Metal
 CFLAGS := -std=c11 -O2 $(WARN)
 BUILD := build
 INC := -Isrc/base -Isrc/format -Isrc/text -Isrc/compute -Isrc/model -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/app
 
-.PHONY: all test
+.PHONY: all test install uninstall
 all: $(BUILD)/lmq-probe $(BUILD)/lmq-replay
 
 $(BUILD):
@@ -130,8 +134,8 @@ test-chat: $(BUILD)/test-chat
 # defined before the rules that list it: prerequisites are expanded when a rule is read
 TOOLS_SRC := src/agent/tools.c src/agent/tools_net.m src/agent/http.m src/agent/mcp.c src/agent/tools_config.c src/base/json.c
 
-$(BUILD)/lmq: src/gpu/metal_src.h src/app/main.c src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/toolstream.c src/app/toolstream.h src/app/launch.c src/app/launch.h src/app/warmup.c src/app/warmup.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE $(INC) src/app/main.c src/app/tui.c src/app/sessions.c src/app/sampler.c src/app/snapshots.c src/app/serve.c src/app/toolstream.c src/app/launch.c src/app/warmup.c src/app/modelfile.c src/agent/agent.c src/vision/vision.c src/vision/image.m src/text/chat.c $(MODEL_SRC) $(filter-out src/base/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
+$(BUILD)/lmq: VERSION src/gpu/metal_src.h src/app/main.c src/app/update.c src/app/update.h src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/toolstream.c src/app/toolstream.h src/app/launch.c src/app/launch.h src/app/warmup.c src/app/warmup.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE $(VERSION_FLAGS) $(INC) src/app/main.c src/app/update.c src/app/tui.c src/app/sessions.c src/app/sampler.c src/app/snapshots.c src/app/serve.c src/app/toolstream.c src/app/launch.c src/app/warmup.c src/app/modelfile.c src/agent/agent.c src/vision/vision.c src/vision/image.m src/text/chat.c $(MODEL_SRC) $(filter-out src/base/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/reference/compare.c src/text/chat.c $(MODEL_SRC) src/model/model.h | $(BUILD)
@@ -238,3 +242,13 @@ test-mtl-ops: $(BUILD)/test-mtl-ops
 # GPU token path vs CPU path logits on the real model: build/lmq-gpuparity MODEL_DIR [N_PROMPT] [N_GEN]
 $(BUILD)/lmq-gpuparity: tests/model/gpuparity.c $(MODEL_SRC) src/model/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/gpuparity.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
+# make install PREFIX=/usr/local   (Homebrew passes its own prefix)
+install: $(BUILD)/lmq
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/lmq
+	install -m 755 $(BUILD)/lmq $(DESTDIR)$(PREFIX)/bin/lmq
+	install -m 644 scripts/download_tui.py scripts/verify_qwen4.py $(DESTDIR)$(PREFIX)/share/lmq/
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/lmq
+	rm -rf $(DESTDIR)$(PREFIX)/share/lmq
