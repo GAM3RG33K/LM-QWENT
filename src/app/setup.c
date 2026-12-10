@@ -233,7 +233,8 @@ int lmq_setup(int argc, char **argv) {
     if (!arm_ok) { fprintf(stderr, " lmq needs an Apple silicon Mac.\n\n"); free(remembered); return 1; }
     if (!o.auto_mode && !o.check_only) { free(remembered); return LMQ_SETUP_FORM; }
 
-    const bool have_model = lmq_modelfile_dir_ok(o.uncensored ? "/nonexistent" : dir) || (o.uncensored && lmq_modelfile_dir_ok(dir));
+    char ucheck[PATH_MAX]; snprintf(ucheck, sizeof ucheck, "%s/uncensored", dir);
+    const bool have_model = lmq_modelfile_dir_ok(o.uncensored ? ucheck : dir);       /* the uncensored checkpoint lives in DIR/uncensored */
     if (o.check_only) { fprintf(stderr, " Model %s in %s.\n\n", have_model ? "found" : "not found", dir); free(remembered); return d.enough || have_model ? 0 : 1; }
 
     /* --auto */

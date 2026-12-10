@@ -4,6 +4,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+## 0.2.2 - 2026-12-10
+
+### Fixes
+- `lmq setup --auto`: the download screen now follows the current run's report (it used to lock onto an older run's report and freeze at its byte count while the download went on), and `--uncensored` looks for an existing model in `DIR/uncensored` (it looked in `DIR`, so a finished download was fetched and hashed again).
+
 ## 0.2.1 - 2026-12-10
 
 ### Setup
