@@ -695,3 +695,79 @@ kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], dev
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
+
+// ---- int8 KV, 8 query heads per key/value head, head size 256: one threadgroup per (key/value head, token) ----
+// The 8 simdgroups are the 8 query heads of the group. Each tile of 32 positions of keys and values is read once (dequantization
+// and global loads shared by all 8 heads); a simdgroup scores the tile with lane = position, keeps a running softmax (max, sum)
+// and accumulates the values with lane = 8 of the 256 dimensions.
+#define LMQ_TILE 32
+#define LMQ_TROW 260
+// loads the rows base..base+31 (key or value plane) of the key/value head into the tile (int8 rows, one scale per 32 values)
+static inline void lmq_tile_load(device const void *kc, uint which, uint PG, uint KH, uint kh, uint base, uint n, bool sparse, device const uint *sel, threadgroup char *tile, threadgroup half *tsc, ushort tid) {
+    for (uint u = tid; u < LMQ_TILE * 16; u += 256) {          // 32 rows x 16 chunks of 16 bytes
+        const uint r = u >> 4, c = u & 15, i = base + r;
+        uint4 v = 0;
+        if (i < n) { const uint pos = sparse ? sel[i] : i; v = ((device const uint4 *)lmq_q8_row(kc, which, pos, kh, PG, KH, 256))[c]; }
+        *((threadgroup uint4 *)(tile + r * LMQ_TROW + c * 16)) = v;
+    }
+    const uint r = tid >> 3, b = tid & 7, i = base + r; half sc = 0;
+    if (i < n) { const uint pos = sparse ? sel[i] : i; sc = lmq_q8_scales(kc, which, pos, kh, PG, KH, 256)[b]; }
+    tsc[r * 8 + b] = sc;
+}
+static inline void lmq_attn_tiled(device const void *kc, uint PG, uint KH, uint kh, uint n, bool sparse, device const uint *sel, threadgroup const float *qs_all, device const float *gate, device float *out,
+                                  threadgroup char *tile, threadgroup half *tsc, ushort tid, ushort lane, ushort sg) {
+    const float scale = 1.0f / 16.0f;                         // 1 / sqrt(256)
+    float4 acc0 = 0, acc1 = 0; float m_run = -INFINITY, l_run = 0;
+    threadgroup const float4 *q4 = (threadgroup const float4 *)(qs_all + sg * 256);
+    for (uint base = 0; base < n; base += LMQ_TILE) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lmq_tile_load(kc, 0, PG, KH, kh, base, n, sparse, sel, tile, tsc, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s = -INFINITY;
+        if (base + lane < n) {
+            threadgroup const char4 *kr = (threadgroup const char4 *)(tile + lane * LMQ_TROW);
+            float tot = 0;
+            for (uint b = 0; b < 8; b++) {
+                float4 s4 = 0;
+                for (uint j = 0; j < 8; j++) s4 += float4(kr[b * 8 + j]) * q4[b * 8 + j];
+                tot += (s4.x + s4.y + s4.z + s4.w) * (float)tsc[lane * 8 + b];
+            }
+            s = tot * scale;
+        }
+        const float m_new = max(m_run, simd_max(s));
+        const float corr = exp(m_run - m_new);
+        const float pj = exp(s - m_new);
+        l_run = l_run * corr + simd_sum(pj);
+        acc0 *= corr; acc1 *= corr; m_run = m_new;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lmq_tile_load(kc, 1, PG, KH, kh, base, n, sparse, sel, tile, tsc, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < LMQ_TILE; j++) {
+            const float w = simd_broadcast(pj, j);
+            threadgroup const char4 *vr = (threadgroup const char4 *)(tile + j * LMQ_TROW + lane * 8);
+            const float f = w * (float)tsc[j * 8 + (lane >> 2)];
+            acc0 += f * float4(vr[0]); acc1 += f * float4(vr[1]);
+        }
+    }
+    const float invs = 1.0f / l_run;
+    for (uint i = 0; i < 8; i++) {
+        const float v = (i < 4 ? acc0[i] : acc1[i - 4]) * invs * lmq_sigmoid(gate[lane * 8 + i]);
+        out[lane * 8 + i] = v;
+    }
+}
+
+kernel void lmq_attn_decode_n_q8(constant attn_decn_args &a [[buffer(0)]], device const float *qo_ [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf_ [[buffer(4)]], device float *out_ [[buffer(5)]],
+                                 uint3 ht [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[8 * 256]; threadgroup char tile[LMQ_TILE * LMQ_TROW]; threadgroup half tsc[LMQ_TILE * 8];
+    const uint kh = ht.x, t = ht.y, n = a.pos0 + t + 1, h = kh * 8 + sg;
+    for (uint i = tid; i < 8 * 256; i += 256) qs[i] = qo_[(size_t)t * a.qostride + (size_t)(kh * 8) * 256 + i];
+    lmq_attn_tiled(kc, a.PG, a.KH, kh, n, false, nullptr, qs, qf_ + (size_t)t * a.qfstride + (size_t)h * 512 + 256, out_ + (size_t)t * a.ostride + (size_t)h * 256, tile, tsc, tid, lane, sg);
+}
+kernel void lmq_attn_decode_sparse_q8(constant attn_decs_args &a [[buffer(0)]], device const float *qo_ [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf_ [[buffer(4)]], device float *out_ [[buffer(5)]],
+                                      device const uint *sel_ [[buffer(6)]], device const uint *nsel [[buffer(7)]],
+                                      uint3 ht [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[8 * 256]; threadgroup char tile[LMQ_TILE * LMQ_TROW]; threadgroup half tsc[LMQ_TILE * 8];
+    const uint kh = ht.x, t = ht.y, n = nsel[t], h = kh * 8 + sg;
+    for (uint i = tid; i < 8 * 256; i += 256) qs[i] = qo_[(size_t)t * a.qostride + (size_t)(kh * 8) * 256 + i];
+    lmq_attn_tiled(kc, a.PG, a.KH, kh, n, true, sel_ + (size_t)t * a.selstride, qs, qf_ + (size_t)t * a.qfstride + (size_t)h * 512 + 256, out_ + (size_t)t * a.ostride + (size_t)h * 256, tile, tsc, tid, lane, sg);
+}

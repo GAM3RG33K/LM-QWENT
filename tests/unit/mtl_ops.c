@@ -173,9 +173,10 @@ static void test_batch(void) {
         printf("batched delta-net layer, %u tokens: output %.1e, final state %.1e\n", N, eo, es);
         CHECK(eo < 1e-2 && es < 1e-2, "batched gdn differs");
     }
-    /* attention: a few single tokens first, then a block that continues the sequence */
-    {
-        const uint32_t E = 64, H = 4, KH = 2, D = 64, RD = 16, KP = 4, TOP = 32, IH = 2, ID = 32, CAP = 128, T0 = 7;
+    /* attention: a few single tokens first, then a block that continues the sequence (variant 1: int8 cache, 8 query heads per key/value head, head size 256: the key/value-sharing kernel) */
+    for (int var = 0; var < 2; var++) {
+        const bool q8v = var == 1; lmq_attn_set_kv_q8(q8v);
+        const uint32_t E = 64, H = q8v ? 16 : 4, KH = 2, D = q8v ? 256 : 64, RD = q8v ? 64 : 16, KP = 4, TOP = 32, IH = 2, ID = q8v ? 128 : 32, CAP = 128, T0 = 7;
         lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, W((size_t)H * D * 2, E, 0.4), W((size_t)KH * D, E, 0.4), W((size_t)KH * D, E, 0.4), W(E, (size_t)H * D, 0.3), galloc(D, 0.5), galloc(D, 0.5),
                        KP, TOP, IH, ID, W((size_t)IH * ID, E, 0.5), W(ID, E, 0.5), galloc(ID, 0.5), galloc(ID, 0.5), false, { 2, 1, 1 } };
         for (uint32_t i = 0; i < D; i++) { ((float *)a.q_norm)[i] += 1.0f; ((float *)a.k_norm)[i] += 1.0f; }
@@ -192,12 +193,14 @@ static void test_batch(void) {
         }
         lmq_mtl_cmd *c = lmq_mtl_begin(); CHECK(lmq_mtl_enc_attn_n(c, &a, &cg, T0, rps, x + (size_t)T0 * E, out, scratch, N), "enc attn_n"); CHECK(lmq_mtl_commit(c, true), "run attn_n");
         double e = normwise(out, oc + (size_t)T0 * E, (size_t)N * E), ep = normwise(cg.pooled, cc.pooled, (size_t)((T0 + N) / KP) * ID);
-        printf("batched attention, %u tokens after %u single ones: output %.1e, pooled keys %.1e\n", N, T0, e, ep);
+        printf("batched attention%s, %u tokens after %u single ones: output %.1e, pooled keys %.1e\n", q8v ? " (int8, 8 heads per key/value head, D 256)" : "", N, T0, e, ep);
         CHECK(e < 1e-2 && ep < 1e-2, "batched attention differs");
+        lmq_attn_set_kv_q8(false);
     }
     /* sparse attention: a small indexer budget so that the top-k selection is active; single tokens, then a block, then single tokens again */
-    {
-        const uint32_t E = 64, H = 4, KH = 2, D = 64, RD = 16, KP = 4, TOP = 6, IH = 2, ID = 32, CAP = 160, T0 = 40, NB = 50, T1 = 30;
+    for (int var = 0; var < 2; var++) {
+        const bool q8v = var == 1; lmq_attn_set_kv_q8(q8v);
+        const uint32_t E = 64, H = q8v ? 16 : 4, KH = 2, D = q8v ? 256 : 64, RD = q8v ? 64 : 16, KP = 4, TOP = 6, IH = 2, ID = q8v ? 128 : 32, CAP = 160, T0 = 40, NB = 50, T1 = 30;
         lmq_attn a = { E, H, KH, D, RD, 10000.0f, 1e-6f, W((size_t)H * D * 2, E, 0.4), W((size_t)KH * D, E, 0.4), W((size_t)KH * D, E, 0.4), W(E, (size_t)H * D, 0.3), galloc(D, 0.5), galloc(D, 0.5),
                        KP, TOP, IH, ID, W((size_t)IH * ID, E, 0.5), W(ID, E, 0.5), galloc(ID, 0.5), galloc(ID, 0.5), false, { 2, 1, 1 } };
         for (uint32_t i = 0; i < D; i++) { ((float *)a.q_norm)[i] += 1.0f; ((float *)a.k_norm)[i] += 1.0f; }
@@ -222,8 +225,9 @@ static void test_batch(void) {
                 double e = normwise(out, oc + (size_t)T0 * E, (size_t)NB * E); if (e > worst) { worst = e; wt = 1000 + t; }
             }
         }
-        printf("sparse attention (top %u of up to %u blocks, %u tokens): worst output difference %.1e (at %u)\n", TOP, TT / KP, TT, worst, wt);
+        printf("sparse attention%s (top %u of up to %u blocks, %u tokens): worst output difference %.1e (at %u)\n", q8v ? " (int8, D 256)" : "", TOP, TT / KP, TT, worst, wt);
         CHECK(worst < 1e-2, "sparse attention differs");
+        lmq_attn_set_kv_q8(false);
     }
     /* MoE with host routing and per-expert grouping */
     {

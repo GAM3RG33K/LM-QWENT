@@ -1,5 +1,8 @@
+#include <stdlib.h>
 #include "mtl_ops.h"
 static bool sparse_needed(const lmq_attn *a, uint32_t pos0, uint32_t n);
+/* the key/value-sharing kernels: int8 cache, 8 query heads per key/value head, head size 256, a block of tokens (one threadgroup per key/value head and token: too few threadgroups for a single token) */
+static bool tiled_ok(const lmq_attn *a, const lmq_attn_cache *c, uint32_t ntok) { return ntok >= 16 && c->q8 && a->dim == 256 && a->n_head == 8 * a->n_head_kv && !getenv("LMQ_NO_TILED_ATTN"); }
 static uint32_t kv_mode(const lmq_attn *a, const lmq_attn_cache *c) { return c->q8 ? 2u : (a->kv_half ? 1u : 0u); }     /* kernel storage mode: float, half, int8 */
 
 
@@ -250,11 +253,13 @@ bool lmq_mtl_enc_attn_n(lmq_mtl_cmd *c, const lmq_attn *a, lmq_attn_cache *cache
         }
         struct { uint32_t H, KH, D, kv_half, PG, qostride, qfstride, ostride, selstride; } p = { H, KH, D, kv_mode(a, cache), cache->page_positions, H * D, H * D * 2, H * D, SS };
         lmq_mtl_arg b[7] = { ARG(qo, (size_t)n * H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes }, ARG(qf, (size_t)n * H * D * 2), ARG(att, (size_t)n * H * D), { sel, (size_t)n * SS * 4 }, { nsel, (size_t)n * 4 } };
-        if (!lmq_mtl_enc(c, "lmq_attn_decode_sparse", &p, sizeof p, b, 7, H, n, 1, 256, 1, 1)) return false;
+        if (tiled_ok(a, cache, n)) { if (!lmq_mtl_enc(c, "lmq_attn_decode_sparse_q8", &p, sizeof p, b, 7, KH, n, 1, 256, 1, 1)) return false; }
+        else if (!lmq_mtl_enc(c, "lmq_attn_decode_sparse", &p, sizeof p, b, 7, H, n, 1, 256, 1, 1)) return false;
     } else
     { struct { uint32_t H, KH, D, pos0, kv_half, PG, qostride, qfstride, ostride; } p = { H, KH, D, pos0, kv_mode(a, cache), cache->page_positions, H * D, H * D * 2, H * D };
       lmq_mtl_arg b[5] = { ARG(qo, (size_t)n * H * D), { cache->gpu_pages, cache_bytes }, { cache->gpu_pages, cache_bytes }, ARG(qf, (size_t)n * H * D * 2), ARG(att, (size_t)n * H * D) };
-      if (!lmq_mtl_enc(c, "lmq_attn_decode_n", &p, sizeof p, b, 5, H, n, 1, 256, 1, 1)) return false; }
+      if (tiled_ok(a, cache, n)) { if (!lmq_mtl_enc(c, "lmq_attn_decode_n_q8", &p, sizeof p, b, 5, KH, n, 1, 256, 1, 1)) return false; }
+      else if (!lmq_mtl_enc(c, "lmq_attn_decode_n", &p, sizeof p, b, 5, H, n, 1, 256, 1, 1)) return false; }
     return lmq_mtl_enc_mm(c, a->wo.type, a->wo.data, a->wo.rows, a->wo.cols, att, n, out, false);
 }
 
