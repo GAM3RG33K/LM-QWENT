@@ -210,6 +210,29 @@ kernel void lmq_attn_prep(constant attn_prep_args &a [[buffer(0)]], device const
 
 struct attn_dec_args { uint H; uint KH; uint D; uint n; uint kv_half; uint PG; };
 
+// Fast paths for the int8 storage mode (2): the row pointers are worked out once per position instead of once per element, and a
+// block of 32 values shares one scale, so a dot product is integer-valued sums scaled per block.
+static inline device const char *lmq_q8_row(device const void *c, uint which, uint p, uint kh, uint PG, uint KH, uint D) {
+    const uint row = KH * D;
+    return (device const char *)c + (ulong)(p / PG) * (ulong)(2 * PG * row + 4 * PG * (row / 32)) + (ulong)which * PG * row + (ulong)(p % PG) * row + kh * D;
+}
+static inline device const half *lmq_q8_scales(device const void *c, uint which, uint p, uint kh, uint PG, uint KH, uint D) {
+    const uint row = KH * D;
+    return (device const half *)((device const char *)c + (ulong)(p / PG) * (ulong)(2 * PG * row + 4 * PG * (row / 32)) + (ulong)2 * PG * row) + (ulong)which * PG * (row / 32) + (ulong)(p % PG) * (row / 32) + kh * (D / 32);
+}
+// q (threadgroup floats, D of them) . key row of position p
+static inline float lmq_q8_kdot(device const void *kc, uint p, uint kh, threadgroup const float *qs, uint PG, uint KH, uint D) {
+    device const char4 *kq = (device const char4 *)lmq_q8_row(kc, 0, p, kh, PG, KH, D);
+    device const half *ks = lmq_q8_scales(kc, 0, p, kh, PG, KH, D);
+    threadgroup const float4 *q4 = (threadgroup const float4 *)qs;
+    float acc = 0;
+    for (uint b = 0; b < D / 32; b++) {
+        float4 s4 = 0;
+        for (uint j = 0; j < 8; j++) s4 += float4(kq[b * 8 + j]) * q4[b * 8 + j];
+        acc += (s4.x + s4.y + s4.z + s4.w) * (float)ks[b];
+    }
+    return acc;
+}
 static inline float lmq_load_kv(device const void *cache, uint idx, uint half_) { return half_ ? (float)((device const half *)cache)[idx] : ((device const float *)cache)[idx]; }
 // One threadgroup (256 threads) per query head: dense causal softmax attention over n cached positions, times sigmoid(gate).
 kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device const float *qo [[buffer(1)]], device const void *kc [[buffer(2)]], device const void *vc [[buffer(3)]], device const float *qf [[buffer(4)]], device float *out [[buffer(5)]],
@@ -224,7 +247,8 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     float mx = -INFINITY;
     for (uint p = tid; p < a.n; p += ntg) {
         float dot_ = 0;
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) dot_ = lmq_q8_kdot(kc, p, kh, qs, a.PG, a.KH, a.D);
+        else for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -239,7 +263,8 @@ kernel void lmq_attn_decode(constant attn_dec_args &a [[buffer(0)]], device cons
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) { for (uint p = 0; p < a.n; p++) acc += sc[p] * (float)lmq_q8_row(vc, 1, p, kh, a.PG, a.KH, a.D)[d] * (float)lmq_q8_scales(vc, 1, p, kh, a.PG, a.KH, a.D)[d / 32]; }
+        else for (uint p = 0; p < a.n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
@@ -428,7 +453,8 @@ kernel void lmq_attn_decode_n(constant attn_decn_args &a [[buffer(0)]], device c
     float mx = -INFINITY;
     for (uint p = tid; p < n; p += ntg) {
         float dot_ = 0;
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) dot_ = lmq_q8_kdot(kc, p, kh, qs, a.PG, a.KH, a.D);
+        else for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, p, kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -443,7 +469,8 @@ kernel void lmq_attn_decode_n(constant attn_decn_args &a [[buffer(0)]], device c
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) { for (uint p = 0; p < n; p++) acc += sc[p] * (float)lmq_q8_row(vc, 1, p, kh, a.PG, a.KH, a.D)[d] * (float)lmq_q8_scales(vc, 1, p, kh, a.PG, a.KH, a.D)[d / 32]; }
+        else for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, p, kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }
@@ -647,7 +674,8 @@ kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], dev
     float mx = -INFINITY;
     for (uint p = tid; p < n; p += ntg) {
         float dot_ = 0;
-        for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, sel[p], kh, i, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) dot_ = lmq_q8_kdot(kc, sel[p], kh, qs, a.PG, a.KH, a.D);
+        else for (uint i = 0; i < a.D; i++) dot_ += qs[i] * lmq_kv_get(kc, a.kv_half, 0, sel[p], kh, i, a.PG, a.KH, a.D);
         const float s = dot_ * scale;
         sc[p] = s; mx = max(mx, s);
     }
@@ -662,7 +690,8 @@ kernel void lmq_attn_decode_sparse(constant attn_decs_args &a [[buffer(0)]], dev
     const float invs = 1.0f / sum;
     for (uint d = tid; d < a.D; d += ntg) {
         float acc = 0;
-        for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, sel[p], kh, d, a.PG, a.KH, a.D);
+        if (a.kv_half == 2) { for (uint p = 0; p < n; p++) acc += sc[p] * (float)lmq_q8_row(vc, 1, sel[p], kh, a.PG, a.KH, a.D)[d] * (float)lmq_q8_scales(vc, 1, sel[p], kh, a.PG, a.KH, a.D)[d / 32]; }
+        else for (uint p = 0; p < n; p++) acc += sc[p] * lmq_kv_get(vc, a.kv_half, 1, sel[p], kh, d, a.PG, a.KH, a.D);
         out[(size_t)h * a.D + d] = acc * invs * lmq_sigmoid(qf[(size_t)h * a.D * 2 + a.D + d]);
     }
 }

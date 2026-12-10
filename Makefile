@@ -129,7 +129,7 @@ test-chat: $(BUILD)/test-chat
 # defined before the rules that list it: prerequisites are expanded when a rule is read
 TOOLS_SRC := src/agent/tools.c src/agent/tools_net.m src/agent/http.m src/agent/mcp.c src/agent/tools_config.c src/base/json.c
 
-$(BUILD)/lmq: src/app/main.c src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/toolstream.c src/app/toolstream.h src/app/launch.c src/app/launch.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
+$(BUILD)/lmq: src/gpu/metal_src.h src/app/main.c src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/toolstream.c src/app/toolstream.h src/app/launch.c src/app/launch.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE $(INC) src/app/main.c src/app/tui.c src/app/sessions.c src/app/sampler.c src/app/snapshots.c src/app/serve.c src/app/toolstream.c src/app/launch.c src/app/modelfile.c src/agent/agent.c src/vision/vision.c src/vision/image.m src/text/chat.c $(MODEL_SRC) $(filter-out src/base/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).

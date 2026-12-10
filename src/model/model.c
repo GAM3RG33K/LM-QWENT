@@ -161,6 +161,7 @@ static uint64_t gpu_scratch_bytes(const lmq_model *m, uint32_t bind_layers) {
 }
 
 static double g_t_gwait, g_t_ghost, g_t_gcpu_total; static unsigned long g_n_gpu_tokens;
+static double g_pf_dense, g_pf_route, g_pf_fetch, g_pf_expert, g_pf_setup;   /* prefill wall time: dense half (encode + wait), host routing, expert reads, expert step wait, token setup */
 static double g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
 
@@ -615,7 +616,7 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
 }
 
 /* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
-void lmq_prof_report(void) { if (g_n_gpu_tokens) fprintf(stderr, "prof gpu: %lu tokens: encode dense half %.2f s, wait for dense half + router %.2f s, host routing + expert reads %.2f s; GPU busy: gdn layers %.2f s, attention layers %.2f s, expert step %.2f s, head %.2f s\n", g_n_gpu_tokens, g_t_ghost, g_t_gwait, g_t_gcpu_total, lmq_mtl_gpu_seconds(0), lmq_mtl_gpu_seconds(1), lmq_mtl_gpu_seconds(2), lmq_mtl_gpu_seconds(3)); if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
+void lmq_prof_report(void) { if (g_pf_dense > 0) fprintf(stderr, "prof prefill wall: token setup %.2f s, dense half %.2f s, host routing %.2f s, expert reads %.2f s, expert step %.2f s\n", g_pf_setup, g_pf_dense, g_pf_route, g_pf_fetch, g_pf_expert); if (g_n_gpu_tokens) fprintf(stderr, "prof gpu: %lu tokens: encode dense half %.2f s, wait for dense half + router %.2f s, host routing + expert reads %.2f s; GPU busy: gdn layers %.2f s, attention layers %.2f s, expert step %.2f s, head %.2f s\n", g_n_gpu_tokens, g_t_ghost, g_t_gwait, g_t_gcpu_total, lmq_mtl_gpu_seconds(0), lmq_mtl_gpu_seconds(1), lmq_mtl_gpu_seconds(2), lmq_mtl_gpu_seconds(3)); if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
 
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
@@ -823,7 +824,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
     const uint32_t n = (uint32_t)nsz, E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NE = c->n_expert, NL = m->run_layers; const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
     float *ple = malloc(n * PD * 4), *emb = malloc(E * 4);
     bool ok = ple && emb;
-    lmq_ngram_history h = s->hist; uint32_t np = s->next_pos;
+    lmq_ngram_history h = s->hist; uint32_t np = s->next_pos; double tw = wall();
     for (uint32_t t = 0; ok && t < n; t++) {
         const uint32_t tok = it[t].embd ? c->ple_image : it[t].token;
         if (tok >= c->vocab) { ok = false; break; }
@@ -836,15 +837,17 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
         if (ok) ok = lmq_gather_rows(m->nfd[m->ple_shard], m->ple_t, rows, LMQ_NGRAM_HEADS, ple + (size_t)t * PD);
         if (it[t].embd && it[t].has_rp) memcpy(g->rps_n + t * 3, it[t].rp, 12); else { g->rps_n[t * 3] = g->rps_n[t * 3 + 1] = g->rps_n[t * 3 + 2] = np; if (!it[t].embd) np++; }
     }
+    g_pf_setup += wall() - tw;
     lmq_mtl_cmd *dense = NULL;
     for (uint32_t il = 0; ok && il < NL; il++) {
-        const layer_t *L = &m->layer[il];
+        const layer_t *L = &m->layer[il]; const double tl0 = wall();
         if (!dense) {
             if (il == c->ple_layer) { lmq_mtl_sync(); for (uint32_t t = 0; ok && t < n; t++) ok = lmq_ple_apply(&m->ple, ple + (size_t)t * PD, s->ple_hist, g->streams_n + (size_t)t * HD); if (!ok) break; }
             dense = lmq_mtl_begin();
             ok = dense != NULL;
         }
         if (ok && dense) {      /* dense half of layer il */
+            lmq_mtl_set_tag(dense, L->recurrent ? 0 : 1);
             ok = lmq_mtl_enc_hc_mix_n(dense, &L->attn_mix, g->streams_n, g->cur_n, g->inj1_n, g->shc_n, n);
             const bool cpu_attn = !L->recurrent && !lmq_mtl_attn_gpu_ok(&L->attn, &s->acache[il], s->pos, n);     /* beyond the GPU kernel's range: attention blocks on the CPU, token by token (causal), rest on the GPU */
             if (ok && cpu_attn) {
@@ -862,6 +865,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
             ok = lmq_mtl_commit(dense, true); dense = NULL;
             if (!ok) break;
         }
+        const double tl1 = wall(); g_pf_dense += tl1 - tl0;
         /* host routing for every token, grouped by expert */
         uint32_t *cnt = calloc(NE, sizeof *cnt), *start = malloc((NE + 1) * sizeof *start), *fill = calloc(NE, sizeof *fill);
         size_t *ids = malloc((size_t)n * U * sizeof *ids); float *rw = malloc((size_t)n * U * sizeof *rw);
@@ -874,6 +878,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
             start[0] = 0; for (uint32_t e = 0; e < NE; e++) start[e + 1] = start[e] + cnt[e];
             for (uint32_t t = 0; t < n; t++) for (uint32_t k = 0; k < U; k++) { const uint32_t e = (uint32_t)ids[(size_t)t * U + k], i = start[e] + fill[e]++; g->tok_n[i] = t; g->dst_n[i] = t * U + k; }
         }
+        const double tl2 = wall(); g_pf_route += tl2 - tl1;
         /* make the chosen slices resident, 16 experts per batch of parallel reads. A layer touches 3 slices per expert; when the cache has fewer slots than that,
          * a later batch would evict an earlier batch's slots before the GPU used them, so each batch is then run and finished before the next is read. */
         uint32_t used[256], nused = 0; uint32_t slots[256][3]; uint32_t types[3] = { 0, 0, 0 };
@@ -897,6 +902,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
                 if (!ok) { if (cb) lmq_mtl_commit(cb, false); } else { ok = lmq_mtl_commit(cb, true); }
             }
         }
+        const double tl3 = wall(); g_pf_fetch += tl3 - tl2;
         if (ok) {
             lmq_mtl_moe_slab sl = { types[0], types[1], types[2], g->slab, g->slot_bytes };
             lmq_mtl_cmd *c2 = lmq_mtl_begin(); lmq_mtl_set_tag(c2, 2);
@@ -906,6 +912,7 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
             if (!ok) { if (c2) lmq_mtl_commit(c2, false); }
             else ok = lmq_mtl_commit(c2, false);
         }
+        g_pf_expert += wall() - tl3;
         free(cnt); free(start); free(fill); free(ids); free(rw);
     }
     lmq_mtl_sync();
