@@ -854,7 +854,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             char path[1500]; snprintf(path, sizeof path, "%s/%016llx.lmqsnap", S->sdir, (unsigned long long)prefix_hash(S->m, S->ids, pfx));
             FILE *f = fopen(path, "rb"); const double ts = now();
             if (f) { fclose(f);
-                if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; how = "snapshot"; fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
+                if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; reused = pfx; how = "snapshot"; fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
                 else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; }
             } else {
                 failed = prefill_to(S, S->ids, pfx, &o, tp, npr);
@@ -862,7 +862,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             }
         }
     }
-    const size_t from = S->nfed; reused = from;
+    const size_t from = S->nfed;
     if (failed == PF_OK) failed = prefill_to(S, S->ids, npr - 1, &o, tp, npr - from);
     if (failed == PF_OK && cfg->checkpoints && npr - 1 >= CHECKPOINT_MIN_TOKENS && !(S->ck_n == npr - 1 && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids))) {
         const double ts = now();
