@@ -260,7 +260,7 @@ int64_t lmq_chat_render(const lmq_tokenizer *tok, const lmq_chat_msg *msgs, size
 
 /* ---------------- reading tool calls out of a reply ---------------- */
 
-static const char *schema_type(const char *const *tools, size_t nt, const char *fname, const char *key) {
+const char *lmq_chat_schema_type(const char *const *tools, size_t nt, const char *fname, const char *key) {
     static char buf[32];
     for (size_t t = 0; t < nt; t++) {
         lmq_json *j = lmq_json_parse(tools[t], strlen(tools[t]), NULL, 0); if (!j) continue;
@@ -312,7 +312,7 @@ int lmq_chat_parse_tool_calls(const char *text, size_t len, const char *const *t
             const char *vs = ke + 1, *ve = pe;
             if (vs < ve && *vs == '\n') vs++;
             if (ve > vs && ve[-1] == '\n') ve--;
-            const char *ty = schema_type(tools, nt, name, key);
+            const char *ty = lmq_chat_schema_type(tools, nt, name, key);
             lmq_json *val = NULL; char je[100];
             if (ty && !strcmp(ty, "string")) val = lmq_json_new_string(vs, (size_t)(ve - vs));
             else { val = lmq_json_parse(vs, (size_t)(ve - vs), je, sizeof je);

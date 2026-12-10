@@ -14,6 +14,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,10 +22,13 @@
 #include "chat.h"
 #include "json.h"
 #include "snapshots.h"
+#include "toolstream.h"
 
 #define MAX_BODY (64u << 20)
 #define MAX_STOPS 8
 #define CHECKPOINT_MIN_TOKENS 512
+#define GRID_TOKENS 4096                  /* a session snapshot is kept every this many prompt tokens (*.lmqgrid), so a long prompt or a resumed chat restarts from the nearest one */
+#define GRID_MIN_FREE (4ull << 30)       /* no grid snapshots when the disk has less free space than this */
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -38,6 +42,7 @@ typedef struct {
     int32_t stop_id, eos_id;
     lmq_session *s;                 /* the live session */
     int32_t *fed; size_t nfed;      /* tokens the live session has processed */
+    size_t gen_a;                   /* fed[gen_a..nfed) is the last reply, as the model emitted it */
     int32_t *ids;                   /* scratch: the rendered prompt */
     int32_t *ck_ids; size_t ck_n;   /* tokens covered by the checkpoint file */
     char ck_path[1500];
@@ -357,11 +362,52 @@ static bool peer_closed(int fd) {
     return r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR);
 }
 
-static void drop_session(server *S) { lmq_session_free(S->s); S->s = NULL; S->nfed = 0; }
+static void drop_session(server *S) { lmq_session_free(S->s); S->s = NULL; S->nfed = 0; S->gen_a = 0; }
+
+/* The next request rebuilds the last reply from text, and the model's own tokens for that text are not always the
+ * tokens the tokenizer would pick (a long reply nearly always has a few such spots). When the text is the same, the
+ * live session is still right: put the tokens the session holds into the prompt in place of the retokenized ones, so
+ * the reply is not read again. Returns true when the prompt was changed. */
+static bool adopt_generated(server *S, size_t *npr) {
+    const size_t a = S->gen_a, n = *npr;
+    if (!S->s || a == 0 || S->nfed <= a || n <= a) return false;
+    const size_t cp = common_prefix(S->fed, S->nfed, S->ids, n);
+    if (cp >= S->nfed || cp < a) return false;                      /* identical (nothing to do) or the history changed before the reply */
+    size_t gi = a, j = a; char gp[256], np[256];           /* walk both token lists by their bytes */
+    int64_t gl = 0, nl = 0; size_t go = 0, no = 0;
+    while (gi < S->nfed || go < (size_t)gl) {
+        if (go == (size_t)gl) { gl = lmq_tokenizer_piece(S->tok, S->fed[gi++], true, gp, sizeof gp); go = 0; if (gl < 0) return false; if (gl == 0) continue; }
+        if (no == (size_t)nl) { if (j >= n) return false; nl = lmq_tokenizer_piece(S->tok, S->ids[j++], true, np, sizeof np); no = 0; if (nl < 0) return false; if (nl == 0) continue; }
+        const size_t m = (size_t)(gl - (int64_t)go) < (size_t)(nl - (int64_t)no) ? (size_t)(gl - (int64_t)go) : (size_t)(nl - (int64_t)no);
+        if (memcmp(gp + go, np + no, m)) { fprintf(stderr, "  reuse: the history text differs from the last reply (token %zu); reading it again\n", cp); return false; }
+        go += m; no += m;
+    }
+    if (no != (size_t)nl) return false;                              /* the prompt token ends inside the reply's last token */
+    const size_t tail = n - j;
+    if (S->nfed + tail >= S->window) return false;
+    memmove(S->ids + S->nfed, S->ids + j, tail * sizeof *S->ids);
+    memcpy(S->ids + a, S->fed + a, (S->nfed - a) * sizeof *S->ids);
+    fprintf(stderr, "  reuse: the last reply (%zu tokens) is kept as the model wrote it; the prompt tokenizes it differently from token %zu on\n", S->nfed - a, cp);
+    *npr = S->nfed + tail; return true;
+}
 
 static void progress_note(out_ctx *o, const char *what, size_t done, size_t total) {
     if (o->stream && o->alive && o->api == 1) { aevent(o, "ping", jobj_type("ping")); return; }
     if (o->stream && o->alive) { char b[96]; int k = snprintf(b, sizeof b, ": %s %zu/%zu\n\n", what, done, total); if (!send_all(o->fd, b, (size_t)k)) o->alive = false; }
+}
+
+static uint64_t prefix_hash(const lmq_model *m, const int32_t *ids, size_t n);
+static unsigned long long grid_cap_bytes(void) { const char *e = getenv("LMQ_GRID_CAP_MB"); long long mb = e ? atoll(e) : 3072; return mb > 0 ? (unsigned long long)mb << 20 : 0; }
+static void grid_path(const server *S, uint64_t h, size_t n, char *out, size_t cap) { snprintf(out, cap, "%s/%016llx-%zu.lmqgrid", S->sdir, (unsigned long long)h, n); }
+static bool grid_on(const server *S) { return S->cfg->checkpoints && S->have_sdir && grid_cap_bytes() > 0; }
+/* the longest snapshot on disk for a prefix of ids that is longer than `above` and at most `limit` tokens; 0 when none */
+static size_t grid_find(const server *S, const int32_t *ids, size_t limit, size_t above) {
+    uint64_t hh = 1469598103934665603ull ^ lmq_model_snapshot_id(S->m); size_t best = 0; char path[1500];
+    for (size_t q = 0; q < limit; q++) {
+        hh ^= (uint32_t)ids[q]; hh *= 1099511628211ull;
+        if ((q + 1) % GRID_TOKENS == 0 && q + 1 > above) { grid_path(S, hh, q + 1, path, sizeof path); if (access(path, R_OK) == 0) best = q + 1; }
+    }
+    return best;
 }
 
 enum { PF_OK = 0, PF_ABORT = 1, PF_FAIL = 2 };     /* PF_ABORT: the client left or the server is stopping; the session still matches `fed` */
@@ -371,10 +417,15 @@ static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, 
     while (S->nfed < target) {
         if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; return PF_ABORT; }
         size_t run = target - S->nfed; if (run > LMQ_PREFILL_BLOCK) run = LMQ_PREFILL_BLOCK;
+        const bool grid = grid_on(S); if (grid) { const size_t to_edge = GRID_TOKENS - S->nfed % GRID_TOKENS; if (run > to_edge) run = to_edge; }
         lmq_prefill_item items[LMQ_PREFILL_BLOCK];
         for (size_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[S->nfed + b], NULL, false, { 0, 0, 0 } };
         if (!lmq_prefill(S->m, S->s, items, run)) return PF_FAIL;
         memcpy(S->fed + S->nfed, ids + S->nfed, run * sizeof *ids); S->nfed += run;
+        if (grid && S->nfed % GRID_TOKENS == 0 && lmq_snap_free_bytes(S->sdir) > GRID_MIN_FREE) {
+            char path[1500]; grid_path(S, prefix_hash(S->m, ids, S->nfed), S->nfed, path, sizeof path);
+            if (access(path, R_OK) != 0) { const double ts = now(); if (lmq_session_save(S->s, path)) { lmq_snap_prune_bytes(S->sdir, ".lmqgrid", grid_cap_bytes()); if (S->nfed >= 8192) fprintf(stderr, "\n  snapshot at %zu tokens (%.2f s)\n", S->nfed, now() - ts); } else remove(path); }
+        }
         if (total_new > LMQ_PREFILL_BLOCK) {
             const double dt = now() - t0, done = (double)(S->nfed - first);
             fprintf(stderr, "\r  prompt %zu/%zu tokens  %.0f tok/s   ", S->nfed, target, dt > 0 ? done / dt : 0.0);
@@ -476,6 +527,56 @@ static void r_call(out_ctx *o, const char *id, const char *call_id, const char *
     if (!o->items) o->items = lmq_json_new_array();
     lmq_json_array_push(o->items, json_clone(item));
     e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", item); revent(o, "response.output_item.done", e);
+}
+
+/* ---- tool calls streamed while the model writes them (toolstream.c) ---- */
+typedef struct { out_ctx *o; server *S; char cid[8][40]; char fid[8][48]; char name[8][64]; } ts_ctx;
+
+static void tsx_start(void *c, int i, const char *name) {
+    ts_ctx *t = c; out_ctx *o = t->o; const int k = i & 7; snprintf(t->name[k], sizeof t->name[k], "%s", name);
+    if (o->api == 1) {
+        a_close_block(o);
+        gen_id(t->cid[k], sizeof t->cid[k], "toolu_", t->S->n_requests * 64 + (unsigned long)i);
+        lmq_json *b = jobj_type("tool_use"); lmq_json_object_set(b, "id", jstr(t->cid[k])); lmq_json_object_set(b, "name", jstr(name)); lmq_json_object_set(b, "input", lmq_json_new_object());
+        a_open_block(o, b); o->blk_kind = 2;
+    } else if (o->api == 2) {
+        r_close(o);
+        gen_id(t->cid[k], sizeof t->cid[k], "call_", t->S->n_requests * 64 + (unsigned long)i); snprintf(t->fid[k], sizeof t->fid[k], "fc_%s", t->cid[k] + 5);
+        o->blk++; o->blk_kind = 2; o->bl = 0;
+        lmq_json *e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", r_item_call(t->fid[k], t->cid[k], name, "", false)); revent(o, "response.output_item.added", e);
+    } else {
+        gen_id(t->cid[k], sizeof t->cid[k], "call_", t->S->n_requests * 64 + (unsigned long)i);
+        lmq_json *arr = lmq_json_new_array(), *tc = lmq_json_new_object(), *fn = lmq_json_new_object();
+        lmq_json_object_set(tc, "index", lmq_json_new_int(i)); lmq_json_object_set(tc, "id", jstr(t->cid[k])); lmq_json_object_set(tc, "type", jstr("function"));
+        lmq_json_object_set(fn, "name", jstr(name)); lmq_json_object_set(fn, "arguments", jstr("")); lmq_json_object_set(tc, "function", fn); lmq_json_array_push(arr, tc);
+        size_t len; char *ch = make_chunk(o->id, o->created, o->model, NULL, NULL, NULL, 0, arr, NULL, &len); if (ch) { sse(o, ch, len); free(ch); }
+    }
+}
+static void tsx_args(void *c, int i, const char *f, size_t n) {
+    ts_ctx *t = c; out_ctx *o = t->o; const int k = i & 7;
+    if (o->api == 1) { a_delta(o, "input_json_delta", "partial_json", f, n); return; }
+    if (o->api == 2) {
+        if (o->bl + n + 1 > o->bcap) { o->bcap = (o->bl + n + 1) * 2; o->btxt = realloc(o->btxt, o->bcap); }
+        if (!o->btxt) { o->bl = 0; o->bcap = 0; return; }
+        memcpy(o->btxt + o->bl, f, n); o->bl += n; o->btxt[o->bl] = 0;
+        lmq_json *e = lmq_json_new_object(); jset_s(e, "item_id", t->fid[k]); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "delta", lmq_json_new_string(f, n)); revent(o, "response.function_call_arguments.delta", e);
+        return;
+    }
+    lmq_json *arr = lmq_json_new_array(), *tc = lmq_json_new_object(), *fn = lmq_json_new_object();
+    lmq_json_object_set(tc, "index", lmq_json_new_int(i)); lmq_json_object_set(fn, "arguments", lmq_json_new_string(f, n)); lmq_json_object_set(tc, "function", fn); lmq_json_array_push(arr, tc);
+    size_t len; char *ch = make_chunk(o->id, o->created, o->model, NULL, NULL, NULL, 0, arr, NULL, &len); if (ch) { sse(o, ch, len); free(ch); }
+}
+static void tsx_end(void *c, int i) {
+    ts_ctx *t = c; out_ctx *o = t->o; const int k = i & 7;
+    if (o->api == 1) { a_close_block(o); return; }
+    if (o->api != 2) return;
+    const char *args = o->btxt ? o->btxt : "{}"; lmq_json *e;
+    e = lmq_json_new_object(); jset_s(e, "item_id", t->fid[k]); jset_i(e, "output_index", o->blk); jset_s(e, "arguments", args); revent(o, "response.function_call_arguments.done", e);
+    lmq_json *item = r_item_call(t->fid[k], t->cid[k], t->name[k], args, true);
+    if (!o->items) o->items = lmq_json_new_array();
+    lmq_json_array_push(o->items, json_clone(item));
+    e = lmq_json_new_object(); jset_i(e, "output_index", o->blk); lmq_json_object_set(e, "item", item); revent(o, "response.output_item.done", e);
+    o->blk_kind = -1; o->bl = 0;
 }
 
 /* Responses request -> OpenAI-format request */
@@ -695,8 +796,9 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         send_error(fd, 400, "invalid_request_error", ok && (np == LMQ_TOK_ERR_SMALL || np >= (int64_t)S->window - 1) ? "context_length_exceeded" : NULL, msg);
         goto cleanup;
     }
-    const size_t npr = (size_t)np;
+    size_t npr = (size_t)np;
     if (count_only) { lmq_json *r = lmq_json_new_object(); lmq_json_object_set(r, "input_tokens", lmq_json_new_int((int64_t)npr)); send_json_obj(fd, 200, r); goto cleanup; }
+    adopt_generated(S, &npr);
     int budget = max_tokens; if ((size_t)budget > S->window - npr) budget = (int)(S->window - npr);
 
     char id[64]; gen_id(id, sizeof id, api == 1 ? "msg_" : api == 2 ? "resp_" : "chatcmpl-", ++S->n_requests);
@@ -729,7 +831,14 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         S->s = lmq_session_new(S->m);
         if (!S->s) { if (stream) { /* headers are out already */ } else send_error(fd, 500, "server_error", NULL, "out of memory"); goto cleanup; }
         how = "fresh";
-        if (cfg->checkpoints && S->ck_n >= 1 && S->ck_n < npr && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids)) {
+        const size_t ckn = cfg->checkpoints && S->ck_n >= 1 && S->ck_n < npr && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids) ? S->ck_n : 0;
+        const size_t gn = grid_on(S) ? grid_find(S, S->ids, npr - 1, ckn) : 0;
+        if (gn > ckn) {
+            char path[1500]; grid_path(S, prefix_hash(S->m, S->ids, gn), gn, path, sizeof path); const double ts = now();
+            if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, gn * sizeof *S->fed); S->nfed = gn; how = "snapshot"; utimes(path, NULL); if (gn >= 8192) fprintf(stderr, "  session restored from a snapshot (%zu tokens, %.2f s)\n", gn, now() - ts); }
+            else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; remove(path); }
+        }
+        if (S->nfed == 0 && ckn) {
             if (lmq_session_load(S->s, S->ck_path)) { memcpy(S->fed, S->ids, S->ck_n * sizeof *S->fed); S->nfed = S->ck_n; how = "checkpoint"; }
             else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; }
         }
@@ -775,8 +884,11 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     size_t rcap = 1 << 16, rl = 0; char *reply = malloc(rcap); splitter sp = { think ? 0 : 1, 0, false };
     if (!reply) { drop_session(S); goto cleanup; }
     int gen = 0; bool hit_stop = false, hit_eos = false, gone = false;
+    ts_ctx tsc; memset(&tsc, 0, sizeof tsc); const lmq_ts_events tsev = { tsx_start, tsx_args, tsx_end }; lmq_toolstream *ts = NULL; size_t tstart = 0;
     const double tg = now();
+    S->gen_a = S->nfed;
     for (; gen < budget; gen++) {
+        if ((gen & 7) == 0 && o.alive && peer_closed(fd)) o.alive = false;      /* the client left: stop writing a reply nobody reads */
         if (g_stop || !o.alive) { gone = true; break; }
         const uint32_t next = lmq_sample(&smp, S->logits, S->vocab, S->scratch, S->idx);
         if ((int32_t)next == S->stop_id || (int32_t)next == S->eos_id) { hit_eos = true; break; }
@@ -786,12 +898,18 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             memcpy(reply + rl, piece, (size_t)pn); rl += (size_t)pn; reply[rl] = 0;
             for (size_t k = 0; k < n_stops && !hit_stop; k++) { const size_t sl = strlen(stops[k]); if (rl >= sl && !memcmp(reply + rl - sl, stops[k], sl)) { rl -= sl; reply[rl] = 0; hit_stop = true; } }
             if (stream) split_poll(&sp, reply, rl, false, emit_delta, &o);
+            if (stream && sp.phase == 2) {          /* a tool call is being written: pass it on as it comes */
+                if (!ts) { tsc.o = &o; tsc.S = S; ts = lmq_ts_new((const char *const *)schemas, ns, &tsev, &tsc); tstart = sp.rs; }
+                if (ts) lmq_ts_feed(ts, reply + tstart, rl - tstart, false);
+            }
             if (hit_stop) break;
         }
         if (!lmq_forward(S->m, S->s, next, S->full, S->logits)) { fprintf(stderr, "\nforward failed while generating\n"); drop_session(S); gone = true; break; }
         S->fed[S->nfed++] = (int32_t)next;
     }
     const double gen_s = now() - tg;
+    if (ts && !gone) lmq_ts_feed(ts, reply + tstart, rl - tstart, true);
+    const bool streamed_calls = ts && lmq_ts_calls(ts) > 0;
     const bool length = !hit_stop && !hit_eos && !gone && gen >= budget;
 
     /* ---- the finished reply: reasoning, answer, tool calls ---- */
@@ -806,7 +924,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         if (nc < 0) { fprintf(stderr, "  malformed tool call (%s); returned as text\n", perr); nc = 0; before = NULL; calls = NULL; }
         const char *content_src = nc > 0 && before ? before : answer ? answer : "";
         size_t ca = 0, cb = strlen(content_src); while (ca < cb && isspace((unsigned char)content_src[ca])) ca++; while (cb > ca && isspace((unsigned char)content_src[cb - 1])) cb--;
-        const char *finish = nc > 0 ? "tool_calls" : length ? "length" : "stop";
+        const char *finish = nc > 0 || streamed_calls ? "tool_calls" : length ? "length" : "stop";
 
         lmq_json *tcj = nc > 0 ? lmq_json_new_array() : NULL;
         for (int i = 0; i < nc; i++) {
@@ -822,7 +940,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             if (stream) {
                 split_poll(&sp, reply, rl, true, emit_delta, &o);
                 r_close(&o);
-                for (int i = 0; i < nc; i++) { char fid[48]; snprintf(fid, sizeof fid, "fc_%s", cids[i] + 5); r_call(&o, fid, cids[i], calls[i].name, calls[i].arguments); }
+                for (int i = 0; i < nc && !streamed_calls; i++) { char fid[48]; snprintf(fid, sizeof fid, "fc_%s", cids[i] + 5); r_call(&o, fid, cids[i], calls[i].name, calls[i].arguments); }
                 lmq_json *e = lmq_json_new_object(); lmq_json_object_set(e, "response", r_response(&o, "completed", o.items ? o.items : NULL, r_usage(npr, (size_t)gen, reused))); o.items = NULL;
                 revent(&o, "response.completed", e);
             } else {
@@ -834,14 +952,14 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             }
             free(cids);
         } else if (api == 1) {
-            const char *stop_reason = nc > 0 ? "tool_use" : length ? "max_tokens" : hit_stop ? "stop_sequence" : "end_turn";
+            const char *stop_reason = nc > 0 || streamed_calls ? "tool_use" : length ? "max_tokens" : hit_stop ? "stop_sequence" : "end_turn";
             char (*tids)[40] = nc > 0 ? calloc((size_t)nc, sizeof *tids) : NULL;
             for (int i = 0; i < nc; i++) gen_id(tids[i], sizeof tids[i], "toolu_", S->n_requests * 64 + (unsigned long)i);
             lmq_json *usage = lmq_json_new_object();
             if (stream) {
                 split_poll(&sp, reply, rl, true, emit_delta, &o);
                 a_close_block(&o);
-                for (int i = 0; i < nc; i++) {
+                for (int i = 0; i < nc && !streamed_calls; i++) {
                     lmq_json *b = jobj_type("tool_use"); lmq_json_object_set(b, "id", jstr(tids[i])); lmq_json_object_set(b, "name", jstr(calls[i].name)); lmq_json_object_set(b, "input", lmq_json_new_object());
                     a_open_block(&o, b); o.blk_kind = 2;
                     a_delta(&o, "input_json_delta", "partial_json", calls[i].arguments, strlen(calls[i].arguments));
@@ -869,7 +987,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         } else if (stream) {
             split_poll(&sp, reply, rl, true, emit_delta, &o);
             size_t len; char *c;
-            if (tcj) { c = make_chunk(id, o.created, o.model, NULL, NULL, NULL, 0, tcj, NULL, &len); tcj = NULL; if (c) { sse(&o, c, len); free(c); } }
+            if (tcj && !streamed_calls) { c = make_chunk(id, o.created, o.model, NULL, NULL, NULL, 0, tcj, NULL, &len); tcj = NULL; if (c) { sse(&o, c, len); free(c); } }
             c = make_chunk(id, o.created, o.model, NULL, NULL, NULL, 0, NULL, finish, &len); if (c) { sse(&o, c, len); free(c); }
             if (include_usage) {
                 lmq_json *u = lmq_json_new_object(); lmq_json_object_set(u, "id", jstr(id)); lmq_json_object_set(u, "object", jstr("chat.completion.chunk")); lmq_json_object_set(u, "created", lmq_json_new_int(o.created)); lmq_json_object_set(u, "model", jstr(o.model));
@@ -895,7 +1013,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     }
     fprintf(stderr, "\r  %s %s: prompt %zu tokens (%zu reused, %s), read %zu in %.1f s; reply %d tokens in %.1f s (%.1f tok/s)%s\n",
             id, stream ? "stream" : "json", npr, reused, how, npr - reused, prefill_s, gen, gen_s, gen_s > 0 ? gen / gen_s : 0.0, gone ? " [client gone or stopped]" : "");
-    free(reply); free(o.btxt); lmq_json_free(o.items);
+    lmq_ts_free(ts); free(reply); free(o.btxt); lmq_json_free(o.items);
 cleanup:
     for (size_t i = 0; i < n_stops; i++) free(stops[i]);
     if (schemas) { for (size_t i = 0; i < ns; i++) free(schemas[i]); free(schemas); }

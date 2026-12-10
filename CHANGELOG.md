@@ -14,6 +14,10 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 
 ### Server
+- Tool calls stream while the model writes them (name first, then the arguments in pieces) on all three endpoints, so clients show a long `write` call growing instead of waiting for it to finish. The tool-call reader is `src/app/toolstream.c`, checked against the whole-text parser at many chunk sizes (`tests/unit/toolstream.c`).
+- A client that disconnects during generation stops it within 8 tokens (a long buffered tool call used to run to the end and block the next request, which then timed out).
+- The last reply is kept as the model wrote it when only its tokenization differs from the rebuilt prompt, instead of being read again.
+- Snapshot grid: the session is saved every 4096 prompt tokens (3 GB cap, `LMQ_GRID_CAP_MB`), and a long prompt or a resumed chat restores the longest matching one.
 - The server sends no CORS headers and, when bound to loopback, rejects requests whose Host header is not localhost (DNS-rebinding guard).
 - `lmq serve`: OpenAI-compatible `/v1/chat/completions` with streaming, tool calls, reasoning content, usage with cached-token counts, stop sequences and per-request sampling and effort. One live session with prefix reuse, a rolling checkpoint and the shared system-prompt snapshot. Works with opencode and pi; see docs/SERVER.md.
 - Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`) endpoints.

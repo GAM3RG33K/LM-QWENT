@@ -57,6 +57,9 @@ int64_t lmq_chat_render_text(const lmq_chat_msg *msgs, size_t n, const lmq_chat_
 /* ---- reading tool calls out of a model reply ---- */
 typedef struct { char *name; char *arguments; /* JSON object text, Python formatting */ } lmq_parsed_call;
 
+/* JSON schema type of parameter `key` of tool `fname` ("string", "integer", ...; "?" when the schema does not say; NULL for an unknown tool). The result is valid until the next call. */
+const char *lmq_chat_schema_type(const char *const *tools, size_t nt, const char *fname, const char *key);
+
 /* Splits an assistant reply into the text before the first <tool_call> and the calls it
  * contains, in the model's format:
  *   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>

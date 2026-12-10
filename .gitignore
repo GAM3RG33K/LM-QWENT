@@ -69,6 +69,7 @@
 !/scripts/guarded_run.sh
 !/docs/DESIGN-TOOLS.md
 !/docs/CHAT.md
+!/docs/SERVER.md
 !/scripts/download_tui.py
 !/scripts/replay_qwen4_routes.py
 !/scripts/capture_qwen4_routes.py

@@ -23,7 +23,7 @@ $(BUILD)/lmq-replay: dev/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/unit/budget.c src/base/budget.c src/base/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) tests/unit/budget.c src/base/budget.c -o $@
 
-test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-toolstream $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
 	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
@@ -33,6 +33,7 @@ test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-agent $(BUILD)/t
 	$(BUILD)/test-attn
 	$(BUILD)/test-kvpage
 	$(BUILD)/test-json tests/fixtures/json_cases.txt
+	$(BUILD)/test-toolstream
 	$(BUILD)/test-agent
 	$(BUILD)/test-tools tests/fixtures/mock_server.py
 	$(BUILD)/test-mcp tests/fixtures/mock_server.py tests/fixtures/mock_mcp_stdio.py
@@ -128,8 +129,8 @@ test-chat: $(BUILD)/test-chat
 # defined before the rules that list it: prerequisites are expanded when a rule is read
 TOOLS_SRC := src/agent/tools.c src/agent/tools_net.m src/agent/http.m src/agent/mcp.c src/agent/tools_config.c src/base/json.c
 
-$(BUILD)/lmq: src/app/main.c src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/launch.c src/app/launch.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
-	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE $(INC) src/app/main.c src/app/tui.c src/app/sessions.c src/app/sampler.c src/app/snapshots.c src/app/serve.c src/app/launch.c src/app/modelfile.c src/agent/agent.c src/vision/vision.c src/vision/image.m src/text/chat.c $(MODEL_SRC) $(filter-out src/base/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
+$(BUILD)/lmq: src/app/main.c src/app/tui.c src/app/tui.h src/app/sessions.c src/app/sessions.h src/app/sampler.c src/app/sampler.h src/app/snapshots.c src/app/snapshots.h src/app/serve.c src/app/serve.h src/app/toolstream.c src/app/toolstream.h src/app/launch.c src/app/launch.h src/app/modelfile.c src/app/modelfile.h src/agent/agent.c src/vision/vision.c src/vision/image.m $(MODEL_SRC) $(TOOLS_SRC) src/text/chat.c src/model/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc -D_DARWIN_C_SOURCE $(INC) src/app/main.c src/app/tui.c src/app/sessions.c src/app/sampler.c src/app/snapshots.c src/app/serve.c src/app/toolstream.c src/app/launch.c src/app/modelfile.c src/agent/agent.c src/vision/vision.c src/vision/image.m src/text/chat.c $(MODEL_SRC) $(filter-out src/base/json.c,$(TOOLS_SRC)) $(METAL_LIBS) -framework Accelerate -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -lm -o $@
 
 # Reference comparison tool for the scheduled full-model session (loads the whole model twice).
 $(BUILD)/lmq-compare: tests/reference/compare.c src/text/chat.c $(MODEL_SRC) src/model/model.h | $(BUILD)
@@ -155,6 +156,9 @@ $(BUILD)/lmq-layerwise: tests/model/layerwise.c $(MODEL_SRC) src/model/model.h |
 
 $(BUILD)/test-mtp: tests/model/mtp.c src/text/chat.c $(MODEL_SRC) src/model/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/mtp.c src/text/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
+$(BUILD)/test-toolstream: tests/unit/toolstream.c src/app/toolstream.c src/app/toolstream.h src/text/chat.c src/base/json.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) tests/unit/toolstream.c src/app/toolstream.c src/text/chat.c src/text/tokenizer.c src/format/gguf.c src/base/json.c -lm -o $@
 
 $(BUILD)/test-json: tests/unit/json.c src/base/json.c src/base/json.h tests/fixtures/json_cases.txt | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) tests/unit/json.c src/base/json.c -lm -o $@
