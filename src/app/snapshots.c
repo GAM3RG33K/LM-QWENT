@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
+#include <unistd.h>
 
 bool lmq_snap_dir_path(const char *dir, char *out, size_t cap) {
     const char *h = getenv("HOME");
@@ -19,10 +20,12 @@ bool lmq_snap_dir_path(const char *dir, char *out, size_t cap) {
     return mkdir(tmp, 0755) == 0 || errno == EEXIST;
 }
 /* keep the newest few snapshots (each is tens to hundreds of MB) */
-void lmq_snap_prune(const char *dir, int keep) {
+void lmq_snap_prune(const char *dir, int keep) { lmq_snap_prune_ext(dir, ".lmqsnap", keep); }
+void lmq_snap_prune_ext(const char *dir, const char *ext, int keep) {
+    const size_t xl = strlen(ext);
     DIR *d = opendir(dir); if (!d) return;
     typedef struct { char name[300]; time_t t; } snap_ent; snap_ent e[256]; int n = 0; struct dirent *de;
-    while ((de = readdir(d)) && n < 256) { size_t l = strlen(de->d_name); if (l > 9 && !strcmp(de->d_name + l - 8, ".lmqsnap")) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, de->d_name); struct stat sb; if (!stat(p, &sb)) { snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n++].t = sb.st_mtime; } } }
+    while ((de = readdir(d)) && n < 256) { size_t l = strlen(de->d_name); if (l > xl && !strcmp(de->d_name + l - xl, ext)) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, de->d_name); struct stat sb; if (!stat(p, &sb)) { snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n++].t = sb.st_mtime; } } }
     closedir(d);
     for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (e[j].t > e[i].t) { snap_ent x = e[i]; e[i] = e[j]; e[j] = x; }
     for (int i = keep; i < n; i++) { char p[1500]; snprintf(p, sizeof p, "%s/%s", dir, e[i].name); remove(p); }
@@ -90,7 +93,7 @@ void lmq_snap_register(const char *dir, const char *model_dir, const char *name,
 size_t lmq_snap_tools(const char *dir, const char *model_dir, lmq_snap_tool *out, size_t cap) {
     manifest_line *m = malloc(64 * sizeof *m); if (!m) return 0;
     const size_t n = manifest_read(dir, m, 64); size_t k = 0; const char *md = model_dir ? model_dir : "";
-    for (size_t i = 0; i < n && k < cap; i++) { if (strcmp(m[i].model, md)) continue; snprintf(out[k].name, sizeof out[k].name, "%s", m[i].name); snprintf(out[k].version, sizeof out[k].version, "%s", m[i].version); out[k].tokens = m[i].tokens; out[k].when = m[i].when; k++; }
+    for (size_t i = 0; i < n && k < cap; i++) { if (strcmp(m[i].model, md)) continue; snprintf(out[k].name, sizeof out[k].name, "%s", m[i].name); snprintf(out[k].version, sizeof out[k].version, "%s", m[i].version); out[k].tokens = m[i].tokens; out[k].when = m[i].when; out[k].hash = m[i].hash; k++; }
     free(m); return k;
 }
 
@@ -106,3 +109,5 @@ const char *lmq_snap_canon(const char *dir, char *out, size_t cap) {
     if (!dir || !realpath(dir, tmp)) { snprintf(out, cap, "%s", dir ? dir : ""); return out; }
     snprintf(out, cap, "%s", tmp); return out;
 }
+
+bool lmq_snap_exists(const char *dir, unsigned long long hash) { char p[1500]; snprintf(p, sizeof p, "%s/%016llx.lmqsnap", dir, hash); return access(p, F_OK) == 0; }

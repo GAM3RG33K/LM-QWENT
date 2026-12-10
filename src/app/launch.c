@@ -272,6 +272,22 @@ static void tool_version(const char *bin, char *out, size_t cap) {
     pclose(p);
 }
 
+
+/* before a tool starts: say whether its system prompt is already prepared */
+static void launch_hint(const char *tool, const char *bin, const char *model_dir) {
+    if (!model_dir) return;
+    char sd[1100], canon[1100]; if (!lmq_snap_dir_path(NULL, sd, sizeof sd)) return; lmq_snap_canon(model_dir, canon, sizeof canon);
+    lmq_snap_tool t[16]; const size_t n = lmq_snap_tools(sd, canon, t, 16);
+    char ver[64]; tool_version(bin, ver, sizeof ver);
+    if (!n) { fprintf(stderr, "launch: no warm-up on record. The first request reads %s's system prompt in full (about 2 to 4 minutes); `lmq warm-up` prepares every installed tool once. Going on without it.\n", tool); return; }
+    for (size_t i = 0; i < n; i++) if (!strcmp(t[i].name, tool)) {
+        if (ver[0] && t[i].version[0] && strcmp(ver, t[i].version)) fprintf(stderr, "launch: %s is %s now; its warm-up was made with %s. If the prompt changed, the first request reads it again; `lmq warm-up %s` refreshes it.\n", tool, ver, t[i].version, tool);
+        else if (!lmq_snap_exists(sd, t[i].hash)) fprintf(stderr, "launch: the warm-up snapshot of %s is gone (cleared or replaced); `lmq warm-up %s` rebuilds it.\n", tool, tool);
+        return;
+    }
+    fprintf(stderr, "launch: %s has not been warmed up yet: `lmq warm-up %s` reads its system prompt ahead of time.\n", tool, tool);
+}
+
 static int launch_core(const char *client, const launch_opts *o) {
     const int port = o->port; const char *model_dir = o->model_dir, *mf_arg = o->mf_arg; const char **serve_args = o->serve_args; const int nsa = o->nsa; int cargc = o->cargc; char **cargv = o->cargv;
     const client_info *ci = NULL; for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) if (!strcmp(client, CLIENTS[i].name)) ci = &CLIENTS[i];
@@ -345,6 +361,11 @@ static int launch_core(const char *client, const launch_opts *o) {
     for (int i = 0; i < cargc && n < 62; i++) args[n++] = cargv[i];
     args[n] = NULL;
     if (occfg[0]) setenv("OPENCODE_CONFIG", occfg, 1);
+    if (!o->warm) {
+        char *md_alloc = NULL; const char *md = o->model_dir;          /* not the local model_dir: it may point at a string freed after the server started */
+        if (!md) { lmq_modelfile mf; char mp[1100]; if (load_modelfile(mf_arg, &mf, mp, sizeof mp) && mf.model_dir[0]) { md_alloc = strdup(mf.model_dir); md = md_alloc; } }
+        launch_hint(ci->name, ci->bin, md); free(md_alloc);
+    }
     if (!o->warm) fprintf(stderr, "launch: %s -> lmq serve on port %d\n", ci->name, port);
     int status = 0;
     const pid_t child = fork();
@@ -405,14 +426,15 @@ int lmq_launch(int argc, char **argv) {
 /* lmq warm-up [TOOL...]: for each installed tool, start the server in warm mode, let the tool send its first request (non-interactive), save the snapshot of its system prompt and tool list */
 int lmq_warm(int argc, char **argv) {
     const char *model_dir = getenv("LMQ_MODEL_DIR"), *mf_arg = NULL; int port = 8080; bool port_given = false;
-    const char *serve_args[32]; int nsa = 0; const char *want[8]; int nw = 0;
+    const char *serve_args[32]; int nsa = 0; const char *want[8]; int nw = 0; bool force = false;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); port_given = true; }
         else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
         else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
+        else if (!strcmp(argv[i], "--force")) force = true;
         else if (argv[i][0] != '-' && nw < 8) want[nw++] = argv[i];
-        else { fprintf(stderr, "usage: lmq warm-up [pi|opencode|claude|codex]... [--model DIR] [--port N] [--modelfile FILE] [--serve-arg ARG]...\n"); return 2; }
+        else { fprintf(stderr, "usage: lmq warm-up [pi|opencode|claude|codex]... [--force] [--model DIR] [--port N] [--modelfile FILE] [--serve-arg ARG]...\n"); return 2; }
     }
     char *remembered = NULL;
     { lmq_modelfile mf; char mp[1100]; if (load_modelfile(mf_arg, &mf, mp, sizeof mp)) { if (!port_given) port = mf.port; if (!model_dir && mf.model_dir[0]) { remembered = strdup(mf.model_dir); model_dir = remembered; } } }
@@ -443,6 +465,16 @@ int lmq_warm(int argc, char **argv) {
     }
     for (int k = 0; k < nw; k++) { bool known = false; for (int i = 0; i < G_wu.ntools; i++) if (!strcmp(want[k], G_wu.tools[i].name)) known = true; if (!known) { fprintf(stderr, "warm-up: unknown tool '%s' (pi, opencode, claude, codex)\n", want[k]); free(remembered); return 2; } }
     if (!G_wu.todo) { ui_draw(); fprintf(stderr, "\n warm-up: nothing to do: none of the requested tools is installed.\n\n"); free(remembered); return 1; }
+    { lmq_snap_tool have[16]; const size_t nh = lmq_snap_tools(sd, canon, have, 16);       /* tools whose version and snapshot are unchanged need nothing */
+      for (int i = 0; i < G_wu.ntools && !force; i++) {
+        wu_tool *t = &G_wu.tools[i]; if (!t->todo) continue;
+        for (size_t k = 0; k < nh; k++) if (!strcmp(have[k].name, t->name) && !strcmp(have[k].version, t->version) && lmq_snap_exists(sd, have[k].hash)) {
+            t->todo = false; G_wu.todo--;
+            wu_result *r = &G_wu.res[G_wu.nres++]; memset(r, 0, sizeof *r); snprintf(r->name, sizeof r->name, "%s", t->name); snprintf(r->version, sizeof r->version, "%s", t->version);
+            snprintf(r->kind, sizeof r->kind, "up to date"); r->tokens = have[k].tokens; r->ok = true; break;
+        }
+      } }
+    if (!G_wu.todo) { G_wu.t_start = now(); ui_draw(); fprintf(stderr, "\n Nothing to do: the system prompts of the installed tools are already prepared (same tool versions). `lmq warm-up --force` reads them again.\n\n"); free(remembered); return 0; }
 
     { lmq_snap_tool before[16]; const size_t nb = lmq_snap_tools(sd, canon, before, 16);
       if (G_tty) fputs("\033[?25l", stderr);                  /* hide the cursor while the screen redraws */

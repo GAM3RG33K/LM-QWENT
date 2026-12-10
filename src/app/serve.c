@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -435,6 +436,21 @@ static unsigned long long grid_cap_bytes(void) { const char *e = getenv("LMQ_GRI
 static void grid_path(const server *S, uint64_t h, size_t n, char *out, size_t cap) { snprintf(out, cap, "%s/%016llx-%zu.lmqgrid", S->sdir, (unsigned long long)h, n); }
 static bool grid_on(const server *S) { return S->cfg->checkpoints && S->have_sdir && grid_cap_bytes() > 0; }
 /* the longest snapshot on disk for a prefix of ids that is longer than `above` and at most `limit` tokens; 0 when none */
+
+/* Prompt-tail snapshots (*.lmqtail): the session as it stood at the end of the last prompt, named by a hash of the tokens and their count. A restarted
+ * server, or a chat resumed the next day, finds the newest one whose tokens are a prefix of the new prompt. */
+static void tail_path(const server *S, uint64_t h, size_t n, char *out, size_t cap) { snprintf(out, cap, "%s/%016llx-%zu.lmqtail", S->sdir, (unsigned long long)h, n); }
+static size_t tail_find(const server *S, const int32_t *ids, size_t limit, size_t above, char *path, size_t pcap) {
+    DIR *d = opendir(S->sdir); if (!d) return 0;
+    size_t best = 0; struct dirent *de;
+    while ((de = readdir(d))) {
+        unsigned long long h = 0; size_t n = 0; char tail[16] = "";
+        if (sscanf(de->d_name, "%16llx-%zu.%15s", &h, &n, tail) != 3 || strcmp(tail, "lmqtail") || n <= above || n > limit || n <= best) continue;
+        if ((unsigned long long)prefix_hash(S->m, ids, n) != h) continue;
+        best = n; snprintf(path, pcap, "%s/%s", S->sdir, de->d_name);
+    }
+    closedir(d); return best;
+}
 static size_t grid_find(const server *S, const int32_t *ids, size_t limit, size_t above) {
     uint64_t hh = 1469598103934665603ull ^ lmq_model_snapshot_id(S->m); size_t best = 0; char path[1500];
     for (size_t q = 0; q < limit; q++) {
@@ -898,7 +914,14 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, gn * sizeof *S->fed); S->nfed = gn; how = "snapshot"; utimes(path, NULL); if (gn >= 8192) fprintf(stderr, "  session restored from a snapshot (%zu tokens, %.2f s)\n", gn, now() - ts); }
             else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; remove(path); }
         }
-        if (S->nfed == 0 && ckn) {
+        char tpath[1500]; const size_t tn = cfg->checkpoints && S->have_sdir ? tail_find(S, S->ids, npr - 1, gn > ckn ? gn : ckn, tpath, sizeof tpath) : 0;
+        if (tn > 0 && S->nfed < tn) {
+            const double ts = now();
+            if (S->nfed > 0) { lmq_session_free(S->s); S->s = lmq_session_new(S->m); S->nfed = 0; if (!S->s) goto cleanup; }
+            if (lmq_session_load(S->s, tpath)) { memcpy(S->fed, S->ids, tn * sizeof *S->fed); S->nfed = tn; how = "tail"; utimes(tpath, NULL); fprintf(stderr, "  session restored from the end of an earlier prompt (%zu tokens, %.2f s)\n", tn, now() - ts); }
+            else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); S->nfed = 0; if (!S->s) goto cleanup; remove(tpath); }
+        }
+        if (S->nfed == 0 && ckn && access(S->ck_path, R_OK) == 0) {
             if (lmq_session_load(S->s, S->ck_path)) { memcpy(S->fed, S->ids, S->ck_n * sizeof *S->fed); S->nfed = S->ck_n; how = "checkpoint"; }
             else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; }
         }
@@ -929,8 +952,9 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     if (failed == PF_OK) failed = prefill_to(S, S->ids, npr - 1, &o, tp, npr - from);
     if (failed == PF_OK && cfg->checkpoints && npr - 1 >= CHECKPOINT_MIN_TOKENS && !(S->ck_n == npr - 1 && !memcmp(S->ck_ids, S->ids, S->ck_n * sizeof *S->ids))) {
         const double ts = now();
-        if (lmq_session_save(S->s, S->ck_path)) { memcpy(S->ck_ids, S->ids, (npr - 1) * sizeof *S->ids); S->ck_n = npr - 1; if (npr - 1 > 4096) fprintf(stderr, "\n  checkpoint at %zu tokens (%.2f s)\n", npr - 1, now() - ts); }
-        else { remove(S->ck_path); S->ck_n = 0; }
+        char tp[1500]; tail_path(S, prefix_hash(S->m, S->ids, npr - 1), npr - 1, tp, sizeof tp);
+        if (lmq_session_save(S->s, tp)) { snprintf(S->ck_path, sizeof S->ck_path, "%s", tp); lmq_snap_prune_ext(S->sdir, ".lmqtail", 3); memcpy(S->ck_ids, S->ids, (npr - 1) * sizeof *S->ids); S->ck_n = npr - 1; if (npr - 1 > 4096) fprintf(stderr, "\n  checkpoint at %zu tokens (%.2f s)\n", npr - 1, now() - ts); }
+        else { remove(tp); S->ck_n = 0; }
     }
     if (failed == PF_OK) {
         if (lmq_forward(S->m, S->s, (uint32_t)S->ids[npr - 1], S->full, S->logits)) S->fed[S->nfed++] = S->ids[npr - 1]; else failed = PF_FAIL;
@@ -1189,7 +1213,7 @@ int lmq_serve(lmq_model *m, const lmq_serve_config *cfg) {
         close(fd);
     }
     fprintf(stderr, "\nlmq serve: stopping\n");
-    close(ls); lmq_session_free(S.s); remove(S.ck_path);
+    close(ls); lmq_session_free(S.s);
     free(S.fed); free(S.ids); free(S.ck_ids); free(S.logits); free(S.scratch); free(S.idx);
     return 0;
 }

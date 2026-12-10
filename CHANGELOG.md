@@ -14,6 +14,8 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 
 ### Server
+- Prompt-tail snapshots (`*.lmqtail`): the end of each prompt is kept on disk, so a restarted server or a resumed chat restores it and reads only what is new (the rolling checkpoint used to live and die with the process).
+- `lmq warm-up` skips tools whose version and snapshot are unchanged (`--force` overrides); `lmq launch` warns when the tool's version differs from the warmed-up one, when no warm-up exists, or when its snapshot is gone.
 - Live screens at a terminal: `lmq serve` and `lmq chat` show the model load (stage, bar, elapsed), and every long prompt being read (who sent it, tokens to read, how many came from the cache, bar, speed, ETA, elapsed) in the same style as `lmq warm-up`. Piped or logged output, `NO_COLOR` and `NO_PANEL=1` keep plain lines.
 - `lmq warm-up`: reads the system prompt and tool list of every installed coding tool once and saves its snapshot (live progress screen, attach mode for a second invocation, `~/.cache/lmq/tools.txt` as the per-tool, per-model record; `serve` and `chat` note when a model folder has none). A tool whose prompt changed gets a new snapshot that replaces the old one.
 - Tool calls stream while the model writes them (name first, then the arguments in pieces) on all three endpoints, so clients show a long `write` call growing instead of waiting for it to finish. The tool-call reader is `src/app/toolstream.c`, checked against the whole-text parser at many chunk sizes (`tests/unit/toolstream.c`).
