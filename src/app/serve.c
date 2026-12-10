@@ -7,6 +7,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +25,7 @@
 #include "json.h"
 #include "snapshots.h"
 #include "toolstream.h"
+#include "warmup.h"
 
 #define MAX_BODY (64u << 20)
 #define MAX_STOPS 8
@@ -49,6 +52,7 @@ typedef struct {
     float *logits, *scratch; uint32_t *idx;
     char sdir[1100]; bool have_sdir;
     unsigned long n_requests;
+    bool panel; char who[170];       /* live prompt screen on a terminal; who sent the request being read */
     bool warm; char warm_tag[130];   /* LMQ_WARM=1 (lmq warm): replies are cut to one token; LMQ_TAG names the tool whose prompt is being warmed */
     char progress_path[1100]; unsigned long snap_events; char snap_action[12]; size_t snap_tokens; double pf_t0; size_t pf_from; char model_dir[1100];   /* system-prompt snapshots saved or restored, for lmq warm */
     bool loopback;                  /* bound to this machine only: refuse requests whose Host header is not a loopback name (DNS rebinding) */
@@ -440,29 +444,52 @@ static size_t grid_find(const server *S, const int32_t *ids, size_t limit, size_
     return best;
 }
 
+
+/* The screen of one prompt being read: redrawn four times a second by its own thread (a block of 1024 tokens takes seconds, so the numbers between blocks are filled in). */
+typedef struct { const server *S; pthread_mutex_t mu; size_t total, from, done; double t_start, t_sample; volatile bool stop; int lines; } panel_t;
+static void panel_draw(panel_t *p) {
+    pthread_mutex_lock(&p->mu);
+    const size_t total = p->total, from = p->from; size_t done = p->done; const double t0 = p->t_start, ts = p->t_sample;
+    pthread_mutex_unlock(&p->mu);
+    const double n = now(); double rate = done > from && ts > t0 ? (double)(done - from) / (ts - t0) : 0;
+    if (rate > 0) { double ex = rate * (n - ts); if (ex > 1024) ex = 1024; done += (size_t)ex; if (done > total) done = total; }
+    int w = 80; { struct winsize ws; if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) w = ws.ws_col; }
+    char *buf = malloc(8192); if (!buf) return;
+    const int lines = wu_request_frame(buf, 8192, w - 1, !getenv("NO_COLOR"), "serve", p->S->who, total, from, done, rate, n - t0, NULL);
+    wu_draw(stderr, buf, lines, &p->lines); free(buf);
+}
+static void *panel_thread(void *arg) { panel_t *p = arg; while (!p->stop) { panel_draw(p); usleep(250000); } return NULL; }
+
 enum { PF_OK = 0, PF_ABORT = 1, PF_FAIL = 2 };     /* PF_ABORT: the client left or the server is stopping; the session still matches `fed` */
 /* Processes ids[nfed..target) into the live session in blocks. */
 static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, double t0, size_t total_new) {
     const size_t first = S->nfed; S->pf_from = first; S->pf_t0 = wall_epoch(); write_progress(S, "prefill", first, target);
+    panel_t pan; pthread_t th; bool pan_on = false; memset(&pan, 0, sizeof pan);
+    if (S->panel && total_new > LMQ_PREFILL_BLOCK) {
+        pan.S = S; pan.total = target; pan.from = first; pan.done = first; pan.t_start = pan.t_sample = now(); pthread_mutex_init(&pan.mu, NULL);
+        pan_on = pthread_create(&th, NULL, panel_thread, &pan) == 0;
+    }
     while (S->nfed < target) {
-        if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; return PF_ABORT; }
+        if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; if (pan_on) { pan.stop = true; pthread_join(th, NULL); wu_clear(stderr, &pan.lines); } return PF_ABORT; }
         size_t run = target - S->nfed; if (run > LMQ_PREFILL_BLOCK) run = LMQ_PREFILL_BLOCK;
         const bool grid = grid_on(S); if (grid) { const size_t to_edge = GRID_TOKENS - S->nfed % GRID_TOKENS; if (run > to_edge) run = to_edge; }
         lmq_prefill_item items[LMQ_PREFILL_BLOCK];
         for (size_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[S->nfed + b], NULL, false, { 0, 0, 0 } };
-        if (!lmq_prefill(S->m, S->s, items, run)) return PF_FAIL;
+        if (!lmq_prefill(S->m, S->s, items, run)) { if (pan_on) { pan.stop = true; pthread_join(th, NULL); wu_clear(stderr, &pan.lines); } return PF_FAIL; }
         memcpy(S->fed + S->nfed, ids + S->nfed, run * sizeof *ids); S->nfed += run;
         if (grid && S->nfed % GRID_TOKENS == 0 && lmq_snap_free_bytes(S->sdir) > GRID_MIN_FREE) {
             char path[1500]; grid_path(S, prefix_hash(S->m, ids, S->nfed), S->nfed, path, sizeof path);
-            if (access(path, R_OK) != 0) { const double ts = now(); if (lmq_session_save(S->s, path)) { lmq_snap_prune_bytes(S->sdir, ".lmqgrid", grid_cap_bytes()); if (S->nfed >= 8192) fprintf(stderr, "\n  snapshot at %zu tokens (%.2f s)\n", S->nfed, now() - ts); } else remove(path); }
+            if (access(path, R_OK) != 0) { const double ts = now(); if (lmq_session_save(S->s, path)) { lmq_snap_prune_bytes(S->sdir, ".lmqgrid", grid_cap_bytes()); if (S->nfed >= 8192 && !pan_on) fprintf(stderr, "\n  snapshot at %zu tokens (%.2f s)\n", S->nfed, now() - ts); } else remove(path); }
         }
         write_progress(S, "prefill", S->nfed, target);
+        if (pan_on) { pthread_mutex_lock(&pan.mu); pan.done = S->nfed; pan.t_sample = now(); pthread_mutex_unlock(&pan.mu); }
         if (total_new > LMQ_PREFILL_BLOCK) {
             const double dt = now() - t0, done = (double)(S->nfed - first);
-            fprintf(stderr, "\r  prompt %zu/%zu tokens  %.0f tok/s   ", S->nfed, target, dt > 0 ? done / dt : 0.0);
+            if (!pan_on) fprintf(stderr, "\r  prompt %zu/%zu tokens  %.0f tok/s   ", S->nfed, target, dt > 0 ? done / dt : 0.0);
             progress_note(o, "prefill", S->nfed, target);
         }
     }
+    if (pan_on) { pan.stop = true; pthread_join(th, NULL); wu_clear(stderr, &pan.lines); }
     return PF_OK;
 }
 
@@ -854,6 +881,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     }
 
     /* ---- prompt: continue the live session, or restore a checkpoint / snapshot and read the rest ---- */
+    { char tg[130]; tool_tag(S, rq->ua, tg, sizeof tg); for (char *q = tg; *q; q++) if (*q == '@') *q = ' '; snprintf(S->who, sizeof S->who, "request from %s", tg[0] ? tg : "a client"); }
     const double tp = now(); write_progress(S, "read", 0, 0);
     size_t cp = common_prefix(S->fed, S->nfed, S->ids, npr);
     const bool live = S->s && cp == S->nfed && S->nfed < npr;
@@ -1125,6 +1153,7 @@ int lmq_serve(lmq_model *m, const lmq_serve_config *cfg) {
     if (!S.have_sdir) fprintf(stderr, "serve: no snapshot directory; snapshots and checkpoints are off\n");
     snprintf(S.ck_path, sizeof S.ck_path, "%s/serve-%d.lmqckpt", S.have_sdir ? S.sdir : "/tmp", (int)getpid());
     if (cfg->model_dir) snprintf(S.model_dir, sizeof S.model_dir, "%s", cfg->model_dir);
+    S.panel = isatty(2) && !getenv("NO_PANEL");
     { const char *pp = getenv("LMQ_PROGRESS"); if (pp) snprintf(S.progress_path, sizeof S.progress_path, "%s", pp); }
     { const char *w = getenv("LMQ_WARM"), *tg = getenv("LMQ_TAG"); S.warm = w && *w == '1'; if (tg) snprintf(S.warm_tag, sizeof S.warm_tag, "%s", tg); if (S.warm) fprintf(stderr, "serve: warm mode (replies are cut to one token)\n"); }
     if (!S.warm && S.have_sdir && cfg->model_dir) {

@@ -27,4 +27,14 @@ typedef struct {
 /* Writes the screen into out and returns its number of lines. */
 int wu_frame(const wu_state *s, double now, int width, bool color, char *out, size_t cap);
 
+/* The same look for the other commands. Load screen: what the model loader is doing (stage, done/total, elapsed). Request screen: one prompt being read by
+ * `lmq serve` or `lmq chat` (who sent it, tokens to read, how many were restored from the cache, speed, ETA). Both return the number of lines. */
+#include <stdint.h>
+#include <stdio.h>
+int wu_load_frame(char *out, size_t cap, int width, bool color, const char *cmd, const char *model, const char *stage, uint64_t done, uint64_t total, double elapsed, const char *note);
+int wu_request_frame(char *out, size_t cap, int width, bool color, const char *cmd, const char *who, size_t total, size_t from, size_t done, double rate, double elapsed, const char *note);
+/* Draws a frame in place of the previous one (*prev_lines lines tall; updated), and removes it again. */
+void wu_draw(FILE *f, const char *frame, int lines, int *prev_lines);
+void wu_clear(FILE *f, int *prev_lines);
+
 #endif

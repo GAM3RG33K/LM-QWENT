@@ -35,6 +35,7 @@
 #include "sampler.h"
 #include "snapshots.h"
 #include "serve.h"
+#include "warmup.h"
 #include "launch.h"
 #include "modelfile.h"
 
@@ -108,10 +109,19 @@ static void show_tool(void *ctx, const char *tool, const char *args, const char 
     fprintf(stderr, "[tool %s%s] %s -> %s%s\n", tool, bad ? " failed" : "", args, shown, strlen(result) > 300 ? "..." : "");
 }
 
+static int g_panel_lines;            /* height of the prompt screen on stderr, 0 when none */
 /* One-line live status on stderr: phase, bar, count, rate, ETA, memory, expert-cache hit rate. */
 static void status(const lmq_model *m, const char *phase, long done, long total, double t0, bool final_line) {
     const double el = now() - t0, rate = el > 0 ? (double)done / el : 0, eta = rate > 0 && total > done ? (double)(total - done) / rate : 0;
     if (tui_active()) { if (total > 8) tui_progress("reading the prompt · %ld/%ld tokens · %ld%% · %.0f tok/s · %dm%02ds left", done, total, total ? 100 * done / total : 0, rate, (int)eta / 60, (int)eta % 60); return; }
+    if (!strcmp(phase, "prefill") && total > 1024 && isatty(2) && !getenv("NO_PANEL")) {             /* a long prompt: the same screen as lmq serve and lmq warm-up */
+        char *buf = malloc(8192);
+        if (buf) {
+            int w = 80; { struct winsize ws; if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) w = ws.ws_col; }
+            const int lines = wu_request_frame(buf, 8192, w - 1, !getenv("NO_COLOR"), "chat", "your prompt", (size_t)total, 0, (size_t)done, rate, el, NULL);
+            wu_draw(stderr, buf, lines, &g_panel_lines); free(buf); return;
+        }
+    }
     lmq_model_stats st = lmq_model_get_stats(m);
     const double hit = st.cache_hits + st.cache_misses ? 100.0 * (double)st.cache_hits / (double)(st.cache_hits + st.cache_misses) : 0;
     char bar[25]; const int fill = total > 0 ? (int)(24 * done / total) : 0;
@@ -361,12 +371,12 @@ done:
 
 /* ---- prompt-prefix snapshots on disk: the state after the system prompt and tool block, restored instead of re-read ---- */
 /* ---- loading feed ---- */
-typedef struct { double t0; } load_ui;
+typedef struct { double t0; const char *cmd; int lines; } load_ui;
 static void load_progress(void *ctx, const char *stage, uint64_t done, uint64_t total) {
-    const load_ui *u = ctx; char bar[40] = "", cnt[40] = "";
-    if (total) { const int w = 24, f = (int)((double)w * (double)done / (double)total); for (int i = 0; i < w; i++) bar[i] = i < f ? '#' : '.'; bar[w] = 0; snprintf(cnt, sizeof cnt, " %llu/%llu", (unsigned long long)done, (unsigned long long)total); }
-    fprintf(stderr, "\r\033[K  loading: %-30s %s%s  (%.0f s)", stage, bar, cnt, now() - u->t0);
-    fflush(stderr);
+    load_ui *u = ctx; char *buf = malloc(8192); if (!buf) return;
+    int w = 80; { struct winsize ws; if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) w = ws.ws_col; }
+    const int lines = wu_load_frame(buf, 8192, w - 1, !getenv("NO_COLOR"), u->cmd, "Qwen4-35B-A3B", stage, done, total, now() - u->t0, NULL);
+    wu_draw(stderr, buf, lines, &u->lines); free(buf);
 }
 /* memory the machine can give right now; a machine that is already swapping loads slowly (a 200 s load was seen at 3 GB of swap) */
 static void memory_preflight(void) {
@@ -464,11 +474,11 @@ int main(int argc, char **argv) {
     if (is_chat && menu_flag && isatty(0)) startup_menu(&mopt, &mt);      /* the old per-run menu, on request (--menu); the modelfile form replaces it by default */
     lmq_set_exact_dot(exact); lmq_set_qdot(!exact);     /* default: integer dots as llama.cpp; --exact-dot: float activations, all-double accumulation */
     if (!cpu_only && !mopt.kv_ssd_dir && !exact && !mopt.ggml_compat && !mopt.use_mtp) mopt.use_gpu = true;      /* Metal is the default engine; --cpu, --kv-dir, --mtp and --exact-dot use the CPU path */
-    load_ui lui = { now() };
+    load_ui lui = { now(), is_serve ? "serve" : "chat", 0 };
     const bool live_ui = (!strcmp(cmd, "chat") || is_serve) && isatty(2);
     if (live_ui) { memory_preflight(); lmq_model_set_progress(load_progress, &lui); }
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mopt, msg, sizeof msg);
-    lmq_model_set_progress(NULL, NULL); if (live_ui) fprintf(stderr, "\r\033[K");
+    lmq_model_set_progress(NULL, NULL); if (live_ui) wu_clear(stderr, &lui.lines);
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
             now() - t0, np, lmq_model_layers(m), lmq_model_vocab(m), lmq_model_window(m), (double)phys_footprint() / 1e6);
@@ -787,12 +797,13 @@ int main(int argc, char **argv) {
         if (exit_code) break;
         if (stage == 0) {
             double ts = now();
+            wu_clear(stderr, &g_panel_lines);
             if (lmq_session_save(s, snap_path)) { if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot of the first %lld tokens saved in %.2f s]\n", (long long)pfx_n, now() - ts); lmq_snap_prune(sdir, 4); }
             else if (!tui_active()) fprintf(stderr, "\r\033[K[snapshot not saved]\n");
             continue;
         }
         if (todo > 0 && tui_active()) tui_progress_clear();
-        else if (todo > 0) fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : "");
+        else if (todo > 0) { wu_clear(stderr, &g_panel_lines); fprintf(stderr, "\r\033[Kprompt %lld new tokens in %.1f s (%.2f tok/s)%s\n", (long long)todo, now() - tp, (double)todo / (now() - tp), todo < np_ ? " (earlier tokens reused)" : ""); }
         else { fprintf(stderr, "no new prompt tokens\n"); if (interactive) goto turn_recover; exit_code = 1; break; }
         }       /* stages */
         if (exit_code) break;

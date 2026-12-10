@@ -34,6 +34,10 @@ Replies carry the reasoning in `reasoning_content` (also in streaming deltas), t
 
 Not supported: images in messages (replaced by a short note), several choices (`n`), log probabilities, penalties, chunked request bodies (send `Content-Length`).
 
+## What the terminal shows
+
+At a terminal `lmq serve` draws a load screen while the model opens (stage, bar, elapsed) and, for every prompt longer than one block of 1,024 tokens, a screen with the sender (from the User-Agent), the tokens to read, how many were restored from the cache, a bar, tok/s, ETA and elapsed time; it disappears when the read ends and the usual one-line summary follows. `lmq chat` shows the same load and prompt screens (outside the full-screen interface). When stderr is not a terminal, or with `NO_PANEL=1`, the output is plain lines; `NO_COLOR` turns off colour.
+
 ## Warm-up: prepare the coding tools once
 
     lmq warm-up [pi|opencode|claude|codex]... [--model DIR] [--port N]

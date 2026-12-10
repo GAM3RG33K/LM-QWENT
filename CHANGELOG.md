@@ -14,6 +14,7 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 
 ### Server
+- Live screens at a terminal: `lmq serve` and `lmq chat` show the model load (stage, bar, elapsed), and every long prompt being read (who sent it, tokens to read, how many came from the cache, bar, speed, ETA, elapsed) in the same style as `lmq warm-up`. Piped or logged output, `NO_COLOR` and `NO_PANEL=1` keep plain lines.
 - `lmq warm-up`: reads the system prompt and tool list of every installed coding tool once and saves its snapshot (live progress screen, attach mode for a second invocation, `~/.cache/lmq/tools.txt` as the per-tool, per-model record; `serve` and `chat` note when a model folder has none). A tool whose prompt changed gets a new snapshot that replaces the old one.
 - Tool calls stream while the model writes them (name first, then the arguments in pieces) on all three endpoints, so clients show a long `write` call growing instead of waiting for it to finish. The tool-call reader is `src/app/toolstream.c`, checked against the whole-text parser at many chunk sizes (`tests/unit/toolstream.c`).
 - A client that disconnects during generation stops it within 8 tokens (a long buffered tool call used to run to the end and block the next request, which then timed out).

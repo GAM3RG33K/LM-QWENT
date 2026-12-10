@@ -104,3 +104,52 @@ int wu_frame(const wu_state *s, double now, int width, bool color, char *out, si
     if (s->cur < 0 && s->finished >= s->todo && s->todo > 0) { put(&b, "\n %sDone.%s Start a tool with %slmq launch <tool>%s; its first request now finds the system prompt ready.\n", C(&b, BOLD GREEN), C(&b, RST), C(&b, BOLD), C(&b, RST)); b.lines += 2; }
     return b.lines;
 }
+
+static void head(sb *b, int width, const char *cmd, const char *right) {
+    put(b, "\n %sLM-QWENT%s  %s%s%s", C(b, BOLD CYAN), C(b, RST), C(b, BOLD), cmd, C(b, RST));
+    const int used = 1 + 10 + 2 + (int)strlen(cmd), rl = (int)strlen(right), pad = width - used - rl - 1;
+    for (int i = 0; i < pad; i++) put(b, " ");
+    put(b, "%s%s%s\n", C(b, DIM), right, C(b, RST)); b->lines += 2; rule(b, width);
+}
+
+int wu_load_frame(char *out, size_t cap, int width, bool color, const char *cmd, const char *model, const char *stage, uint64_t done, uint64_t total, double elapsed, const char *note) {
+    sb b = { out, cap, 0, 0, color }; out[0] = 0; if (width < 60) width = 60; if (width > 100) width = 100;
+    char a[32]; clock_str(a, sizeof a, elapsed);
+    head(&b, width, cmd, model);
+    put(&b, " %sLoading%s   %s\n", C(&b, DIM), C(&b, RST), stage); b.lines++;
+    if (total > 0) { const double f = (double)done / (double)total; put(&b, " %sProgress%s  ", C(&b, DIM), C(&b, RST)); bar(&b, f, 30, CYAN); put(&b, "  %3d%%   %llu / %llu\n", (int)(f * 100 + 0.5), (unsigned long long)done, (unsigned long long)total); b.lines++; }
+    put(&b, " %sElapsed%s   %s", C(&b, DIM), C(&b, RST), a);
+    if (note && note[0]) put(&b, "      %s%s%s", C(&b, DIM), note, C(&b, RST));
+    put(&b, "\n"); b.lines++; rule(&b, width);
+    return b.lines;
+}
+
+int wu_request_frame(char *out, size_t cap, int width, bool color, const char *cmd, const char *who, size_t total, size_t from, size_t done, double rate, double elapsed, const char *note) {
+    sb b = { out, cap, 0, 0, color }; out[0] = 0; if (width < 60) width = 60; if (width > 100) width = 100;
+    char a[32], c[32], d[32], e[32];
+    head(&b, width, cmd, who);
+    if (done > total) done = total; if (from > total) from = total;
+    const size_t span = total > from ? total - from : 1, got = done > from ? done - from : 0;
+    count_str(a, sizeof a, total);
+    put(&b, " %sPrompt%s    %s tokens", C(&b, DIM), C(&b, RST), a);
+    if (from) { count_str(c, sizeof c, from); put(&b, "  %s(%s restored from the cache)%s", C(&b, DIM), c, C(&b, RST)); }
+    put(&b, "\n"); b.lines++;
+    const double f = total > from ? (double)got / (double)span : 1.0;
+    count_str(c, sizeof c, got); count_str(d, sizeof d, total > from ? total - from : 0);
+    put(&b, " %sPrefill%s   ", C(&b, DIM), C(&b, RST)); bar(&b, f, 30, CYAN); put(&b, "  %3d%%   %s / %s read\n", (int)(f * 100 + 0.5), c, d); b.lines++;
+    clock_str(e, sizeof e, elapsed);
+    if (rate > 0.5 && total > done) { char g[32]; clock_str(g, sizeof g, (double)(total - done) / rate); put(&b, " %sSpeed%s     %.0f tok/s   %sETA%s %s   %selapsed%s %s\n", C(&b, DIM), C(&b, RST), rate, C(&b, DIM), C(&b, RST), g, C(&b, DIM), C(&b, RST), e); }
+    else if (rate > 0.5) put(&b, " %sSpeed%s     %.0f tok/s   %selapsed%s %s\n", C(&b, DIM), C(&b, RST), rate, C(&b, DIM), C(&b, RST), e);
+    else put(&b, " %sSpeed%s     measuring…   %selapsed%s %s\n", C(&b, DIM), C(&b, RST), C(&b, DIM), C(&b, RST), e);
+    b.lines++;
+    if (note && note[0]) { put(&b, " %s%s%s\n", C(&b, DIM), note, C(&b, RST)); b.lines++; }
+    rule(&b, width);
+    return b.lines;
+}
+
+void wu_draw(FILE *f, const char *frame, int lines, int *prev_lines) {
+    if (*prev_lines) fprintf(f, "\033[%dA\r", *prev_lines);
+    for (const char *p = frame, *e; *p; p = e + 1) { e = strchr(p, '\n'); if (!e) { fputs(p, f); break; } fwrite(p, 1, (size_t)(e - p), f); fputs("\033[K\n", f); }
+    fputs("\033[J", f); fflush(f); *prev_lines = lines;
+}
+void wu_clear(FILE *f, int *prev_lines) { if (*prev_lines) { fprintf(f, "\033[%dA\r\033[J", *prev_lines); fflush(f); *prev_lines = 0; } }
