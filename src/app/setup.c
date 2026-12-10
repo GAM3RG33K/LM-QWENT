@@ -169,10 +169,11 @@ static int run_download(const char *script, const char *dir, bool uncensored, wu
         _exit(127);
     }
     free(logp);
-    const double t0 = now(); char rep[PATH_MAX] = ""; char file[160] = ""; uint64_t done = 0, total = 0, last_done = 0; double rate = 0, t_last = t0; int st = 0; int last_pct = -1;
+    const double t0 = now(); const time_t wall_start = time(NULL); char rep[PATH_MAX] = ""; char file[160] = ""; uint64_t done = 0, total = 0, last_done = 0; double rate = 0, t_last = t0; int st = 0; int last_pct = -1;
     for (;;) {
         if (waitpid(pid, &st, WNOHANG) == pid) break;
-        if (!rep[0]) latest_report(dir, rep, sizeof rep);
+        /* the newest report of THIS run: an older run's report may exist before the downloader has made its own, so look again every time and skip files older than the start */
+        rep[0] = 0; if (latest_report(dir, rep, sizeof rep)) { struct stat rs; if (stat(rep, &rs) != 0 || (double)rs.st_mtime < (double)wall_start - 2.0) rep[0] = 0; }
         if (rep[0]) {
             char cmd[PATH_MAX + 64]; snprintf(cmd, sizeof cmd, "tail -1 '%s'", rep); char line[1024]; first_line(cmd, line, sizeof line);
             if (strstr(line, "download_progress")) {
