@@ -846,17 +846,18 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     size_t reused = S->nfed;
     int failed = PF_OK;
     /* system prompt and tools snapshot (everything before the first user turn) */
-    if (S->nfed == 0 && cfg->snapshots && S->have_sdir && lmq_model_snapshot_id(S->m)) {
+    if (strcmp(how, "continued") && cfg->snapshots && S->have_sdir && lmq_model_snapshot_id(S->m)) {      /* also after a grid or checkpoint restore: the snapshot may reach further */
         const int32_t im_start = lmq_tokenizer_find(S->tok, "<|im_start|>", 12); int32_t uid[4]; const int64_t un = lmq_tokenizer_encode_plain(S->tok, "user", 4, uid, 4);
         size_t pfx = 0;
         for (size_t q = 1; q + 1 < npr && un > 0; q++) if (S->ids[q] == im_start && S->ids[q + 1] == uid[0]) { pfx = q; break; }
-        if (pfx >= 32 && pfx < npr - 1) {
+        if (pfx >= 32 && pfx < npr - 1 && pfx > S->nfed) {
             char path[1500]; snprintf(path, sizeof path, "%s/%016llx.lmqsnap", S->sdir, (unsigned long long)prefix_hash(S->m, S->ids, pfx));
             FILE *f = fopen(path, "rb"); const double ts = now();
             if (f) { fclose(f);
+                if (S->nfed > 0) { lmq_session_free(S->s); S->s = lmq_session_new(S->m); S->nfed = 0; if (!S->s) goto cleanup; }      /* a snapshot loads into an empty session */
                 if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; reused = pfx; how = "snapshot"; fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
-                else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; }
-            } else {
+                else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; S->nfed = 0; reused = 0; how = "fresh"; }
+            } else if (S->nfed == 0) {
                 failed = prefill_to(S, S->ids, pfx, &o, tp, npr);
                 if (failed == PF_OK) { if (lmq_session_save(S->s, path)) { lmq_snap_prune(S->sdir, 4); fprintf(stderr, "\n  snapshot of the first %zu tokens saved\n", pfx); } }
             }
