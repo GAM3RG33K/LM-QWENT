@@ -4,8 +4,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-10
+
 ### Setup
 - `lmq setup` now checks the machine (Apple silicon, macOS, Xcode command-line tools, Python) and the disk space, with a breakdown of what is needed (model shards, vision projector, settings, warm-up snapshots, chat caches, headroom). `lmq setup --check` only reports; `lmq setup --auto` downloads and verifies the model (resumable, live progress screen), saves the lmq-modelfile and, with `--warm-up`, prepares the coding tools; it refuses a download that cannot fit unless `--force` is given.
+- The README now lists what is set up (the downloader's two checkpoints only; other models or quantizations may not work), has install and update instructions for Homebrew, and current prefill and agent measurements.
 
 ## 0.2.0 - 2026-12-10
 
