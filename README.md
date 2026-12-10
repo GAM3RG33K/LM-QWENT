@@ -67,7 +67,30 @@ make build/lmq && make test          # the binary is build/lmq
 make install PREFIX=/usr/local       # optional: copies it to /usr/local/bin
 ```
 
-**The model** (about 22 GB, downloaded once from Hugging Face; the helper pins the revision and checks size and SHA-256):
+**One command for everything.** `lmq setup --auto` checks the machine, checks the disk space, downloads and verifies the model, and saves the settings, with no questions asked; `lmq setup --auto --warm-up` also prepares the coding tools. `lmq setup --check` only reports. Plain `lmq setup` shows the same checks and then asks for the model folder and your defaults.
+
+```sh
+lmq setup --check                 # system checks and the disk-space breakdown, nothing changes
+lmq setup --auto                  # download (about 22 GB, resumable), verify, save the lmq-modelfile
+lmq setup --auto --warm-up        # the same, then read the system prompts of the installed tools (about 11 minutes)
+```
+
+The disk check lists what is needed and what is recommended, and refuses to start a download that cannot fit (override with `--force`):
+
+| Item | Size |
+|---|---|
+| Model shards (`UD-IQ1_S`, 2 files) | 21.3 GB |
+| Vision projector | 0.9 GB |
+| Settings and tool configs | under 1 MB |
+| Warm-up snapshots for four coding tools | about 1 GB |
+| Chat sessions and snapshots (capped) | up to 3 GB |
+| Headroom for swap and the system (recommended) | 4 GB |
+| **Needed to install and warm up** | **about 23 GB** |
+| **Recommended free space** | **about 30 GB** |
+
+Not counted: the Xcode command-line tools (1.5 to 3 GB if missing; only needed to build from source, which includes the Homebrew install and `lmq update`), and a second model if you add `--uncensored` (about 22 GB more).
+
+**The model by hand** (about 22 GB, downloaded once from Hugging Face; the helper pins the revision and checks size and SHA-256):
 
 ```sh
 python3 $(brew --prefix)/share/lmq/download_tui.py ~/models/qwen4     # Homebrew install

@@ -153,3 +153,27 @@ void wu_draw(FILE *f, const char *frame, int lines, int *prev_lines) {
     fputs("\033[J", f); fflush(f); *prev_lines = lines;
 }
 void wu_clear(FILE *f, int *prev_lines) { if (*prev_lines) { fprintf(f, "\033[%dA\r\033[J", *prev_lines); fflush(f); *prev_lines = 0; } }
+
+int wu_setup_frame(char *out, size_t cap, int width, bool color, const wu_step *steps, int n, const char *file, uint64_t done, uint64_t total, double rate, double elapsed, double total_elapsed) {
+    sb b = { out, cap, 0, 0, color }; out[0] = 0; if (width < 60) width = 60; if (width > 100) width = 100;
+    char a[32], c[32]; clock_str(a, sizeof a, total_elapsed);
+    head(&b, width, "setup --auto", a);
+    for (int i = 0; i < n; i++) {
+        const wu_step *t = &steps[i];
+        const char *icon = t->state == 2 ? "✔" : t->state == 1 ? "▶" : t->state == 3 ? "✘" : t->state == 4 ? "–" : "○";
+        const char *col = t->state == 2 ? GREEN : t->state == 1 ? BOLD CYAN : t->state == 3 ? RED : DIM;
+        put(&b, " %s%s%s %-34s %s%s%s\n", C(&b, col), icon, C(&b, RST), t->label, C(&b, DIM), t->note, C(&b, RST)); b.lines++;
+    }
+    if (file && file[0] && total > 0) {
+        const double f = (double)done / (double)total;
+        put(&b, "\n   %s%s%s\n", C(&b, BOLD), file, C(&b, RST)); b.lines += 2;
+        put(&b, "   "); bar(&b, f, 30, CYAN);
+        snprintf(c, sizeof c, "%.2f / %.2f GB", (double)done / 1e9, (double)total / 1e9);
+        put(&b, "  %3d%%   %s\n", (int)(f * 100 + 0.5), c); b.lines++;
+        if (rate > 1e5) { char e[32]; clock_str(e, sizeof e, (double)(total - done) / rate); put(&b, "   %.1f MB/s   %sETA%s %s   %selapsed%s %s\n", rate / 1e6, C(&b, DIM), C(&b, RST), e, C(&b, DIM), C(&b, RST), (clock_str(a, sizeof a, elapsed), a)); }
+        else { clock_str(a, sizeof a, elapsed); put(&b, "   measuring…   %selapsed%s %s\n", C(&b, DIM), C(&b, RST), a); }
+        b.lines++;
+    }
+    rule(&b, width);
+    return b.lines;
+}

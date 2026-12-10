@@ -37,4 +37,8 @@ int wu_request_frame(char *out, size_t cap, int width, bool color, const char *c
 void wu_draw(FILE *f, const char *frame, int lines, int *prev_lines);
 void wu_clear(FILE *f, int *prev_lines);
 
+/* The screen of `lmq setup --auto`: a list of steps (done, running, waiting, failed, skipped) and, while a file downloads, its bar, speed and ETA. */
+typedef struct { const char *label; int state; /* 0 waiting, 1 running, 2 done, 3 failed, 4 skipped */ char note[96]; } wu_step;
+int wu_setup_frame(char *out, size_t cap, int width, bool color, const wu_step *steps, int n, const char *file, uint64_t done, uint64_t total, double rate, double elapsed, double total_elapsed);
+
 #endif
