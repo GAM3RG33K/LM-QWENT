@@ -14,6 +14,7 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 - Open for cloning and forking; pull requests and issues are not accepted. Issue and pull request templates and the code of conduct were removed.
 
 ### Server
+- `lmq warm-up`: reads the system prompt and tool list of every installed coding tool once and saves its snapshot (live progress screen, attach mode for a second invocation, `~/.cache/lmq/tools.txt` as the per-tool, per-model record; `serve` and `chat` note when a model folder has none). A tool whose prompt changed gets a new snapshot that replaces the old one.
 - Tool calls stream while the model writes them (name first, then the arguments in pieces) on all three endpoints, so clients show a long `write` call growing instead of waiting for it to finish. The tool-call reader is `src/app/toolstream.c`, checked against the whole-text parser at many chunk sizes (`tests/unit/toolstream.c`).
 - A client that disconnects during generation stops it within 8 tokens (a long buffered tool call used to run to the end and block the next request, which then timed out).
 - The last reply is kept as the model wrote it when only its tokenization differs from the rebuilt prompt, instead of being read again.

@@ -134,6 +134,7 @@ static void usage(void) {
                     "       lmq serve [MODEL_DIR] ...                     (OpenAI/Anthropic/Responses server from the lmq-modelfile)\n"
                     "       common: --modelfile FILE  --setup  --no-modelfile\n"
                     "       lmq info MODEL_DIR\n"
+                    "       lmq warm-up [pi|opencode|claude|codex]...      (reads each installed tool's system prompt once and saves its snapshot, so the first real session starts in seconds)\n"
                     "       lmq launch pi|opencode|claude|codex [--model DIR] [--port N] [-- CLIENT ARGS]   (starts lmq serve and runs the agent against it; lmq launch --list)\n"
                     "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
@@ -387,6 +388,7 @@ static bool set_ram_gb(double gb) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "launch")) return lmq_launch(argc, argv);
+    if (argc >= 2 && (!strcmp(argv[1], "warm-up") || !strcmp(argv[1], "warmup") || !strcmp(argv[1], "warm"))) return lmq_warm(argc, argv);
     if (argc < 2) { usage(); return 2; }
     const char *cmd = argv[1];
     const bool is_serve = !strcmp(cmd, "serve"), is_chat = !strcmp(cmd, "chat"), is_setup = !strcmp(cmd, "setup");
@@ -471,6 +473,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
             now() - t0, np, lmq_model_layers(m), lmq_model_vocab(m), lmq_model_window(m), (double)phys_footprint() / 1e6);
 
+    if (is_chat && dir) {
+        char sd[1100], canon[1100]; size_t nt = 0; long nw = 0;
+        if (lmq_snap_dir_path(NULL, sd, sizeof sd) && !lmq_warmup_status(sd, lmq_snap_canon(dir, canon, sizeof canon), &nt, &nw))
+            fprintf(stderr, "note: no warm-up on record for this model. A long system prompt (a coding tool's, for instance) is read in full the first time, about 2 to 3 minutes;\n      `lmq warm-up` prepares the supported tools once. Chat works without it.\n");
+    }
     if (!strcmp(cmd, "info")) {
         lmq_session *s = lmq_session_new(m);
         printf("session state %.1f MB, tokenizer %.1f MB\n", s ? (double)lmq_session_bytes(s) / 1e6 : 0.0, (double)lmq_tokenizer_bytes(lmq_model_tokenizer(m)) / 1e6);
@@ -478,7 +485,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (is_serve) {
-        lmq_serve_config sc = { "127.0.0.1", 8080, NULL, { 0.7f, 20, 0.95f }, 32768, 1, "low", true, true, NULL };
+        lmq_serve_config sc = { "127.0.0.1", 8080, NULL, { 0.7f, 20, 0.95f }, 32768, 1, "low", true, true, NULL, NULL };
+        char canon[1100]; sc.model_dir = lmq_snap_canon(dir, canon, sizeof canon);
         if (have_mf) {
             sc.host = mf.host; sc.port = mf.port; sc.sampler = (lmq_sampler){ mf.temp, mf.top_k, mf.top_p }; sc.max_tokens = mf.max_tokens; sc.think = mf.think;
             sc.effort = strcmp(mf.effort, "default") && strcmp(mf.effort, "off") ? mf.effort : "low";

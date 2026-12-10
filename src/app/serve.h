@@ -25,6 +25,7 @@ typedef struct {
     bool snapshots;            /* restore and save the system-prompt snapshot */
     bool checkpoints;          /* keep a rolling checkpoint of the session at the end of each long prompt */
     const char *snap_dir;      /* NULL: ~/.cache/lmq */
+    const char *model_dir;     /* the model folder (names the warm-up record); may be NULL */
 } lmq_serve_config;
 
 /* Runs until SIGINT or SIGTERM. Returns a process exit code. */

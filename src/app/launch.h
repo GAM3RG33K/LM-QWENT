@@ -7,4 +7,7 @@
  * Messages), codex (OpenAI Responses). `lmq launch --list` shows the state. Returns an exit code. */
 int lmq_launch(int argc, char **argv);
 
+/* lmq warm [TOOL...]: reads the system prompt of each installed tool once and saves its snapshot (see docs/SERVER.md). */
+int lmq_warm(int argc, char **argv);
+
 #endif

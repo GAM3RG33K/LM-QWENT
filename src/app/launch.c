@@ -16,8 +16,14 @@
 #include <unistd.h>
 #include <limits.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+
 #include "json.h"
 #include "modelfile.h"
+#include "snapshots.h"
+#include "warmup.h"
 
 #define MODEL_ID "Qwen4-35B-A3B"
 #define OPENCODE_ID "qwen4"
@@ -155,26 +161,119 @@ static void usage(void) {
                     "--serve-arg passes one option on to `lmq serve` (repeat for a value, e.g. --serve-arg --context --serve-arg 65536).\n");
 }
 
-int lmq_launch(int argc, char **argv) {
-    const char *client = NULL, *model_dir = getenv("LMQ_MODEL_DIR"), *mf_arg = NULL; int port = 8080; bool list = false, port_given = false;
-    const char *serve_args[32]; int nsa = 0; int cargc = 0; char **cargv = NULL;
-    for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "--")) { cargv = argv + i + 1; cargc = argc - i - 1; break; }
-        else if (!strcmp(argv[i], "--list")) list = true;
-        else if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); port_given = true; }
-        else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
-        else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
-        else if (argv[i][0] != '-' && !client) client = argv[i];
-        else { usage(); return 2; }
+
+/* ---- warm-up screen state (lmq warm-up) ---- */
+static wu_state G_wu; static int G_lines = 0; static bool G_tty = false, G_color = false; static char G_progress[PATH_MAX];
+static int term_width(void) { struct winsize w; if (ioctl(2, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return w.ws_col; return 80; }
+static void state_write(void);
+static void ui_draw(void) {
+    state_write();
+    char *buf = malloc(32768); if (!buf) return;
+    const int lines = wu_frame(&G_wu, now(), term_width() - 1, G_color, buf, 32768);
+    if (G_tty) {
+        if (G_lines) fprintf(stderr, "\033[%dA\r", G_lines);
+        for (char *p = buf, *e; *p; p = e + 1) { e = strchr(p, '\n'); if (!e) { fputs(p, stderr); break; } fwrite(p, 1, (size_t)(e - p), stderr); fputs("\033[K\n", stderr); }
+        fputs("\033[J", stderr); fflush(stderr); G_lines = lines;
     }
-    { lmq_modelfile mf; char mp[1100]; if (!port_given && load_modelfile(mf_arg, &mf, mp, sizeof mp)) port = mf.port; }
-    if (list) {
-        printf("server on port %d: %s\n", port, server_up(port) ? "running" : "not running");
-        for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) printf("  %-9s %s%s%s\n", CLIENTS[i].name, on_path(CLIENTS[i].bin) ? "installed" : "not installed", CLIENTS[i].needs ? "; " : "", CLIENTS[i].needs ? CLIENTS[i].needs : "");
-        return 0;
+    free(buf);
+}
+static void ui_phase(const char *fmt, const char *arg) {
+    char ph[80]; snprintf(ph, sizeof ph, fmt, arg ? arg : "");
+    const bool changed = strcmp(ph, G_wu.phase) != 0; snprintf(G_wu.phase, sizeof G_wu.phase, "%s", ph);
+    if (!G_tty && changed && G_wu.cur >= 0) fprintf(stderr, "warm-up: %s: %s\n", G_wu.tools[G_wu.cur].name, ph);
+}
+static double json_num(const char *j, const char *key) { char k[48]; snprintf(k, sizeof k, "\"%s\":", key); const char *p = strstr(j, k); return p ? atof(p + strlen(k)) : 0; }
+static bool json_str(const char *j, const char *key, char *out, size_t cap) {
+    char k[48]; snprintf(k, sizeof k, "\"%s\":\"", key); const char *p = strstr(j, k); if (!p) return false;
+    p += strlen(k); size_t n = 0; while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++; out[n] = 0; return true;
+}
+typedef struct { char stage[16], action[16]; size_t done, total, from, events, tokens; double rate; } progress_t;
+/* reads the server's progress file; false when there is none yet */
+static bool progress_read(progress_t *pr) {
+    char *j = read_file(G_progress); if (!j) return false;
+    memset(pr, 0, sizeof *pr);
+    json_str(j, "stage", pr->stage, sizeof pr->stage); json_str(j, "snapshot_action", pr->action, sizeof pr->action);
+    pr->done = (size_t)json_num(j, "done"); pr->total = (size_t)json_num(j, "total"); pr->from = (size_t)json_num(j, "from"); pr->events = (size_t)json_num(j, "snapshot_events"); pr->tokens = (size_t)json_num(j, "snapshot_tokens");
+    const double t0 = json_num(j, "t0"), t = json_num(j, "t");
+    if (t > t0 && pr->done > pr->from) pr->rate = (double)(pr->done - pr->from) / (t - t0);
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); const double wall = (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    if (pr->rate > 0 && !strcmp(pr->stage, "prefill") && wall > t) { double ex = pr->rate * (wall - t); if (ex > 1024) ex = 1024; pr->done += (size_t)ex; if (pr->done > pr->total) pr->done = pr->total; }   /* the file changes once per block of 1024 tokens: fill in between */
+    free(j); return true;
+}
+static void ui_apply(const progress_t *pr, const char *tool) {
+    if (!strcmp(pr->stage, "prefill") && pr->total > 0) {
+        G_wu.total = pr->total; G_wu.done = pr->done; G_wu.from = pr->from; G_wu.rate = pr->rate;
+        ui_phase("%s", pr->done >= pr->total ? "Saving the snapshot" : "Reading the system prompt and tool list");
+    } else if (!strcmp(pr->stage, "read")) ui_phase("Receiving %s's first request", tool);
+    else if (pr->events > 0) ui_phase("%s", "Snapshot ready");
+}
+
+
+/* ---- shared warm-up state: the running warm-up writes it, a second `lmq warm-up` shows it ---- */
+static bool G_owner = false; static bool G_done = false; static char G_state[PATH_MAX];
+static double wall_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+static double to_wall(double mono) { return wall_now() - (now() - mono); }
+static double to_mono(double wall) { return now() - (wall_now() - wall); }
+static void state_write(void) {
+    if (!G_owner || !G_state[0]) return;
+    char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof tmp, "%s.tmp", G_state); FILE *f = fopen(tmp, "w"); if (!f) return;
+    const wu_state *w = &G_wu;
+    fprintf(f, "state %s\nmodel %s\ntodo %d\nfinished %d\ncur %d\nupdate %d\nt_start %.3f\nt_cur %.3f\nprefill %zu %zu %zu %.3f\nphase %s\n", G_done ? "done" : "running", w->model, w->todo, w->finished, w->cur, w->update ? 1 : 0,
+            to_wall(w->t_start), to_wall(w->t_cur_start), w->total, w->done, w->from, w->rate, w->phase);
+    for (int i = 0; i < w->ntools; i++) fprintf(f, "tool %s %s %d %d\n", w->tools[i].name, w->tools[i].version[0] ? w->tools[i].version : "-", w->tools[i].installed ? 1 : 0, w->tools[i].todo ? 1 : 0);
+    for (int i = 0; i < w->nres; i++) fprintf(f, "res %s %s %zu %.1f %d %s\n", w->res[i].name, w->res[i].version[0] ? w->res[i].version : "-", w->res[i].tokens, w->res[i].secs, w->res[i].ok ? 1 : 0, w->res[i].kind);
+    fclose(f); rename(tmp, G_state);
+}
+/* false when there is no state; done is set when the warm-up has ended */
+static bool state_read(wu_state *w, bool *done) {
+    char *txt = read_file(G_state); if (!txt) return false;
+    memset(w, 0, sizeof *w); w->cur = -1; *done = false;
+    for (char *line = strtok(txt, "\n"); line; line = strtok(NULL, "\n")) {
+        char a[64], b[64], c[64]; unsigned long long x, y, z; double d, e; int i1, i2;
+        if (!strncmp(line, "state ", 6)) *done = !strcmp(line + 6, "done");
+        else if (!strncmp(line, "model ", 6)) snprintf(w->model, sizeof w->model, "%s", line + 6);
+        else if (sscanf(line, "todo %d", &i1) == 1) w->todo = i1;
+        else if (sscanf(line, "finished %d", &i1) == 1) w->finished = i1;
+        else if (sscanf(line, "cur %d", &i1) == 1) w->cur = i1;
+        else if (sscanf(line, "update %d", &i1) == 1) w->update = i1 != 0;
+        else if (sscanf(line, "t_start %lf", &d) == 1) w->t_start = to_mono(d);
+        else if (sscanf(line, "t_cur %lf", &d) == 1) w->t_cur_start = to_mono(d);
+        else if (sscanf(line, "prefill %llu %llu %llu %lf", &x, &y, &z, &e) == 4) { w->total = (size_t)x; w->done = (size_t)y; w->from = (size_t)z; w->rate = e; }
+        else if (!strncmp(line, "phase ", 6)) snprintf(w->phase, sizeof w->phase, "%s", line + 6);
+        else if (sscanf(line, "tool %63s %63s %d %d", a, b, &i1, &i2) == 4 && w->ntools < 8) { wu_tool *t = &w->tools[w->ntools++]; snprintf(t->name, sizeof t->name, "%s", a); snprintf(t->version, sizeof t->version, "%s", strcmp(b, "-") ? b : ""); t->installed = i1 != 0; t->todo = i2 != 0; }
+        else if (sscanf(line, "res %63s %63s %llu %lf %d %63[^\n]", a, b, &x, &d, &i1, c) >= 5 && w->nres < 8) { wu_result *r = &w->res[w->nres++]; snprintf(r->name, sizeof r->name, "%s", a); snprintf(r->version, sizeof r->version, "%s", strcmp(b, "-") ? b : ""); r->tokens = (size_t)x; r->secs = d; r->ok = i1 != 0; snprintf(r->kind, sizeof r->kind, "%s", c); }
     }
-    if (!client) { usage(); return 2; }
+    free(txt); return true;
+}
+/* a second `lmq warm-up`: show the running one's screen until it ends */
+static int warm_view(int pid) {
+    fprintf(stderr, "\n  Another warm-up is already running (pid %d): showing its progress. Ctrl-C closes this view; the warm-up keeps going.\n", pid);
+    if (G_tty) fputs("\033[?25l", stderr);
+    wu_state view; bool done = false; int stale = 0;
+    for (;;) {
+        if (state_read(&view, &done)) { G_wu = view; ui_draw(); stale = 0; } else if (++stale > 40) break;
+        if (done) break;
+        if (kill(pid, 0) != 0 && errno == ESRCH) { fprintf(stderr, "\n  The warm-up stopped without finishing.\n\n"); break; }
+        usleep(250000);
+    }
+    if (G_tty) fputs("\033[?25h", stderr);
+    return 0;
+}
+
+typedef struct { const char *model_dir, *mf_arg; int port; const char **serve_args; int nsa; int cargc; char **cargv; bool warm; const char *warm_tag; } launch_opts;
+
+/* the first number-like word of `bin --version` ("2.1.341 (Claude Code)", "codex-cli 0.174.0", "v2.4.6", "1.8.0") */
+static void tool_version(const char *bin, char *out, size_t cap) {
+    out[0] = 0; char cmd[200]; snprintf(cmd, sizeof cmd, "%s --version 2>/dev/null", bin);
+    FILE *p = popen(cmd, "r"); if (!p) return;
+    char line[200]; if (fgets(line, sizeof line, p)) {
+        for (char *t = strtok(line, " \t\r\n"); t; t = strtok(NULL, " \t\r\n")) { const char *v = t; if (*v == 'v') v++; if (*v >= '0' && *v <= '9') { snprintf(out, cap, "%s", v); break; } }
+    }
+    pclose(p);
+}
+
+static int launch_core(const char *client, const launch_opts *o) {
+    const int port = o->port; const char *model_dir = o->model_dir, *mf_arg = o->mf_arg; const char **serve_args = o->serve_args; const int nsa = o->nsa; int cargc = o->cargc; char **cargv = o->cargv;
     const client_info *ci = NULL; for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) if (!strcmp(client, CLIENTS[i].name)) ci = &CLIENTS[i];
     if (!ci) { fprintf(stderr, "launch: unknown client '%s' (pi, opencode, claude, codex)\n", client); return 2; }
     if (ci->needs) { fprintf(stderr, "launch: %s is not available yet: %s\n", ci->name, ci->needs); return 1; }
@@ -184,6 +283,7 @@ int lmq_launch(int argc, char **argv) {
     if (!strcmp(ci->name, "pi") ? !setup_pi(port, err, sizeof err) : !setup_opencode(port, occfg, sizeof occfg, err, sizeof err)) { fprintf(stderr, "launch: %s\n", err); return 1; }
 
     pid_t server = 0;
+    if (o->warm && server_up(port)) { fprintf(stderr, "warm: a server is already running on port %d; stop it first (warm starts its own, with replies cut to one token)\n", port); return 1; }
     if (server_up(port)) fprintf(stderr, "launch: using the server already running on port %d\n", port);
     else {
         char *remembered = NULL; if (!model_dir) { lmq_modelfile mf; char mp[1100]; if (load_modelfile(mf_arg, &mf, mp, sizeof mp) && mf.model_dir[0]) { remembered = strdup(mf.model_dir); model_dir = remembered; } }
@@ -195,24 +295,28 @@ int lmq_launch(int argc, char **argv) {
         if (mf_arg) { args[n++] = "--modelfile"; args[n++] = (char *)mf_arg; }
         for (int i = 0; i < nsa; i++) args[n++] = (char *)serve_args[i];
         args[n] = NULL;
+        if (o->warm) { setenv("LMQ_WARM", "1", 1); if (o->warm_tag) setenv("LMQ_TAG", o->warm_tag, 1); setenv("LMQ_PROGRESS", G_progress, 1); remove(G_progress); }
         server = fork();
+        if (o->warm && server != 0) { unsetenv("LMQ_WARM"); unsetenv("LMQ_TAG"); unsetenv("LMQ_PROGRESS"); }
         if (server < 0) { perror("fork"); return 1; }
         if (!server) {
             if (logp) { FILE *f = freopen(logp, "w", stderr); (void)f; freopen("/dev/null", "w", stdout); }
             freopen("/dev/null", "r", stdin);
             execv(self, args); _exit(127);
         }
-        fprintf(stderr, "launch: starting the server (log: %s); loading takes a few seconds\n", logp ? logp : "none");
+        if (!o->warm) fprintf(stderr, "launch: starting the server (log: %s); loading takes a few seconds\n", logp ? logp : "none"); else ui_phase("%s", "Loading the model (a few seconds)");
         const double t0 = now(); bool up = false;
         while (now() - t0 < 180) {
             int st; if (waitpid(server, &st, WNOHANG) == server) { fprintf(stderr, "launch: the server exited; see %s\n", logp ? logp : "its log"); free(logp); free(logd); free(remembered); return 1; }
             if (server_up(port)) { up = true; break; }
+            if (o->warm) ui_draw();
             usleep(500000);
         }
         free(logp); free(logd);
         if (!up) { fprintf(stderr, "launch: the server did not come up in 180 s\n"); kill(server, SIGINT); waitpid(server, NULL, 0); free(remembered); return 1; }
         if (!remembered) remember_model(mf_arg, model_dir);
-        fprintf(stderr, "launch: server ready in %.0f s\n", now() - t0); free(remembered);
+        if (!o->warm) fprintf(stderr, "launch: server ready in %.0f s\n", now() - t0);
+        free(remembered);
     }
 
     /* the client */
@@ -241,16 +345,132 @@ int lmq_launch(int argc, char **argv) {
     for (int i = 0; i < cargc && n < 62; i++) args[n++] = cargv[i];
     args[n] = NULL;
     if (occfg[0]) setenv("OPENCODE_CONFIG", occfg, 1);
-    fprintf(stderr, "launch: %s -> lmq serve on port %d\n", ci->name, port);
+    if (!o->warm) fprintf(stderr, "launch: %s -> lmq serve on port %d\n", ci->name, port);
     int status = 0;
     const pid_t child = fork();
     if (child < 0) { perror("fork"); status = 1; }
-    else if (!child) { execvp(ci->bin, args); perror(ci->bin); _exit(127); }
+    else if (!child) {
+        if (o->warm) { char lp[PATH_MAX]; char *d = home_path(".cache/lmq"); snprintf(lp, sizeof lp, "%s/warm-%s.log", d ? d : "/tmp", ci->name); free(d); freopen(lp, "w", stdout); freopen(lp, "a", stderr); freopen("/dev/null", "r", stdin); }
+        execvp(ci->bin, args); perror(ci->bin); _exit(127);
+    }
     else {
         signal(SIGINT, SIG_IGN); signal(SIGQUIT, SIG_IGN);       /* Ctrl-C belongs to the client while it runs */
-        int ws; while (waitpid(child, &ws, 0) < 0 && errno == EINTR) {}
-        status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 1;
-    }
-    if (server) { fprintf(stderr, "launch: stopping the server\n"); kill(server, SIGINT); waitpid(server, NULL, 0); }
+        if (!o->warm) { int ws; while (waitpid(child, &ws, 0) < 0 && errno == EINTR) {} status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 1; }
+        else {                                                   /* warm-up: wait until the server has read the system prompt (saved or restored a snapshot), then stop the tool */
+            const double t0 = now(); bool exited = false; int ws = 0; status = 1; progress_t pr; memset(&pr, 0, sizeof pr);
+            G_wu.t_cur_start = t0; ui_phase("Waiting for %s to send its first request", client);
+            while (now() - t0 < 1800) {
+                if (!exited && waitpid(child, &ws, WNOHANG) == child) exited = true;
+                const bool have = progress_read(&pr);
+                if (have) ui_apply(&pr, client);
+                ui_draw();
+                if (have && pr.events >= 1 && !strcmp(pr.stage, "idle")) { status = 0; break; }
+                if (exited && !have) break;
+                if (exited) { usleep(300000); if (progress_read(&pr) && pr.events >= 1) { status = 0; break; } if (now() - t0 > 5 && !strcmp(pr.stage, "idle")) break; }
+                usleep(250000);
+            }
+            if (!exited) { kill(child, SIGTERM); usleep(300000); kill(child, SIGKILL); waitpid(child, &ws, 0); }
+            if (status == 0) { G_wu.total = pr.tokens; G_wu.done = pr.tokens; snprintf(G_wu.phase, sizeof G_wu.phase, "%s", strcmp(pr.action, "restored") ? "Snapshot saved" : "Snapshot already there"); G_wu.rate = 0;
+                               strncpy(G_wu.res[G_wu.nres].kind, !strcmp(pr.action, "restored") ? "already up to date" : G_wu.update ? "updated" : "new", 23); G_wu.res[G_wu.nres].tokens = pr.tokens; }
+        }
+            }
+    if (server) { if (!o->warm) fprintf(stderr, "launch: stopping the server\n"); kill(server, SIGINT); waitpid(server, NULL, 0); }
     return status;
+}
+
+int lmq_launch(int argc, char **argv) {
+    const char *client = NULL, *model_dir = getenv("LMQ_MODEL_DIR"), *mf_arg = NULL; int port = 8080; bool list = false, port_given = false;
+    const char *serve_args[32]; int nsa = 0; int cargc = 0; char **cargv = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) { cargv = argv + i + 1; cargc = argc - i - 1; break; }
+        else if (!strcmp(argv[i], "--list")) list = true;
+        else if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); port_given = true; }
+        else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
+        else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
+        else if (argv[i][0] != '-' && !client) client = argv[i];
+        else { usage(); return 2; }
+    }
+    { lmq_modelfile mf; char mp[1100]; if (!port_given && load_modelfile(mf_arg, &mf, mp, sizeof mp)) port = mf.port; }
+    if (list) {
+        printf("server on port %d: %s\n", port, server_up(port) ? "running" : "not running");
+        for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS; i++) printf("  %-9s %s%s%s\n", CLIENTS[i].name, on_path(CLIENTS[i].bin) ? "installed" : "not installed", CLIENTS[i].needs ? "; " : "", CLIENTS[i].needs ? CLIENTS[i].needs : "");
+        return 0;
+    }
+    const client_info *ci0 = NULL; (void)ci0;
+    launch_opts o = { model_dir, mf_arg, port, serve_args, nsa, cargc, cargv, false, NULL };
+    return launch_core(client, &o);
+}
+
+/* lmq warm-up [TOOL...]: for each installed tool, start the server in warm mode, let the tool send its first request (non-interactive), save the snapshot of its system prompt and tool list */
+int lmq_warm(int argc, char **argv) {
+    const char *model_dir = getenv("LMQ_MODEL_DIR"), *mf_arg = NULL; int port = 8080; bool port_given = false;
+    const char *serve_args[32]; int nsa = 0; const char *want[8]; int nw = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); port_given = true; }
+        else if (!strcmp(argv[i], "--modelfile") && i + 1 < argc) mf_arg = argv[++i];
+        else if (!strcmp(argv[i], "--serve-arg") && i + 1 < argc && nsa < 32) serve_args[nsa++] = argv[++i];
+        else if (argv[i][0] != '-' && nw < 8) want[nw++] = argv[i];
+        else { fprintf(stderr, "usage: lmq warm-up [pi|opencode|claude|codex]... [--model DIR] [--port N] [--modelfile FILE] [--serve-arg ARG]...\n"); return 2; }
+    }
+    char *remembered = NULL;
+    { lmq_modelfile mf; char mp[1100]; if (load_modelfile(mf_arg, &mf, mp, sizeof mp)) { if (!port_given) port = mf.port; if (!model_dir && mf.model_dir[0]) { remembered = strdup(mf.model_dir); model_dir = remembered; } } }
+    if (!model_dir) { fprintf(stderr, "warm-up: no model folder known: run `lmq setup` once, or pass --model DIR\n"); return 2; }
+    char canon[1100]; lmq_snap_canon(model_dir, canon, sizeof canon);
+    char sd[1100]; lmq_snap_dir_path(NULL, sd, sizeof sd);
+    snprintf(G_progress, sizeof G_progress, "%s/warm-progress.json", sd);
+    G_tty = isatty(2) != 0; G_color = G_tty && !getenv("NO_COLOR");
+    snprintf(G_state, sizeof G_state, "%s/warm-state.txt", sd);
+    char lockp[PATH_MAX]; snprintf(lockp, sizeof lockp, "%s/warm-up.lock", sd);
+    const int lockfd = open(lockp, O_CREAT | O_RDWR, 0644);
+    if (lockfd >= 0) fcntl(lockfd, F_SETFD, FD_CLOEXEC);                   /* the server and the tool must not inherit the lock */
+    if (lockfd >= 0 && flock(lockfd, LOCK_EX | LOCK_NB) != 0) {              /* a warm-up is running: show it */
+        char pb[32] = ""; const ssize_t rn = read(lockfd, pb, sizeof pb - 1); if (rn > 0) pb[rn] = 0;
+        free(remembered); return warm_view(atoi(pb));
+    }
+    if (lockfd >= 0) { char pb[32]; const int k = snprintf(pb, sizeof pb, "%d\n", (int)getpid()); if (ftruncate(lockfd, 0) == 0 && write(lockfd, pb, (size_t)k) < 0) {} }
+    G_owner = true;
+
+    memset(&G_wu, 0, sizeof G_wu); G_wu.cur = -1; snprintf(G_wu.model, sizeof G_wu.model, "%s", MODEL_ID);
+    for (size_t i = 0; i < sizeof CLIENTS / sizeof *CLIENTS && G_wu.ntools < 8; i++) {
+        const client_info *ci = &CLIENTS[i]; if (ci->needs) continue;
+        wu_tool *t = &G_wu.tools[G_wu.ntools++]; snprintf(t->name, sizeof t->name, "%s", ci->name);
+        t->installed = on_path(ci->bin); if (t->installed) tool_version(ci->bin, t->version, sizeof t->version);
+        if (!t->version[0] && t->installed) snprintf(t->version, sizeof t->version, "?");
+        bool wanted = !nw; for (int k = 0; k < nw; k++) if (!strcmp(want[k], ci->name)) wanted = true;
+        t->todo = t->installed && wanted; if (t->todo) G_wu.todo++;
+    }
+    for (int k = 0; k < nw; k++) { bool known = false; for (int i = 0; i < G_wu.ntools; i++) if (!strcmp(want[k], G_wu.tools[i].name)) known = true; if (!known) { fprintf(stderr, "warm-up: unknown tool '%s' (pi, opencode, claude, codex)\n", want[k]); free(remembered); return 2; } }
+    if (!G_wu.todo) { ui_draw(); fprintf(stderr, "\n warm-up: nothing to do: none of the requested tools is installed.\n\n"); free(remembered); return 1; }
+
+    { lmq_snap_tool before[16]; const size_t nb = lmq_snap_tools(sd, canon, before, 16);
+      if (G_tty) fputs("\033[?25l", stderr);                  /* hide the cursor while the screen redraws */
+      G_wu.t_start = now();
+      int failed = 0;
+      for (int i = 0; i < G_wu.ntools; i++) {
+        wu_tool *t = &G_wu.tools[i]; if (!t->todo) continue;
+        char tag[140]; snprintf(tag, sizeof tag, "%s@%s", t->name, t->version);
+        G_wu.cur = i; G_wu.total = G_wu.done = G_wu.from = 0; G_wu.rate = 0; G_wu.update = false; G_wu.t_cur_start = now();
+        for (size_t k = 0; k < nb; k++) if (!strcmp(before[k].name, t->name)) G_wu.update = true;
+        snprintf(G_wu.phase, sizeof G_wu.phase, "Starting");
+        char *cargv[8]; int c = 0;
+        if (!strcmp(t->name, "pi")) { cargv[c++] = "-p"; cargv[c++] = "hi"; }
+        else if (!strcmp(t->name, "opencode")) { cargv[c++] = "run"; cargv[c++] = "hi"; }
+        else if (!strcmp(t->name, "claude")) { cargv[c++] = "-p"; cargv[c++] = "hi"; }
+        else if (!strcmp(t->name, "codex")) { cargv[c++] = "exec"; cargv[c++] = "--skip-git-repo-check"; cargv[c++] = "hi"; }
+        launch_opts o = { model_dir, mf_arg, port, serve_args, nsa, c, cargv, true, tag };
+        const double t_start = now();
+        wu_result *r = &G_wu.res[G_wu.nres]; memset(r, 0, sizeof *r); snprintf(r->name, sizeof r->name, "%s", t->name); snprintf(r->version, sizeof r->version, "%s", t->version);
+        const int rc = launch_core(t->name, &o);
+        r->secs = now() - t_start; r->ok = rc == 0;
+        if (rc != 0) { snprintf(r->kind, sizeof r->kind, "no prompt seen"); failed++; }
+        G_wu.nres++; G_wu.finished++; G_wu.cur = -1; ui_draw();
+      }
+      G_done = true; ui_draw();
+      if (G_tty) fputs("\033[?25h", stderr);
+      free(remembered);
+      if (failed) fprintf(stderr, "\n %d tool%s could not be warmed up; the log of each is in %s/warm-<tool>.log\n\n", failed, failed == 1 ? "" : "s", sd);
+      else if (!G_tty) fprintf(stderr, "warm-up: %d tools ready\n", G_wu.finished);
+      return failed ? 1 : 0; }
 }

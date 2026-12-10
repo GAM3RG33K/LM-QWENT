@@ -79,6 +79,7 @@ One-shot use:
 LM-QWENT can be the model behind the terminal agents you already use. `lmq launch` does the wiring:
 
 ```sh
+./build/lmq warm-up                              # once: read each tool's system prompt ahead of time (optional, saves minutes)
 ./build/lmq launch pi --model ~/models/qwen4     # the folder is remembered after the first use
 ./build/lmq launch opencode
 ./build/lmq launch claude
@@ -92,7 +93,7 @@ LM-QWENT can be the model behind the terminal agents you already use. `lmq launc
 | Claude Code | Anthropic Messages | environment variables for that run only |
 | Codex | OpenAI Responses | command-line config overrides and a one-model catalog for that run only |
 
-Every agent sees the model in its model list; this was checked on all four. End-to-end chat was run with opencode and pi. The Claude Code and Codex endpoints are implemented to their public formats and still need a full session run. Agents send large prompts (opencode about 18,000 tokens, Claude Code more), so the first request in a new setup reads them for minutes; the saved prompt state makes later sessions start in seconds. Details, endpoints and limits: [docs/SERVER.md](docs/SERVER.md).
+Every agent sees the model in its model list; this was checked on all four. End-to-end chat was run with opencode and pi. The Claude Code and Codex endpoints are implemented to their public formats and still need a full session run. Agents send large prompts (6,000 to 19,000 tokens), which take 1 to 4 minutes to read the first time. Run `lmq warm-up` once (about 11 minutes for all four tools) and the first real session starts in seconds: it reads each installed tool's prompt ahead of time and saves the result. Details, endpoints and limits: [docs/SERVER.md](docs/SERVER.md).
 
 ## Results
 

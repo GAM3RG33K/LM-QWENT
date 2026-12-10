@@ -34,6 +34,20 @@ Replies carry the reasoning in `reasoning_content` (also in streaming deltas), t
 
 Not supported: images in messages (replaced by a short note), several choices (`n`), log probabilities, penalties, chunked request bodies (send `Content-Length`).
 
+## Warm-up: prepare the coding tools once
+
+    lmq warm-up [pi|opencode|claude|codex]... [--model DIR] [--port N]
+
+A coding tool's first request carries a system prompt and tool list of 6,000 to 19,000 tokens, which takes 1 to 4 minutes to read (about 110 tokens per second). `lmq warm-up` does that read once, ahead of time, for every supported tool found on `PATH`. For each tool it starts the server in warm mode, runs the tool non-interactively (`pi -p`, `opencode run`, `claude -p`, `codex exec`), lets it send its first request, saves the snapshot of its system prompt and tool list, and stops both. Replies are cut to one token; thinking and effort are left alone because they are part of the prompt.
+
+At a terminal it draws a live screen: which tools were found, an overall bar, and for the tool being read whether the snapshot is new or an update, the token count, a prefill bar, speed, ETA and elapsed time. Piped output gets plain lines. A second `lmq warm-up` while one runs attaches to it and shows the same screen (Ctrl-C only closes the view). Logs: `~/.cache/lmq/warm-<tool>.log` for the tool, `serve.log` for the server, `warm-progress.json` for the live numbers.
+
+Measured on the M2 Pro 16 GB (cold, one model): pi 12,351 tokens in 2:10, opencode 19,150 in 3:39, Claude Code 9,600 in 3:37, Codex 5,571 in 1:05; about 11 minutes for all four. Afterwards the first request of each tool restores the snapshot in 0.1 to 0.4 s and reads only the tokens that follow it.
+
+`~/.cache/lmq/tools.txt` is the record: one line per tool and model folder (name, version, prompt hash, tokens, time). It is also the warm-up status: `lmq serve` and `lmq chat` print a short notice when a model folder has no entry, and carry on without it. When a tool's prompt changes (an upgrade, a new tool list), the next request saves a new snapshot, named for the tool from the User-Agent header, and the tool's old snapshot file is removed. Snapshots every 4096 tokens (see above) mean most of a changed prompt is still restored from the cache. An upgrade is not detected ahead of time: run `lmq warm-up` again to refresh before first use.
+
+A snapshot only hits when every token before the first user message is identical. Tools that put the working directory or the date in the prompt hit exactly in the same folder; elsewhere the 4096-token snapshots still restore the shared part.
+
 ## Why follow-up turns are fast
 
 One session stays loaded between requests. When a request's prompt starts with exactly the tokens the session has processed, only the new tokens are read. When it does not (the agent re-sends the history without the reasoning, or a small side request such as a title replaced the session), the server falls back, in order, to:

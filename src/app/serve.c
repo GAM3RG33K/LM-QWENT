@@ -49,13 +49,15 @@ typedef struct {
     float *logits, *scratch; uint32_t *idx;
     char sdir[1100]; bool have_sdir;
     unsigned long n_requests;
+    bool warm; char warm_tag[130];   /* LMQ_WARM=1 (lmq warm): replies are cut to one token; LMQ_TAG names the tool whose prompt is being warmed */
+    char progress_path[1100]; unsigned long snap_events; char snap_action[12]; size_t snap_tokens; double pf_t0; size_t pf_from; char model_dir[1100];   /* system-prompt snapshots saved or restored, for lmq warm */
     bool loopback;                  /* bound to this machine only: refuse requests whose Host header is not a loopback name (DNS rebinding) */
     const char *model_name;
 } server;
 
 /* ---- HTTP plumbing ---- */
 typedef struct {
-    char method[16], path[300], auth[600], host[200];
+    char method[16], path[300], auth[600], host[200], ua[200];
     char *body; size_t body_len;
 } request;
 
@@ -130,6 +132,7 @@ static int read_request(int fd, request *rq) {
                 if (!strncasecmp(line, "content-length:", 15)) { clen = (size_t)strtoull(line + 15, NULL, 10); }
                 else if (!strncasecmp(line, "authorization:", 14)) { const char *v = line + 14; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl >= sizeof rq->auth) vl = sizeof rq->auth - 1; memcpy(rq->auth, v, vl); rq->auth[vl] = 0; }
                 else if (!strncasecmp(line, "host:", 5)) { const char *v = line + 5; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl >= sizeof rq->host) vl = sizeof rq->host - 1; memcpy(rq->host, v, vl); rq->host[vl] = 0; }
+                else if (!strncasecmp(line, "user-agent:", 11)) { const char *v = line + 11; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl >= sizeof rq->ua) vl = sizeof rq->ua - 1; memcpy(rq->ua, v, vl); rq->ua[vl] = 0; }
                 else if (!strncasecmp(line, "x-api-key:", 10)) { const char *v = line + 10; while (*v == ' ') v++; size_t vl = (size_t)(eol - v); if (vl > sizeof rq->auth - 8) vl = sizeof rq->auth - 8; memcpy(rq->auth, "Bearer ", 7); memcpy(rq->auth + 7, v, vl); rq->auth[7 + vl] = 0; }
                 else if (!strncasecmp(line, "transfer-encoding:", 18) && strcasestr(line, "chunked") && strcasestr(line, "chunked") < eol) chunked = true;
                 else if (!strncasecmp(line, "expect:", 7) && strcasestr(line, "100-continue") && strcasestr(line, "100-continue") < eol) expect = true;
@@ -364,6 +367,33 @@ static bool peer_closed(int fd) {
 
 static void drop_session(server *S) { lmq_session_free(S->s); S->s = NULL; S->nfed = 0; S->gen_a = 0; }
 
+static double wall_epoch(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
+/* progress for lmq warm-up: one small JSON file, replaced atomically (LMQ_PROGRESS names it) */
+static void write_progress(const server *S, const char *stage, size_t done, size_t total) {
+    if (!S->progress_path[0]) return;
+    char tmp[1120]; snprintf(tmp, sizeof tmp, "%s.tmp", S->progress_path);
+    FILE *f = fopen(tmp, "w"); if (!f) return;
+    fprintf(f, "{\"stage\":\"%s\",\"done\":%zu,\"total\":%zu,\"from\":%zu,\"t0\":%.3f,\"t\":%.3f,\"snapshot_events\":%lu,\"snapshot_action\":\"%s\",\"snapshot_tokens\":%zu}\n",
+            stage, done, total, S->pf_from, S->pf_t0, wall_epoch(), S->snap_events, S->snap_action, S->snap_tokens);
+    fclose(f); rename(tmp, S->progress_path);
+}
+
+/* "name@version" of the calling tool: set by lmq warm, otherwise from the User-Agent ("claude-cli/2.1.341 (...)", "opencode/latest/2.4.6/cli", "codex_cli_rs/0.174.0"). Empty when it says nothing useful. */
+static void tool_tag(const server *S, const char *ua, char *out, size_t cap) {
+    out[0] = 0;
+    if (S->warm_tag[0]) { snprintf(out, cap, "%s", S->warm_tag); return; }
+    char name[64] = "", ver[64] = ""; size_t k = 0;
+    while (*ua && *ua != '/' && *ua != ' ' && k + 1 < sizeof name) { const char c = *ua++; name[k++] = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c); }
+    name[k] = 0;
+    if (!name[0] || !strncmp(name, "mozilla", 7) || !strncmp(name, "python", 6) || !strncmp(name, "curl", 4) || !strncmp(name, "node", 4) || !strncmp(name, "undici", 6)) return;
+    while (*ua && *ua != ' ') {                                  /* the first path component that starts with a digit is the version */
+        if (*ua == '/') { ua++; if (*ua >= '0' && *ua <= '9') { size_t j = 0; while (*ua && *ua != '/' && *ua != ' ' && j + 1 < sizeof ver) ver[j++] = *ua++; ver[j] = 0; break; } continue; }
+        ua++;
+    }
+    snprintf(out, cap, ver[0] ? "%s@%s" : "%s", name, ver[0] ? ver : "");
+    if (!ver[0]) snprintf(out, cap, "%s", name);
+}
+
 /* The next request rebuilds the last reply from text, and the model's own tokens for that text are not always the
  * tokens the tokenizer would pick (a long reply nearly always has a few such spots). When the text is the same, the
  * live session is still right: put the tokens the session holds into the prompt in place of the retokenized ones, so
@@ -413,7 +443,7 @@ static size_t grid_find(const server *S, const int32_t *ids, size_t limit, size_
 enum { PF_OK = 0, PF_ABORT = 1, PF_FAIL = 2 };     /* PF_ABORT: the client left or the server is stopping; the session still matches `fed` */
 /* Processes ids[nfed..target) into the live session in blocks. */
 static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, double t0, size_t total_new) {
-    const size_t first = S->nfed;
+    const size_t first = S->nfed; S->pf_from = first; S->pf_t0 = wall_epoch(); write_progress(S, "prefill", first, target);
     while (S->nfed < target) {
         if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; return PF_ABORT; }
         size_t run = target - S->nfed; if (run > LMQ_PREFILL_BLOCK) run = LMQ_PREFILL_BLOCK;
@@ -426,6 +456,7 @@ static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, 
             char path[1500]; grid_path(S, prefix_hash(S->m, ids, S->nfed), S->nfed, path, sizeof path);
             if (access(path, R_OK) != 0) { const double ts = now(); if (lmq_session_save(S->s, path)) { lmq_snap_prune_bytes(S->sdir, ".lmqgrid", grid_cap_bytes()); if (S->nfed >= 8192) fprintf(stderr, "\n  snapshot at %zu tokens (%.2f s)\n", S->nfed, now() - ts); } else remove(path); }
         }
+        write_progress(S, "prefill", S->nfed, target);
         if (total_new > LMQ_PREFILL_BLOCK) {
             const double dt = now() - t0, done = (double)(S->nfed - first);
             fprintf(stderr, "\r  prompt %zu/%zu tokens  %.0f tok/s   ", S->nfed, target, dt > 0 ? done / dt : 0.0);
@@ -755,6 +786,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     if ((v = lmq_json_get(req, "max_completion_tokens")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) max_tokens = (int)lmq_json_number(v);
     else if ((v = lmq_json_get(req, "max_tokens")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) max_tokens = (int)lmq_json_number(v);
     if (max_tokens < 1) max_tokens = 1;
+    if (S->warm) max_tokens = 1;                              /* lmq warm-up only wants the prompt read and the snapshot saved; thinking and effort stay as they are, they are part of the prompt */
     if ((v = lmq_json_get(req, "seed")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) lmq_rng_seed((uint64_t)lmq_json_number(v));
     if ((v = lmq_json_get(req, "reasoning_effort")) && lmq_json_get_type(v) == LMQ_JSON_STRING) {
         const char *e = lmq_json_string(v, NULL);
@@ -822,7 +854,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     }
 
     /* ---- prompt: continue the live session, or restore a checkpoint / snapshot and read the rest ---- */
-    const double tp = now();
+    const double tp = now(); write_progress(S, "read", 0, 0);
     size_t cp = common_prefix(S->fed, S->nfed, S->ids, npr);
     const bool live = S->s && cp == S->nfed && S->nfed < npr;
     const char *how = "continued";
@@ -855,11 +887,13 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             FILE *f = fopen(path, "rb"); const double ts = now();
             if (f) { fclose(f);
                 if (S->nfed > 0) { lmq_session_free(S->s); S->s = lmq_session_new(S->m); S->nfed = 0; if (!S->s) goto cleanup; }      /* a snapshot loads into an empty session */
-                if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; reused = pfx; how = "snapshot"; fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
+                if (lmq_session_load(S->s, path)) { memcpy(S->fed, S->ids, pfx * sizeof *S->fed); S->nfed = pfx; reused = pfx; how = "snapshot"; if (pfx >= 1500) { S->snap_events++; snprintf(S->snap_action, sizeof S->snap_action, "restored"); S->snap_tokens = pfx; } utimes(path, NULL); { char tag[130]; tool_tag(S, rq->ua, tag, sizeof tag); if (tag[0]) { char *at = strchr(tag, '@'); if (at) *at = 0; lmq_snap_register(S->sdir, S->model_dir, tag, at ? at + 1 : "", (unsigned long long)prefix_hash(S->m, S->ids, pfx), pfx); } } fprintf(stderr, "  system prompt and tools restored from a snapshot (%zu tokens, %.2f s)\n", pfx, now() - ts); }
                 else { lmq_session_free(S->s); S->s = lmq_session_new(S->m); if (!S->s) goto cleanup; S->nfed = 0; reused = 0; how = "fresh"; }
-            } else if (S->nfed == 0) {
+            } else {
                 failed = prefill_to(S, S->ids, pfx, &o, tp, npr);
-                if (failed == PF_OK) { if (lmq_session_save(S->s, path)) { lmq_snap_prune(S->sdir, 4); fprintf(stderr, "\n  snapshot of the first %zu tokens saved\n", pfx); } }
+                if (failed == PF_OK) { if (lmq_session_save(S->s, path)) { char tag[130]; tool_tag(S, rq->ua, tag, sizeof tag); lmq_snap_prune(S->sdir, 16); if (pfx >= 1500) { S->snap_events++; snprintf(S->snap_action, sizeof S->snap_action, "saved"); S->snap_tokens = pfx; }
+                    if (tag[0]) { char *at = strchr(tag, '@'); if (at) *at = 0; lmq_snap_register(S->sdir, S->model_dir, tag, at ? at + 1 : "", (unsigned long long)prefix_hash(S->m, S->ids, pfx), pfx); }
+                    fprintf(stderr, "\n  snapshot of the first %zu tokens saved%s%s\n", pfx, tag[0] ? " for " : "", tag[0] ? tag : ""); } }
             }
         }
     }
@@ -1016,6 +1050,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             id, stream ? "stream" : "json", npr, reused, how, npr - reused, prefill_s, gen, gen_s, gen_s > 0 ? gen / gen_s : 0.0, gone ? " [client gone or stopped]" : "");
     lmq_ts_free(ts); free(reply); free(o.btxt); lmq_json_free(o.items);
 cleanup:
+    write_progress(S, "idle", S->nfed, S->nfed);
     for (size_t i = 0; i < n_stops; i++) free(stops[i]);
     if (schemas) { for (size_t i = 0; i < ns; i++) free(schemas[i]); free(schemas); }
     lmq_conv_free(conv); lmq_json_free(req);
@@ -1033,7 +1068,7 @@ static void handle_connection(server *S, int fd) {
     if (!strcmp(rq.method, "OPTIONS")) { send_response(fd, 204, "text/plain", "", 0); goto done; }
     if (!strcmp(path, "/health") || !strcmp(path, "/")) {
         lmq_json *o = lmq_json_new_object(); lmq_json_object_set(o, "status", jstr("ok")); lmq_json_object_set(o, "model", jstr(S->model_name));
-        lmq_json_object_set(o, "context", lmq_json_new_int((int64_t)S->window)); lmq_json_object_set(o, "session_tokens", lmq_json_new_int((int64_t)S->nfed));
+        lmq_json_object_set(o, "context", lmq_json_new_int((int64_t)S->window)); lmq_json_object_set(o, "session_tokens", lmq_json_new_int((int64_t)S->nfed)); lmq_json_object_set(o, "requests", lmq_json_new_int((int64_t)S->n_requests)); lmq_json_object_set(o, "snapshot_events", lmq_json_new_int((int64_t)S->snap_events)); lmq_json_object_set(o, "snapshot_action", jstr(S->snap_action)); lmq_json_object_set(o, "snapshot_tokens", lmq_json_new_int((int64_t)S->snap_tokens));
         send_json_obj(fd, 200, o); goto done;
     }
     if (S->cfg->api_key) {
@@ -1089,6 +1124,13 @@ int lmq_serve(lmq_model *m, const lmq_serve_config *cfg) {
     S.have_sdir = lmq_snap_dir_path(cfg->snap_dir, S.sdir, sizeof S.sdir);
     if (!S.have_sdir) fprintf(stderr, "serve: no snapshot directory; snapshots and checkpoints are off\n");
     snprintf(S.ck_path, sizeof S.ck_path, "%s/serve-%d.lmqckpt", S.have_sdir ? S.sdir : "/tmp", (int)getpid());
+    if (cfg->model_dir) snprintf(S.model_dir, sizeof S.model_dir, "%s", cfg->model_dir);
+    { const char *pp = getenv("LMQ_PROGRESS"); if (pp) snprintf(S.progress_path, sizeof S.progress_path, "%s", pp); }
+    { const char *w = getenv("LMQ_WARM"), *tg = getenv("LMQ_TAG"); S.warm = w && *w == '1'; if (tg) snprintf(S.warm_tag, sizeof S.warm_tag, "%s", tg); if (S.warm) fprintf(stderr, "serve: warm mode (replies are cut to one token)\n"); }
+    if (!S.warm && S.have_sdir && cfg->model_dir) {
+        size_t nt = 0; long newest = 0;
+        if (!lmq_warmup_status(S.sdir, S.model_dir, &nt, &newest)) fprintf(stderr, "\nserve: no warm-up on record for this model. The first request of each coding tool reads its whole system prompt (12,000 to 19,000 tokens: about 2 to 3 minutes);\n       run `lmq warm-up` once to prepare pi, opencode, claude and codex. You can also go on without it.\n\n");
+    }
     lmq_serve_config c2 = *cfg; if (!S.have_sdir) { c2.snapshots = false; c2.checkpoints = false; } S.cfg = &c2;
 
     signal(SIGPIPE, SIG_IGN);
