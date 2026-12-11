@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 static uint64_t rng_state = 88172645463325252ull;
 static double urand(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return (double)(rng_state >> 11) / 9007199254740992.0; }
@@ -58,11 +59,32 @@ void lmq_penalize(float *logits, uint32_t vocab, const int32_t *hist, size_t n, 
     }
 }
 
-int lmq_is_looping(const int32_t *hist, size_t n, int times) {
-    for (size_t len = 4; len <= 256 && len * (size_t)times <= n; len++) {
+size_t lmq_is_looping(const int32_t *hist, size_t n, int times) {
+    for (size_t len = 4; len <= 1024 && len * (size_t)times <= n; len++) {
         size_t ok = 1; const int32_t *e = hist + n - len;
         for (int r = 1; r < times && ok; r++) for (size_t i = 0; i < len; i++) if (e[i] != (e - (size_t)r * len)[i]) { ok = 0; break; }
-        if (ok) return 1;
+        if (ok) return len;
     }
     return 0;
+}
+
+int lmq_find_loop(const int32_t *hist, size_t n, int fuzzy, size_t *block, size_t *times) {
+    size_t b = lmq_is_looping(hist, n, 4), t = 4;
+    if (b && b < 16) { b = lmq_is_looping(hist, n, 8); t = 8; }
+    if (b && b < 8) { b = lmq_is_looping(hist, n, 24); t = 24; }
+    if (b) { if (block) *block = b; if (times) *times = t; return 1; }
+    enum { G = 12, W = 1024, TAIL = 384, SLOTS = 8192 };
+    if (!fuzzy || n < W) return 0;
+    static uint64_t seen[SLOTS]; memset(seen, 0, sizeof seen);                 /* hash of every 10-token run in the window; 0 = empty */
+    const int32_t *w = hist + n - W; size_t dup = 0, tested = 0;
+    for (size_t i = 0; i + G <= W; i++) {
+        uint64_t h = 1469598103934665603ull; for (size_t k = 0; k < G; k++) { h ^= (uint32_t)w[i + k]; h *= 1099511628211ull; }
+        if (!h) h = 1;
+        size_t slot = (size_t)(h % SLOTS), probes = 0; int found = 0;
+        while (seen[slot] && probes < SLOTS) { if (seen[slot] == h) { found = 1; break; } slot = (slot + 1) % SLOTS; probes++; }
+        if (!found && !seen[slot]) seen[slot] = h;
+        if (i >= W - TAIL - G + 1) { tested++; if (found) dup++; }
+    }
+    if (block) *block = 0; if (times) *times = 0;
+    return tested && dup * 100 >= tested * 80 ? 2 : 0;
 }

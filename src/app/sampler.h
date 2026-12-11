@@ -17,8 +17,14 @@ void lmq_rng_randomize(void);
  * presence is subtracted once per distinct token, freq once per occurrence. Tokens in keep[] are never touched. */
 void lmq_penalize(float *logits, uint32_t vocab, const int32_t *hist, size_t n, float repeat, float presence, float freq, const int32_t *keep, int n_keep);
 
-/* True when the last tokens of hist are one block of 4 to 256 tokens repeated at least `times` times in a row. */
-int lmq_is_looping(const int32_t *hist, size_t n, int times);
+/* Length of the block when the last tokens of hist are one block of 4 to 1024 tokens repeated at least `times` times in a row, else 0. */
+size_t lmq_is_looping(const int32_t *hist, size_t n, int times);
+
+/* One check for a reply that has gone round in circles; hist is everything generated so far. Returns 0 when it has not,
+ * 1 when one block repeats exactly (*block tokens, *times in a row: 4 times for 16 tokens or more, 8 for 8 or more, else 24),
+ * 2 when the text is mostly made of 12-token runs it already wrote (a loop with small changes in each round).
+ * fuzzy = 0 skips the second test, for code and tool-call arguments where markup legitimately repeats. */
+int lmq_find_loop(const int32_t *hist, size_t n, int fuzzy, size_t *block, size_t *times);
 
 uint32_t lmq_sample(const lmq_sampler *s, const float *logits, uint32_t vocab, float *scratch, uint32_t *idx);
 

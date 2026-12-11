@@ -819,8 +819,10 @@ int main(int argc, char **argv) {
         utf8out u = { {0}, 0 }; double tg = now(); int gen = 0; size_t rl = 0;
         tui_stop = 0; bool stopped = false; const bool tui = tui_active();
         if (tui) tui_reply_begin(think != 0);
+        const size_t gen_a0 = nfed;
         for (; gen < budget; gen++) {
             if (tui_stop) { tui_stop = 0; stopped = true; if (!tui) printf("\n[stopped]"); break; }
+            if ((gen & 15) == 15 && lmq_find_loop(fed + gen_a0, nfed - gen_a0, 1, NULL, NULL)) { if (tui) tui_note(0, "the reply was cut: the model began repeating itself"); else fprintf(stderr, "\n[the reply was cut: the model began repeating itself]\n"); break; }
             uint32_t next = lmq_sample(&sm, logits, V, scratch, idx);
             if ((int32_t)next == stop || (int32_t)next == eos) break;
             char piece[256]; int64_t pn = lmq_tokenizer_piece(tok, (int32_t)next, true, piece, sizeof piece);
