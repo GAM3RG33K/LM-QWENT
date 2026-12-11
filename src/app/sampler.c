@@ -1,9 +1,11 @@
 #include "sampler.h"
+#include <stdbool.h>
 
 #include <time.h>
 #include <unistd.h>
 
 #include <math.h>
+#include <stdlib.h>
 
 static uint64_t rng_state = 88172645463325252ull;
 static double urand(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return (double)(rng_state >> 11) / 9007199254740992.0; }
@@ -37,4 +39,30 @@ uint32_t lmq_sample(const lmq_sampler *s, const float *logits, uint32_t vocab, f
     r *= zz; cum = 0;
     for (uint32_t i = 0; i < keep; i++) { cum += scratch[i]; if (r <= cum) return idx[i]; }
     return idx[keep - 1];
+}
+
+void lmq_penalize(float *logits, uint32_t vocab, const int32_t *hist, size_t n, float repeat, float presence, float freq, const int32_t *keep, int n_keep) {
+    if (n == 0 || (repeat == 1.0f && presence == 0 && freq == 0)) return;
+    static uint16_t *cnt = NULL; static uint32_t cap = 0;
+    if (cap < vocab) { free(cnt); cnt = calloc(vocab, sizeof *cnt); cap = cnt ? vocab : 0; if (!cnt) return; }
+    for (size_t i = 0; i < n; i++) { const int32_t t = hist[i]; if (t >= 0 && (uint32_t)t < vocab && cnt[t] < 65535) cnt[t]++; }
+    for (size_t i = 0; i < n; i++) {
+        const int32_t t = hist[i]; if (t < 0 || (uint32_t)t >= vocab || !cnt[t]) continue;
+        bool skip = false; for (int k = 0; k < n_keep; k++) if (keep[k] == t) skip = true;
+        if (!skip) {
+            float l = logits[t];
+            if (repeat != 1.0f) l = l > 0 ? l / repeat : l * repeat;
+            logits[t] = l - (float)cnt[t] * freq - presence;
+        }
+        cnt[t] = 0;                      /* each distinct token once; the loop below clears the rest */
+    }
+}
+
+int lmq_is_looping(const int32_t *hist, size_t n, int times) {
+    for (size_t len = 4; len <= 256 && len * (size_t)times <= n; len++) {
+        size_t ok = 1; const int32_t *e = hist + n - len;
+        for (int r = 1; r < times && ok; r++) for (size_t i = 0; i < len; i++) if (e[i] != (e - (size_t)r * len)[i]) { ok = 0; break; }
+        if (ok) return 1;
+    }
+    return 0;
 }

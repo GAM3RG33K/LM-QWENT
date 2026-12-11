@@ -27,7 +27,7 @@ $(BUILD)/lmq-replay: dev/replay.c | $(BUILD)
 $(BUILD)/test-budget: tests/unit/budget.c src/base/budget.c src/base/budget.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) tests/unit/budget.c src/base/budget.c -o $@
 
-test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-toolstream $(BUILD)/test-snapshots $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
+test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-toolstream $(BUILD)/test-sampler $(BUILD)/test-snapshots $(BUILD)/test-agent $(BUILD)/test-tools $(BUILD)/test-mcp $(BUILD)/test-budget $(BUILD)/test-ngram $(BUILD)/test-kv $(BUILD)/test-routing $(BUILD)/test-iquant $(BUILD)/test-qwen4-ops $(BUILD)/test-moe $(BUILD)/test-gdn $(BUILD)/test-attn $(BUILD)/test-linear $(BUILD)/test-ecache
 	$(BUILD)/test-ecache
 	$(BUILD)/test-linear
 	$(BUILD)/test-iquant
@@ -38,6 +38,7 @@ test: all $(BUILD)/test-kvpage $(BUILD)/test-json $(BUILD)/test-toolstream $(BUI
 	$(BUILD)/test-kvpage
 	$(BUILD)/test-json tests/fixtures/json_cases.txt
 	$(BUILD)/test-toolstream
+	$(BUILD)/test-sampler
 	$(BUILD)/test-snapshots
 	$(BUILD)/test-agent
 	$(BUILD)/test-tools tests/fixtures/mock_server.py
@@ -161,6 +162,9 @@ $(BUILD)/lmq-layerwise: tests/model/layerwise.c $(MODEL_SRC) src/model/model.h |
 
 $(BUILD)/test-mtp: tests/model/mtp.c src/text/chat.c $(MODEL_SRC) src/model/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/mtp.c src/text/chat.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
+$(BUILD)/test-sampler: tests/unit/sampler.c src/app/sampler.c src/app/sampler.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/app tests/unit/sampler.c src/app/sampler.c -lm -o $@
 
 $(BUILD)/test-toolstream: tests/unit/toolstream.c src/app/toolstream.c src/app/toolstream.h src/text/chat.c src/base/json.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) tests/unit/toolstream.c src/app/toolstream.c src/text/chat.c src/text/tokenizer.c src/format/gguf.c src/base/json.c -lm -o $@

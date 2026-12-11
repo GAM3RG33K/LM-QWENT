@@ -805,7 +805,7 @@ static lmq_json *anthropic_to_openai(const lmq_json *a, char *err, size_t en) {
     if ((v = lmq_json_get(a, "stop_sequences")) && lmq_json_get_type(v) == LMQ_JSON_ARRAY) { char *d = lmq_json_dump_compact(v, NULL); lmq_json *cp = d ? lmq_json_parse(d, strlen(d), NULL, 0) : NULL; free(d); if (cp) lmq_json_object_set(o, "stop", cp); }
     if ((v = lmq_json_get(a, "thinking")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT) { const lmq_json *ty = lmq_json_get(v, "type"); if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING && !strcmp(lmq_json_string(ty, NULL), "disabled")) lmq_json_object_set(o, "reasoning_effort", jstr_n("none", 4)); else if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING && !strcmp(lmq_json_string(ty, NULL), "enabled")) {   /* budget_tokens picks the effort */
             const lmq_json *bt = lmq_json_get(v, "budget_tokens"); const double b = bt && lmq_json_get_type(bt) == LMQ_JSON_NUMBER ? lmq_json_number(bt) : 0;
-            lmq_json_object_set(o, "reasoning_effort", jstr(b <= 0 ? "high" : b <= 4096 ? "low" : b <= 24000 ? "high" : "xhigh")); } }
+            lmq_json_object_set(o, "reasoning_effort", jstr(b <= 0 ? "high" : b <= 4096 ? "low" : b <= 24000 ? "high" : "xhigh")); if (b > 0) jset_i(o, "thinking_budget", (int64_t)b); } }
     if ((v = lmq_json_get(a, "output_config")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT && (v = lmq_json_get(v, "effort")) && lmq_json_get_type(v) == LMQ_JSON_STRING && !lmq_json_get(o, "reasoning_effort")) lmq_json_object_set(o, "reasoning_effort", jstr(lmq_json_string(v, NULL)));
     return o;
 }
@@ -852,6 +852,18 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     }
     if ((v = lmq_json_get(req, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;   /* top-level form (pi thinkingFormat "qwen", vLLM-style clients) */
     if ((v = lmq_json_get(req, "chat_template_kwargs")) && (v = lmq_json_get(v, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;
+    /* repetition control: a request's own penalties apply to the whole reply; without them a mild default applies while the model thinks */
+    float rep_pen = 1.0f, pres_pen = 0, freq_pen = 0; bool rep_set = false; int think_budget = -1;
+    if ((v = lmq_json_get(req, "repeat_penalty")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) { rep_pen = (float)lmq_json_number(v); rep_set = true; }
+    if ((v = lmq_json_get(req, "repetition_penalty")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) { rep_pen = (float)lmq_json_number(v); rep_set = true; }
+    if ((v = lmq_json_get(req, "presence_penalty")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) { pres_pen = (float)lmq_json_number(v); rep_set = true; }
+    if ((v = lmq_json_get(req, "frequency_penalty")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) { freq_pen = (float)lmq_json_number(v); rep_set = true; }
+    if (rep_pen < 0.5f || rep_pen > 2.0f) rep_pen = 1.0f;
+    if (pres_pen < -2 || pres_pen > 2) pres_pen = 0;
+    if (freq_pen < -2 || freq_pen > 2) freq_pen = 0;
+    static const char *const tb_keys[] = { "thinking_budget", "thinking_token_budget", "max_thinking_tokens", "reasoning_max_tokens" };
+    for (size_t i = 0; i < sizeof tb_keys / sizeof *tb_keys; i++) if ((v = lmq_json_get(req, tb_keys[i])) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) think_budget = (int)lmq_json_number(v);
+    if ((v = lmq_json_get(req, "reasoning")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT && (v = lmq_json_get(v, "max_tokens")) && lmq_json_get_type(v) == LMQ_JSON_NUMBER) think_budget = (int)lmq_json_number(v);
     char *stops[MAX_STOPS]; size_t n_stops = 0;
     if ((v = lmq_json_get(req, "stop"))) {
         if (lmq_json_get_type(v) == LMQ_JSON_STRING) { size_t l; const char *s = lmq_json_string(v, &l); if (l) stops[n_stops++] = dup_range(s, l); }
@@ -987,10 +999,32 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     ts_ctx tsc; memset(&tsc, 0, sizeof tsc); const lmq_ts_events tsev = { tsx_start, tsx_args, tsx_end }; lmq_toolstream *ts = NULL; size_t tstart = 0;
     const double tg = now();
     S->gen_a = S->nfed;
+    /* thinking limit: a request's budget, else by effort; never more than half of the reply budget. Past it, or when the thinking goes round in circles, the block is closed for the model. */
+    int tcap = think_budget >= 0 ? think_budget : !strcmp(effort, "xhigh") ? 24576 : !strcmp(effort, "high") ? 8192 : 2048;
+    if (tcap > budget / 2) tcap = budget / 2;
+    int32_t forced[48]; int nforced = 0, fi = 0, think_tokens = 0; bool think_cut = false;
+    const int32_t keep_ids[2] = { S->stop_id, S->eos_id };
     for (; gen < budget; gen++) {
         if ((gen & 7) == 0 && o.alive && peer_closed(fd)) o.alive = false;      /* the client left: stop writing a reply nobody reads */
         if (g_stop || !o.alive) { gone = true; break; }
-        const uint32_t next = lmq_sample(&smp, S->logits, S->vocab, S->scratch, S->idx);
+        const bool thinking_now = think && sp.phase == 0 && !memmem(reply, rl, "</think>", 8);
+        uint32_t next;
+        if (fi < nforced) next = (uint32_t)forced[fi++];
+        else {
+            const size_t ng = S->nfed - S->gen_a, win = ng > 512 ? 512 : ng;
+            if (rep_set) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, rep_pen, pres_pen, freq_pen, keep_ids, 2);
+            else if (thinking_now) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, 1.08f, 0, 0, keep_ids, 2);
+            next = lmq_sample(&smp, S->logits, S->vocab, S->scratch, S->idx);
+            if (thinking_now) {
+                think_tokens++;
+                const size_t g = S->nfed - S->gen_a;
+                if (!think_cut && (think_tokens >= tcap || ((think_tokens & 15) == 0 && lmq_is_looping(S->fed + S->gen_a, g, 4)))) {
+                    static const char close_txt[] = "\n\nThat is enough thinking; I will answer now.\n</think>\n\n";
+                    const int64_t nf = lmq_tokenizer_encode(S->tok, close_txt, sizeof close_txt - 1, true, forced, sizeof forced / sizeof *forced);
+                    if (nf > 0) { nforced = (int)nf; fi = 1; next = (uint32_t)forced[0]; think_cut = true; fprintf(stderr, "\n  %s: thinking cut after %d tokens (%s)\n", id, think_tokens, think_tokens >= tcap ? "limit" : "repeating itself"); }
+                }
+            }
+        }
         if ((int32_t)next == S->stop_id || (int32_t)next == S->eos_id) { hit_eos = true; break; }
         char piece[256]; const int64_t pn = lmq_tokenizer_piece(S->tok, (int32_t)next, true, piece, sizeof piece);
         if (pn > 0) {
