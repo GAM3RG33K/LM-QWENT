@@ -84,3 +84,6 @@
 !/packaging/**
 !/scripts/release.sh
 !/docs/RELEASING.md
+!/.github/workflows/
+!/.github/workflows/*.yml
+!/scripts/release-notes.sh

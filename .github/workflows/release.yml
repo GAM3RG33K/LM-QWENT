@@ -1,0 +1,51 @@
+# Creates the GitHub release for a pushed version tag, with that version's section of CHANGELOG.md as its notes.
+# Tags ending in -dev (v0.3.0-dev) make no release. Other suffixes (v0.3.0-rc1) make a pre-release.
+# The Homebrew tap is updated by scripts/release.sh, not here.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+      - '!v*-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !endsWith(github.ref_name, '-dev') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against VERSION and CHANGELOG.md
+        run: |
+          set -eu
+          V="${GITHUB_REF_NAME#v}"
+          [ "$(tr -d '[:space:]' < VERSION)" = "$V" ] || { echo "::error::VERSION contains $(cat VERSION), the tag is $GITHUB_REF_NAME"; exit 1; }
+          scripts/release-notes.sh "$V" > release-notes.md || { echo "::error::CHANGELOG.md has no '## $V - date' section with content"; exit 1; }
+          echo "--- release notes ---"; cat release-notes.md
+
+      - name: Create or update the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          TAG="$GITHUB_REF_NAME"; V="${TAG#v}"
+          case "$V" in *-*) PRE=true ;; *) PRE=false ;; esac
+          BODY=$(jq -n --arg tag "$TAG" --arg name "lmq $V" --rawfile body release-notes.md --argjson pre "$PRE" \
+            '{tag_name:$tag, name:$name, body:$body, prerelease:$pre, draft:false, generate_release_notes:false}')
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/releases"
+          H="Authorization: Bearer $GITHUB_TOKEN"
+          CODE=$(curl -sS -o existing.json -w '%{http_code}' -H "$H" -H 'Accept: application/vnd.github+json' "$API/tags/$TAG")
+          if [ "$CODE" = 200 ]; then
+            ID=$(jq -r .id existing.json)
+            curl -sS --fail-with-body -X PATCH -H "$H" -H 'Accept: application/vnd.github+json' "$API/$ID" -d "$BODY" -o /dev/null
+            echo "updated the release for $TAG"
+          elif [ "$CODE" = 404 ]; then
+            curl -sS --fail-with-body -X POST -H "$H" -H 'Accept: application/vnd.github+json' "$API" -d "$BODY" -o /dev/null
+            echo "created the release for $TAG"
+          else
+            echo "::error::could not look up the release (HTTP $CODE)"; cat existing.json; exit 1
+          fi

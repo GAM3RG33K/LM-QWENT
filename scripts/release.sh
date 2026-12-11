@@ -47,7 +47,7 @@ git -C "$TAP" add Formula/lmq.rb README.md
 git -C "$TAP" commit -q -m "lmq $V" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ask "Push the tap?" || die "tap committed locally in $TAP but not pushed"
 git -C "$TAP" push -q origin HEAD
-awk -v v="$V" '$0 ~ "^## "v" - "{f=1; next} f && /^## /{exit} f' CHANGELOG.md > /tmp/lmq-release-notes-$V.md
+scripts/release-notes.sh "$V" > /tmp/lmq-release-notes-$V.md
 echo "== released lmq $V"
 echo "   brew install GAM3RG33K/tap/lmq    (or: brew upgrade lmq / lmq update)"
 echo "   GitHub release notes text: /tmp/lmq-release-notes-$V.md (paste it into a release for tag v$V on the web, if you want a Releases entry)"
