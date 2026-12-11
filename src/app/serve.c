@@ -1003,7 +1003,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     /* thinking limit: a request's budget, else by effort; never more than half of the reply budget. Past it, or when the thinking goes round in circles, the block is closed for the model. */
     int tcap = think_budget >= 0 ? think_budget : !strcmp(effort, "xhigh") ? 24576 : !strcmp(effort, "high") ? 8192 : 2048;
     if (budget < 256) tcap = 1 << 30; else if (tcap > budget / 2) tcap = budget / 2;          /* a tiny reply budget is left alone */
-    int32_t forced[48]; int nforced = 0, fi = 0, think_tokens = 0; bool think_cut = false, loop_cut = false;
+    int32_t forced[48]; int nforced = 0, fi = 0, think_tokens = 0; bool think_cut = false, loop_cut = false; int boost_until = 0;
     const int32_t keep_ids[2] = { S->stop_id, S->eos_id };
     for (; gen < budget; gen++) {
         if ((gen & 7) == 0 && o.alive && peer_closed(fd)) o.alive = false;      /* the client left: stop writing a reply nobody reads */
@@ -1015,7 +1015,11 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
             const size_t ng = S->nfed - S->gen_a, win = ng > 512 ? 512 : ng;
             if (rep_set) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, rep_pen, pres_pen, freq_pen, keep_ids, 2);
             else if (thinking_now) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, 1.08f, 0, 0, keep_ids, 2);
-            else if (sp.phase == 1) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, 1.04f, 0, 0, keep_ids, 2);          /* answer text: lighter, code repeats legitimately */
+            else if (sp.phase == 1) {                                                                                       /* answer text: light, code repeats legitimately; hard for a while after the text began to circle */
+                if ((gen & 15) == 15 && gen >= boost_until) { const size_t b2 = lmq_is_looping(S->fed + S->gen_a, ng, 2); if (b2 >= 12) boost_until = gen + 192; }
+                if (gen < boost_until) lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, 1.25f, 0.5f, 0.05f, keep_ids, 2);
+                else lmq_penalize(S->logits, S->vocab, S->fed + S->nfed - win, win, 1.04f, 0, 0, keep_ids, 2);
+            }
             next = lmq_sample(&smp, S->logits, S->vocab, S->scratch, S->idx);
             if (thinking_now) {
                 think_tokens++;
@@ -1037,7 +1041,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
                     for (size_t k = 0; k < (times - 1) * blk; k++) { const int64_t pl = lmq_tokenizer_piece(S->tok, S->fed[S->nfed - 1 - k], true, tb, sizeof tb); if (pl > 0) drop += (size_t)pl; }
                     if (drop < rl) { rl -= drop; reply[rl] = 0; }
                 }
-                fprintf(stderr, "\n  %s: reply cut after %d tokens (%s)\n", id, gen, lp == 1 ? "the same block repeated" : "the text kept repeating itself"); loop_cut = true; break;
+                fprintf(stderr, "\n  %s: reply cut after %d tokens (%s)\n", id, gen, lp == 1 ? "the same block repeated" : "the text kept repeating itself"); loop_cut = true; hit_eos = true; break;          /* a deliberate end is a normal stop: clients such as pi print nothing for a reply that ends with "length" */
             }
         }
         char piece[256]; const int64_t pn = lmq_tokenizer_piece(S->tok, (int32_t)next, true, piece, sizeof piece);
@@ -1058,7 +1062,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
     const double gen_s = now() - tg;
     if (ts && !gone) lmq_ts_feed(ts, reply + tstart, rl - tstart, true);
     const bool streamed_calls = ts && lmq_ts_calls(ts) > 0;
-    const bool length = !hit_stop && !hit_eos && !gone && (gen >= budget || loop_cut);
+    const bool length = !hit_stop && !hit_eos && !gone && gen >= budget;
 
     /* ---- the finished reply: reasoning, answer, tool calls ---- */
     if (!gone) {
