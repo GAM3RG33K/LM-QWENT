@@ -16,7 +16,7 @@ Releases are Git tags (`v0.2.0`) of this repository. The Homebrew tap [GAM3RG33K
 2. Write `VERSION`, and give `CHANGELOG.md` a section `## X.Y.Z - YYYY-MM-DD` (move the entries from `## Unreleased`).
 3. Update the "Latest release" note near the top of `README.md` (the version badge follows the newest tag by itself), commit and push `main`.
 4. `scripts/release.sh X.Y.Z` checks the above, runs `make test`, tags `vX.Y.Z`, pushes the tag, downloads GitHub's tarball for it, writes `Formula/lmq.rb` in the tap checkout (default `/Users/w1n/project/homebrew-tap`; `--tap DIR`) with the tarball's SHA-256, then commits and pushes the tap. It asks before each push unless `--yes` is given.
-5. The tag push starts `.github/workflows/release.yml`, which creates the GitHub release for the tag with that version's `CHANGELOG.md` section as its notes (`scripts/release-notes.sh X.Y.Z` prints the same text; `release.sh` also saves it to `/tmp/lmq-release-notes-X.Y.Z.md`). The workflow fails, and no release is made, when the tag does not match `VERSION` or the changelog section is missing or empty. A tag with a suffix such as `v0.3.0-rc1` becomes a pre-release.
+5. `release.sh` pushes the tag, which starts `.github/workflows/release.yml`, which creates the GitHub release for the tag with that version's `CHANGELOG.md` section as its notes (`scripts/release-notes.sh X.Y.Z` prints the same text; `release.sh` also saves it to `/tmp/lmq-release-notes-X.Y.Z.md`). The workflow fails, and no release is made, when the tag does not match `VERSION` or the changelog section is missing or empty. A tag with a suffix such as `v0.3.0-rc1` becomes a pre-release.
 
 ### Development tags
 
