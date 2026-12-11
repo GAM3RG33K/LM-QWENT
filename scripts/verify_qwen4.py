@@ -50,6 +50,20 @@ PROFILES = {
         "notice": ["Community fine-tune with refusals removed (Apache-2.0).",
                    "Not evaluated by this project. Run it with: lmq chat MODEL_DIR/uncensored -i"],
     },
+    "uncensored-iq4xs": {
+        "label": "Qwen4-35B-A3B Uncensored  ·  OpenUncensored IQ4_XS (bartowski), larger and closer to the original",
+        "repo": "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+        "revision": "e5f9144f581c49e996fcd679039991ca77d894e1",
+        "files": {
+            "uncensored-iq4xs/OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ4_XS.gguf":
+                (32227349376, "487379b7dffdb9c6b802c392b6f59fb04398a4045a20750fcae8ad106b16ce4f"),
+            "uncensored-iq4xs/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf":
+                (899283680, "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186"),
+        },
+        "prefix": "uncensored-iq4xs/",
+        "notice": ["Community fine-tune with refusals removed (Apache-2.0), 4-bit mix: about 32 GB, slower than IQ1_M.",
+                   "Not evaluated by this project. Run it with: lmq chat MODEL_DIR/uncensored-iq4xs -i"],
+    },
 }
 
 
