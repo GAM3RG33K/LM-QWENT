@@ -102,7 +102,7 @@ Put a provider in pi's `models.json`:
       "baseUrl": "http://127.0.0.1:8080/v1",
       "api": "openai-completions",
       "apiKey": "none",
-      "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": false },
+      "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": true, "thinkingFormat": "qwen" },
       "models": [ { "id": "Qwen4-35B-A3B", "reasoning": true, "input": ["text"], "contextWindow": 131072, "maxTokens": 8192 } ]
     }
   }

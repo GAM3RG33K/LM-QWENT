@@ -110,7 +110,7 @@ static bool setup_pi(int port, char *err, size_t en) {
     else root = lmq_json_new_object();
     char url[100]; snprintf(url, sizeof url, "http://127.0.0.1:%d/v1", port);
     char entry[1200]; snprintf(entry, sizeof entry,
-        "{\"baseUrl\":\"%s\",\"api\":\"openai-completions\",\"apiKey\":\"none\",\"compat\":{\"supportsDeveloperRole\":false,\"supportsReasoningEffort\":false},"
+        "{\"baseUrl\":\"%s\",\"api\":\"openai-completions\",\"apiKey\":\"none\",\"compat\":{\"supportsDeveloperRole\":false,\"supportsReasoningEffort\":true,\"thinkingFormat\":\"qwen\"},"
         "\"models\":[{\"id\":\"%s\",\"name\":\"%s (lmq)\",\"reasoning\":true,\"input\":[\"text\"],\"contextWindow\":131072,\"maxTokens\":8192,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}}]}", url, MODEL_ID, MODEL_ID);
     lmq_json *ev = lmq_json_parse(entry, strlen(entry), jerr, sizeof jerr);
     lmq_json *provs = (lmq_json *)lmq_json_get(root, "providers");

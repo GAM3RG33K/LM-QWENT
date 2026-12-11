@@ -838,6 +838,7 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         else if (!strcmp(e, "medium") || !strcmp(e, "high")) { think = 1; effort = "high"; }
         else if (!strcmp(e, "xhigh") || !strcmp(e, "max")) { think = 1; effort = "xhigh"; }
     }
+    if ((v = lmq_json_get(req, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;   /* top-level form (pi thinkingFormat "qwen", vLLM-style clients) */
     if ((v = lmq_json_get(req, "chat_template_kwargs")) && (v = lmq_json_get(v, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;
     char *stops[MAX_STOPS]; size_t n_stops = 0;
     if ((v = lmq_json_get(req, "stop"))) {
