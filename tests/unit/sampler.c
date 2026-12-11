@@ -30,8 +30,8 @@ int main(void) {
     CHECK(lmq_is_looping(lp, 2500, 4) == 600, "a 600-token block repeated four times is a loop (got %zu)", lmq_is_looping(lp, 2500, 4));
     { size_t bl = 0, tm = 0; int32_t z[1200]; for (int i = 0; i < 1200; i++) z[i] = 7000 + (i * 7919) % 6007;
       CHECK(lmq_find_loop(z, 1200, 1, &bl, &tm) == 0, "distinct text is no loop");
-      /* a loop with small changes: a 60-token paragraph repeated, one token changed in each round */
-      for (int i = 0; i < 1200; i++) z[i] = 7000 + (i % 60) * 13 + ((i % 60) == 30 ? i / 60 : 0);
+      /* a loop with small changes: a 100-token paragraph repeated, one token changed in each round */
+      for (int i = 0; i < 1200; i++) z[i] = 7000 + (i % 100) * 13 + ((i % 100) == 50 ? i / 100 : 0);
       CHECK(lmq_find_loop(z, 1200, 1, &bl, &tm) == 2, "a loop with a changing token is found by the fuzzy test");
       CHECK(lmq_find_loop(z, 1200, 0, &bl, &tm) == 0, "fuzzy test off: only exact loops count");
       for (int i = 0; i < 1200; i++) z[i] = 100 + (i % 90);
