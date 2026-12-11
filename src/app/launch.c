@@ -68,6 +68,8 @@ static char *local_get(int port, const char *path) {
     return buf;
 }
 
+/* number of requests the server has handled so far, -1 when unknown */
+static long health_requests(int port) { char *r = local_get(port, "/health"); const char *p = r ? strstr(r, "\"requests\":") : NULL; const long v = p ? atol(p + 11) : -1; free(r); return v; }
 static bool server_up(int port) { char *r = local_get(port, "/health"); const bool ok = r && strstr(r, "\"status\":\"ok\""); free(r); return ok; }
 
 static bool on_path(const char *prog) {
@@ -132,10 +134,10 @@ static bool setup_pi(int port, char *err, size_t en) {
 static bool setup_opencode(int port, char *cfg_path, size_t cap, char *err, size_t en) {
     char *d = home_path(".config/lmq"); char *p = home_path(".config/lmq/opencode.json"); if (!d || !p) { snprintf(err, en, "HOME is not set"); free(d); free(p); return false; }
     mkdirs(d);
-    char buf[1500]; const int k = snprintf(buf, sizeof buf,
-        "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"model\": \"lmq/%s\",\n  \"provider\": {\n    \"lmq\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"LM-QWENT\",\n"
+    char buf[1800]; const int k = snprintf(buf, sizeof buf,
+        "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"model\": \"lmq/%s\",\n  \"small_model\": \"lmq/%s\",\n  \"enabled_providers\": [\"lmq\"],\n  \"provider\": {\n    \"lmq\": {\n      \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"LM-QWENT\",\n"
         "      \"options\": { \"baseURL\": \"http://127.0.0.1:%d/v1\", \"apiKey\": \"none\" },\n      \"models\": {\n        \"%s\": { \"name\": \"%s\", \"tool_call\": true, \"reasoning\": true, \"limit\": { \"context\": 131072, \"output\": 8192 } }\n      }\n    }\n  }\n}\n",
-        OPENCODE_ID, port, OPENCODE_ID, MODEL_ID);
+        OPENCODE_ID, OPENCODE_ID, port, OPENCODE_ID, MODEL_ID);
     const bool ok = write_file(p, buf, (size_t)k);
     if (!ok) snprintf(err, en, "cannot write %s", p); else snprintf(cfg_path, cap, "%s", p);
     free(d); free(p); return ok;
@@ -358,6 +360,19 @@ static int launch_core(const char *client, const launch_opts *o) {
         setenv("API_TIMEOUT_MS", "3600000", 1);                  /* the first request reads a prompt of about 20,000 tokens */
         setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1", 1); setenv("DISABLE_TELEMETRY", "1", 1);
     }
+    char oc_model[64] = "";
+    if (!strcmp(ci->name, "opencode")) {                                 /* opencode remembers the last model you chose and would use it over the config: name ours on the command line */
+        bool own = false; for (int i = 0; i < cargc; i++) if (!strcmp(cargv[i], "-m") || !strcmp(cargv[i], "--model")) own = true;
+        snprintf(oc_model, sizeof oc_model, "lmq/%s", OPENCODE_ID);
+        args[n++] = "--standalone";                                       /* opencode 2.x serves clients from a background service that never sees our config: use a private one */
+        if (!own) {
+            int i0 = 0;
+            if (cargc > 0 && cargv[0][0] != '-') { args[n++] = cargv[0]; i0 = 1; }          /* a subcommand such as run comes first */
+            args[n++] = "--model"; args[n++] = oc_model;
+            for (int i = i0; i < cargc && n < 62; i++) args[n++] = cargv[i];
+            cargc = 0;
+        }
+    }
     for (int i = 0; i < cargc && n < 62; i++) args[n++] = cargv[i];
     args[n] = NULL;
     if (occfg[0]) setenv("OPENCODE_CONFIG", occfg, 1);
@@ -367,7 +382,7 @@ static int launch_core(const char *client, const launch_opts *o) {
         launch_hint(ci->name, ci->bin, md); free(md_alloc);
     }
     if (!o->warm) fprintf(stderr, "launch: %s -> lmq serve on port %d\n", ci->name, port);
-    int status = 0;
+    int status = 0; const long req0 = health_requests(port);
     const pid_t child = fork();
     if (child < 0) { perror("fork"); status = 1; }
     else if (!child) {
@@ -395,6 +410,7 @@ static int launch_core(const char *client, const launch_opts *o) {
                                strncpy(G_wu.res[G_wu.nres].kind, !strcmp(pr.action, "restored") ? "already up to date" : G_wu.update ? "updated" : "new", 23); G_wu.res[G_wu.nres].tokens = pr.tokens; }
         }
             }
+    if (!o->warm && req0 >= 0 && health_requests(port) == req0) fprintf(stderr, "launch: warning: %s sent no request to lmq. The answers came from another model it has selected (not LM-QWENT); pick the lmq model inside %s.\n", client, client);
     if (server) { if (!o->warm) fprintf(stderr, "launch: stopping the server\n"); kill(server, SIGINT); waitpid(server, NULL, 0); }
     return status;
 }
