@@ -803,7 +803,10 @@ static lmq_json *anthropic_to_openai(const lmq_json *a, char *err, size_t en) {
     static const char *copy[] = { "stream", "temperature", "top_p", "top_k", "max_tokens" };
     for (size_t i = 0; i < sizeof copy / sizeof *copy; i++) if ((v = lmq_json_get(a, copy[i]))) { char *d = lmq_json_dump_compact(v, NULL); lmq_json *cp = d ? lmq_json_parse(d, strlen(d), NULL, 0) : NULL; free(d); if (cp) lmq_json_object_set(o, copy[i], cp); }
     if ((v = lmq_json_get(a, "stop_sequences")) && lmq_json_get_type(v) == LMQ_JSON_ARRAY) { char *d = lmq_json_dump_compact(v, NULL); lmq_json *cp = d ? lmq_json_parse(d, strlen(d), NULL, 0) : NULL; free(d); if (cp) lmq_json_object_set(o, "stop", cp); }
-    if ((v = lmq_json_get(a, "thinking")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT) { const lmq_json *ty = lmq_json_get(v, "type"); if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING && !strcmp(lmq_json_string(ty, NULL), "disabled")) lmq_json_object_set(o, "reasoning_effort", jstr_n("none", 4)); }
+    if ((v = lmq_json_get(a, "thinking")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT) { const lmq_json *ty = lmq_json_get(v, "type"); if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING && !strcmp(lmq_json_string(ty, NULL), "disabled")) lmq_json_object_set(o, "reasoning_effort", jstr_n("none", 4)); else if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING && !strcmp(lmq_json_string(ty, NULL), "enabled")) {   /* budget_tokens picks the effort */
+            const lmq_json *bt = lmq_json_get(v, "budget_tokens"); const double b = bt && lmq_json_get_type(bt) == LMQ_JSON_NUMBER ? lmq_json_number(bt) : 0;
+            lmq_json_object_set(o, "reasoning_effort", jstr(b <= 0 ? "high" : b <= 4096 ? "low" : b <= 24000 ? "high" : "xhigh")); } }
+    if ((v = lmq_json_get(a, "output_config")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT && (v = lmq_json_get(v, "effort")) && lmq_json_get_type(v) == LMQ_JSON_STRING && !lmq_json_get(o, "reasoning_effort")) lmq_json_object_set(o, "reasoning_effort", jstr(lmq_json_string(v, NULL)));
     return o;
 }
 
@@ -837,6 +840,15 @@ static void handle_chat(server *S, int fd, const request *rq, int api, bool coun
         else if (!strcmp(e, "minimal") || !strcmp(e, "low")) { think = 1; effort = "low"; }
         else if (!strcmp(e, "medium") || !strcmp(e, "high")) { think = 1; effort = "high"; }
         else if (!strcmp(e, "xhigh") || !strcmp(e, "max")) { think = 1; effort = "xhigh"; }
+    }
+    if ((v = lmq_json_get(req, "reasoning")) && lmq_json_get_type(v) == LMQ_JSON_OBJECT) {          /* OpenRouter style: reasoning { effort | enabled } */
+        const lmq_json *ef = lmq_json_get(v, "effort"), *en = lmq_json_get(v, "enabled");
+        if (en && lmq_json_get_type(en) == LMQ_JSON_BOOL && !lmq_json_bool(en)) think = 0;
+        else if (ef && lmq_json_get_type(ef) == LMQ_JSON_STRING) { const char *e = lmq_json_string(ef, NULL); if (!strcmp(e, "none") || !strcmp(e, "off")) think = 0; else if (!strcmp(e, "minimal") || !strcmp(e, "low")) { think = 1; effort = "low"; } else if (!strcmp(e, "medium") || !strcmp(e, "high")) { think = 1; effort = "high"; } else if (!strcmp(e, "xhigh") || !strcmp(e, "max")) { think = 1; effort = "xhigh"; } }
+    }
+    if ((v = lmq_json_get(req, "thinking"))) {                                                         /* z.ai / DeepSeek style: thinking { type } or a bare string */
+        const lmq_json *ty = lmq_json_get_type(v) == LMQ_JSON_OBJECT ? lmq_json_get(v, "type") : v;
+        if (ty && lmq_json_get_type(ty) == LMQ_JSON_STRING) { const char *t = lmq_json_string(ty, NULL); if (!strcmp(t, "disabled") || !strcmp(t, "none") || !strcmp(t, "off")) think = 0; else if (!strcmp(t, "enabled")) think = 1; }
     }
     if ((v = lmq_json_get(req, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;   /* top-level form (pi thinkingFormat "qwen", vLLM-style clients) */
     if ((v = lmq_json_get(req, "chat_template_kwargs")) && (v = lmq_json_get(v, "enable_thinking")) && lmq_json_get_type(v) == LMQ_JSON_BOOL) think = lmq_json_bool(v) ? 1 : 0;

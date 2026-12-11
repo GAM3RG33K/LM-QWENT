@@ -5,6 +5,7 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 ## Unreleased
 
 ### Fixed
+- Other clients' thinking settings were ignored too. The server now also reads `reasoning: {effort | enabled}` (OpenRouter style) and `thinking: {type}` or a bare `thinking` string (z.ai / DeepSeek style) on chat requests, and on the Anthropic endpoint `thinking: {type: "enabled", budget_tokens}` (up to 4096 tokens = low, up to 24000 = high, more = xhigh) and `output_config.effort`. Before, only `thinking: disabled` was read there, so Claude Code could turn thinking off but never choose a level. Checked on the OpenUncensored model through both endpoints.
 - Thinking could not be turned off from pi. The pi entry written by `lmq launch pi` set `supportsReasoningEffort` to false, so pi sent no thinking setting at all and the server fell back to its default (thinking on). The entry now sets `supportsReasoningEffort: true` and `thinkingFormat: "qwen"`, and the server accepts the top-level `enable_thinking` field that format sends. Existing installs: re-run `lmq launch pi`, or add those two keys to the `lmq` entry's `compat` in `~/.pi/agent/models.json`. Checked on the OpenUncensored model: `enable_thinking: false` (top-level or inside `chat_template_kwargs`) and `reasoning_effort: "none"` give 0 thinking characters; `enable_thinking: true` thinks.
 
 ## 0.2.3 - 2026-12-10
