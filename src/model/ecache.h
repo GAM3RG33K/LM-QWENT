@@ -47,5 +47,11 @@ bool lmq_prefetch_wait(lmq_prefetch *h, int job);
 bool lmq_prefetch_end(lmq_prefetch *h);
 
 lmq_ecache_stats lmq_ecache_stats_get(const lmq_ecache *c);
+/* Scan mode (prompt reading): newly read slices go to a cold list of at most cold_cap slots that recycles itself, so a
+ * long scan cannot push out the slices decoding uses most; hits during the scan are not promoted. Off: normal LRU, and
+ * cold leftovers are evicted first. cold_cap must be smaller than the slot count, or the call turns scan mode off. */
+void lmq_ecache_set_scan(lmq_ecache *c, bool on, uint32_t cold_cap);
+/* True when key has a slot (resident, or being read by a prefetch that has not ended). Changes nothing. */
+bool lmq_ecache_has(const lmq_ecache *c, uint32_t key);
 
 #endif

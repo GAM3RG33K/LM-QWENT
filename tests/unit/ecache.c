@@ -70,6 +70,25 @@ int main(void) {
         lmq_ecache_free(pc);
     }
 
+    /* scan mode: a long read of other keys must not push out the keys used before it */
+    {
+        lmq_budget sl; lmq_budget_init(&sl, 0); lmq_ecache *sc = lmq_ecache_new(&sl, 10 * SLOT, SLOT, 100);   /* 10 slots */
+        for (uint32_t k = 0; k < 6; k++) lmq_ecache_get(sc, k, fd, (k % 8) * 256, 200);          /* the hot set */
+        lmq_ecache_set_scan(sc, true, 3);
+        for (uint32_t k = 30; k < 60; k++) { const uint8_t *p = lmq_ecache_get(sc, k, fd, (k % 8) * 256, 200); CHECK(p && memcmp(p, data + (k % 8) * 256, 200) == 0, "scan read %u wrong", k); }
+        for (uint32_t k = 0; k < 6; k++) CHECK(lmq_ecache_has(sc, k), "hot key %u evicted by the scan", k);
+        CHECK(lmq_ecache_has(sc, 59) && lmq_ecache_has(sc, 58) && lmq_ecache_has(sc, 57), "the scan's latest keys not kept");
+        { lmq_prefetch *h; uint32_t keys[2] = { 70, 71 }; int fds2[2] = { fd, fd }; uint64_t offs2[2] = { 0, 256 }; uint32_t nb2[2] = { 200, 200 };
+          h = lmq_ecache_prefetch_begin(sc, 2, keys, fds2, offs2, nb2, NULL); CHECK(lmq_prefetch_end(h), "prefetch in scan mode failed");
+          for (uint32_t k = 0; k < 6; k++) CHECK(lmq_ecache_has(sc, k), "hot key %u evicted by a scan prefetch", k); }
+        lmq_ecache_set_scan(sc, false, 0);
+        lmq_ecache_get(sc, 80, fd, 0, 200); lmq_ecache_get(sc, 81, fd, 256, 200);   /* normal misses take the scan's leftovers first */
+        for (uint32_t k = 0; k < 6; k++) CHECK(lmq_ecache_has(sc, k), "hot key %u evicted before the scan leftovers", k);
+        lmq_ecache_set_scan(sc, true, 10); CHECK(lmq_ecache_get(sc, 90, fd, 0, 200) != NULL, "cold_cap >= slots must fall back to plain LRU");
+        lmq_ecache_set_scan(sc, false, 0);
+        lmq_ecache_free(sc);
+    }
+
     /* ledger limits */
     lmq_budget small; lmq_budget_init(&small, 7999999000ull);  /* only 1000 usable bytes */
     CHECK(lmq_ecache_new(&small, 5 * SLOT, SLOT, 10) == NULL && small.reserved_bytes == 0, "cache created beyond the ledger");

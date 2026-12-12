@@ -242,3 +242,18 @@ Needle test with fewer experts (same day, OpenUncensored IQ4_XS, `--context 4096
 | 4 | 264.2 s (134 tok/s) | 8.50 tok/s | both notes |
 
 Prefill barely changes because each 1,024-token block reads nearly every expert of a layer anyway (about 610 GB of SSD reads per run, hit rate 42 to 46%). At this length decode is dominated by attention over the long context, so fewer experts save little there. Retrieval survived 4 experts; the accuracy loss shows up in the token-level numbers above, not in this test.
+
+### Same day: cache-aware routing (`--cache-route`) and a scan-resistant cache for prompt reading
+
+Cache-aware routing: after the normal top-8 choice, a chosen expert whose slices are not in the cache and whose routing weight is below SKIP is swapped for the best-ranked resident expert whose router logit is within MARGIN of it, or dropped if there is none; at most 2 changes per layer, weights recomputed as the softmax over the final set. Decode only. The idea: most of the SSD wait per token is for a few experts with small weights, and a near-tie resident expert is almost as good. Accuracy (`build/lmq-expertkl MODEL docs/ARCHITECTURE.md car:SKIP,MARGIN 256`, OpenUncensored IQ4_XS, against normal routing):
+
+| SKIP, MARGIN | Top-1 agreement | Mean KL | Perplexity (normal 9.66) | tok/s teacher forced (normal 10.3 to 10.5) | swapped / dropped of 10,240 layer-steps |
+|---|---|---|---|---|---|
+| 0.05, 0.5 | 93.8% | 0.017 | 9.70 | 9.9 | 129 / 31 |
+| 0.10, 1.0 | 87.1% | 0.041 | 10.02 | 13.5 | 5,680 / 73 |
+| 0.15, 1.5 (`on`) | 85.5% | 0.099 | 10.26 | 15.7 | 11,398 / 82 |
+| for comparison: `--experts 6` | 87.5% | 0.094 | 10.64 | 12.7 | |
+
+In `lmq chat` (300-token story, `--no-snap`, alternating runs on a machine with 3 GB of swap in use): normal 7.6 and 9.4 tok/s, `--cache-route on` 18.5 and 18.7 tok/s; expert hits 80% to 90%, SSD reads 33.8 to 16.7 GB. The text stays coherent. Swaps far outnumber drops: when a low-weight expert is missing there is nearly always a resident one close by.
+
+Scan-resistant cache for prompts: the expert cache now has a hot and a cold list. While a prompt of 256 tokens or more is read, new slices go to the cold list, which holds at most a quarter of the slots (at least one layer's worth, 3 x 256 + 48) and recycles its own oldest; hits are not promoted. Afterwards, misses take cold slots first. `tests/unit/ecache.c` checks that a long scan leaves an earlier hot set resident. After a 9,970-token prompt (`--context 16384`), 200 generated tokens: 5.42 tok/s before, 6.67 tok/s with the cold list (identical output, it only changes which slices stay cached), 10.89 tok/s with `--cache-route on` as well. On by default; `LMQ_SCAN_PREFILL=0` turns it off.

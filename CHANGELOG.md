@@ -5,7 +5,11 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 ## Unreleased
 
 ### Added
+- `--cache-route on|off|SKIP,MARGIN` for `lmq chat` and `lmq serve` (off by default): cache-aware routing while generating. When a chosen expert is not in memory and its routing weight is below SKIP (on = 0.15), the engine uses the best-ranked expert that is in memory and whose router score is within MARGIN (on = 1.5) of it, or else leaves the expert out (at most 2 changes per layer); the weights are recomputed for the final set. Measured on the 4-bit OpenUncensored IQ4_XS file: a 300-token story went from 7.6 to 9.4 tok/s to 18.5 to 18.7 tok/s (two runs each, back to back), SSD reads per run halved (33.8 to 16.7 GB); after a 10K-token prompt, decode went from 6.7 to 10.9 tok/s. Accuracy cost (`build/lmq-expertkl ... car:0.15,1.5`, 256 tokens teacher forced): top-1 agreement 85.5%, mean KL 0.099, perplexity 9.66 to 10.26, which is better than `--experts 6` (10.64) at a much larger speed gain.
 - `--experts N` for `lmq chat` and `lmq serve`: route N experts per token instead of the checkpoint's 8. Fewer experts mean less GPU work and fewer SSD reads, at an accuracy cost. Measured on the 4-bit OpenUncensored IQ4_XS file (256 tokens of docs/ARCHITECTURE.md, teacher forced, `build/lmq-expertkl`): 6 experts agree with 8 on the top token at 87.5% of positions, mean KL 0.09, perplexity 9.66 to 10.64, 22% faster on that text and 7% faster in a 300-token story; 4 experts: 74.6%, mean KL 0.40, perplexity 12.62, 40% faster. The default stays at the checkpoint's count. Prompt snapshots made with another expert count are not reused.
+
+### Changed
+- Reading a prompt of 256 tokens or more no longer pushes the most-used expert slices out of the cache: slices read for the prompt go to a cold part of the cache (a quarter of it) that recycles itself, and are the first to go afterwards. Output is unchanged (identical text with and without it); decode after a 10K-token prompt on the 4-bit file went from 5.4 to 6.7 tok/s. `LMQ_SCAN_PREFILL=0` restores the old behaviour.
 
 ## 0.2.4 - 2026-12-12
 

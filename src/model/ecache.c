@@ -14,20 +14,46 @@ struct lmq_ecache {
     int32_t *slot_of_key;     /* key -> slot or -1 */
     int32_t *key_of_slot;     /* slot -> key or -1 */
     uint8_t *fresh;           /* slot was filled by a prefetch and not yet looked up (that lookup is not a hit) */
-    int32_t *prev, *next;     /* LRU list over slots: head = most recent */
-    int32_t head, tail;
+    int32_t *prev, *next;     /* two LRU lists over the slots (hot and cold): head = most recent */
+    int32_t head[2], tail[2];
+    uint8_t *cold;            /* slot is on the cold list: filled while scan mode was on and not used since */
+    uint32_t ncold, cold_cap; /* cold slots, and how many a scan may hold before it evicts its own */
+    bool scan;
     uint32_t used;
     lmq_ecache_stats st;
 };
 
 static void unlink_slot(lmq_ecache *c, int32_t s) {
-    if (c->prev[s] >= 0) c->next[c->prev[s]] = c->next[s]; else c->head = c->next[s];
-    if (c->next[s] >= 0) c->prev[c->next[s]] = c->prev[s]; else c->tail = c->prev[s];
+    const int l = c->cold[s];
+    if (c->prev[s] >= 0) c->next[c->prev[s]] = c->next[s]; else c->head[l] = c->next[s];
+    if (c->next[s] >= 0) c->prev[c->next[s]] = c->prev[s]; else c->tail[l] = c->prev[s];
+    if (l) c->ncold--;
 }
-static void push_front(lmq_ecache *c, int32_t s) {
-    c->prev[s] = -1; c->next[s] = c->head;
-    if (c->head >= 0) c->prev[c->head] = s; else c->tail = s;
-    c->head = s;
+static void push_list(lmq_ecache *c, int32_t s, int l) {
+    c->cold[s] = (uint8_t)l; if (l) c->ncold++;
+    c->prev[s] = -1; c->next[s] = c->head[l];
+    if (c->head[l] >= 0) c->prev[c->head[l]] = s; else c->tail[l] = s;
+    c->head[l] = s;
+}
+static void push_front(lmq_ecache *c, int32_t s) { push_list(c, s, 0); }
+/* A slot that was just used: in scan mode it stays on its list (a scan must not promote), otherwise it becomes hot. */
+static void touch(lmq_ecache *c, int32_t s) {
+    const int l = c->scan ? c->cold[s] : 0;
+    if (c->head[l] == s && c->cold[s] == l) return;
+    unlink_slot(c, s); push_list(c, s, l);
+}
+/* The slot to refill. Scan mode takes the hot list's least recent slot until it holds cold_cap slots, then recycles its
+ * own oldest; otherwise leftovers of a scan go first. */
+static int32_t victim(const lmq_ecache *c) {
+    if (c->scan) return (c->ncold >= c->cold_cap || c->tail[0] < 0) ? c->tail[1] : c->tail[0];
+    return c->tail[1] >= 0 ? c->tail[1] : c->tail[0];
+}
+/* Where a newly filled slot goes. */
+static void insert_new(lmq_ecache *c, int32_t s) { unlink_slot(c, s); push_list(c, s, c->scan ? 1 : 0); }
+
+void lmq_ecache_set_scan(lmq_ecache *c, bool on, uint32_t cold_cap) {
+    if (!c) return;
+    c->scan = on && cold_cap > 0 && cold_cap < c->n_slots; c->cold_cap = cold_cap;
 }
 
 lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys) { return lmq_ecache_new_with(ledger, capacity_bytes, slot_bytes, n_keys, NULL, NULL); }
@@ -46,10 +72,10 @@ lmq_ecache *lmq_ecache_new_with(lmq_budget *ledger, uint64_t capacity_bytes, uin
     c->mem = alloc ? alloc((size_t)total) : malloc((size_t)total);
     c->slot_of_key = malloc(sizeof(int32_t) * n_keys);
     c->key_of_slot = malloc(sizeof(int32_t) * (size_t)n);
-    c->prev = malloc(sizeof(int32_t) * (size_t)n); c->next = malloc(sizeof(int32_t) * (size_t)n); c->fresh = calloc((size_t)n, 1);
-    if (!c->fresh || !c->mem || !c->slot_of_key || !c->key_of_slot || !c->prev || !c->next) { lmq_ecache_free(c); return NULL; }
+    c->prev = malloc(sizeof(int32_t) * (size_t)n); c->next = malloc(sizeof(int32_t) * (size_t)n); c->fresh = calloc((size_t)n, 1); c->cold = calloc((size_t)n, 1);
+    if (!c->cold || !c->fresh || !c->mem || !c->slot_of_key || !c->key_of_slot || !c->prev || !c->next) { lmq_ecache_free(c); return NULL; }
     for (uint32_t i = 0; i < n_keys; i++) c->slot_of_key[i] = -1;
-    c->head = c->tail = -1;
+    c->head[0] = c->head[1] = c->tail[0] = c->tail[1] = -1;
     for (uint32_t s = 0; s < c->n_slots; s++) { c->key_of_slot[s] = -1; push_front(c, (int32_t)s); }
     c->st.slots = c->n_slots;
     return c;
@@ -59,7 +85,7 @@ void lmq_ecache_free(lmq_ecache *c) {
     if (!c) return;
     if (c->ledger) lmq_budget_release(c->ledger, c->reserved);
     if (c->release) c->release(c->mem); else free(c->mem);
-    free(c->slot_of_key); free(c->key_of_slot); free(c->prev); free(c->next); free(c->fresh);
+    free(c->slot_of_key); free(c->key_of_slot); free(c->prev); free(c->next); free(c->fresh); free(c->cold);
     free(c);
 }
 
@@ -68,10 +94,10 @@ const uint8_t *lmq_ecache_get(lmq_ecache *c, uint32_t key, int fd, uint64_t offs
     int32_t s = c->slot_of_key[key];
     if (s >= 0) {
         if (c->fresh[s]) c->fresh[s] = 0; else c->st.hits++;
-        if (c->head != s) { unlink_slot(c, s); push_front(c, s); }
+        touch(c, s);
         return c->mem + (size_t)s * c->slot_bytes;
     }
-    s = c->tail; /* least recently used slot */
+    s = victim(c);
     c->fresh[s] = 0;
     uint8_t *dst = c->mem + (size_t)s * c->slot_bytes;
     uint32_t got = 0;
@@ -85,9 +111,11 @@ const uint8_t *lmq_ecache_get(lmq_ecache *c, uint32_t key, int fd, uint64_t offs
     }
     c->st.misses++; c->st.bytes_read += nbytes;
     c->slot_of_key[key] = s; c->key_of_slot[s] = (int32_t)key; c->used++;
-    unlink_slot(c, s); push_front(c, s);
+    insert_new(c, s);
     return dst;
 }
+
+bool lmq_ecache_has(const lmq_ecache *c, uint32_t key) { return c && key < c->n_keys && c->slot_of_key[key] >= 0; }
 
 lmq_ecache_stats lmq_ecache_stats_get(const lmq_ecache *c) {
     lmq_ecache_stats s = c->st; s.used = c->used; return s;
@@ -118,12 +146,12 @@ lmq_prefetch *lmq_ecache_prefetch_begin(lmq_ecache *c, size_t n, const uint32_t 
         const uint32_t key = keys[i];
         if (key >= c->n_keys || nbytes[i] > c->slot_bytes || nbytes[i] == 0) continue;
         int32_t s = c->slot_of_key[key];
-        if (s >= 0) { c->st.hits++; c->fresh[s] = 1; /* the get that follows must not count this hit again */ if (c->head != s) { unlink_slot(c, s); push_front(c, s); } continue; }
-        s = c->tail;
+        if (s >= 0) { c->st.hits++; c->fresh[s] = 1; /* the get that follows must not count this hit again */ touch(c, s); continue; }
+        s = victim(c);
         int32_t old = c->key_of_slot[s];
         if (old >= 0) { c->slot_of_key[old] = -1; c->key_of_slot[s] = -1; c->used--; c->st.evictions++; }
         c->slot_of_key[key] = s; c->key_of_slot[s] = (int32_t)key; c->used++; c->fresh[s] = 1;
-        unlink_slot(c, s); push_front(c, s);
+        insert_new(c, s);
         c->st.misses++; c->st.bytes_read += nbytes[i];
         h->jobs[h->nj] = (pjob){ c->mem + (size_t)s * c->slot_bytes, fds[i], offsets[i], nbytes[i], key, 0 };
         if (job_of_req) job_of_req[i] = (int)h->nj;

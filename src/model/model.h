@@ -15,6 +15,10 @@ void lmq_model_set_os_cache(bool on);
 /* Progress of lmq_model_open_ex: stage text and done/total counts (total 0 when unknown). Set before opening; NULL turns it off. */
 void lmq_model_set_progress(void (*cb)(void *ctx, const char *stage, uint64_t done, uint64_t total), void *ctx);
 
+/* Cache-aware routing for decode (see LMQ_CACHE_ROUTE in model.c): a chosen expert that is not in the cache and weighs
+ * less than skip is swapped for a resident expert whose router logit is within margin, or dropped. skip 0 turns it off. */
+void lmq_set_cache_route(float skip, float margin);
+
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 250 MB */
     uint64_t expert_cache_bytes;  /* 0 fills whatever the ledger has left, up to all experts */

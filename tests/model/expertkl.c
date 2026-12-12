@@ -1,7 +1,8 @@
 /* Accuracy cost of routing fewer experts per token: the same text is teacher forced through the model with the
  * checkpoint's expert count and with K experts (Metal engine), and every position's next-token distribution is
  * compared (KL divergence, top-1 agreement) together with the perplexity of the text under each.
- * Usage: lmq-expertkl MODEL_DIR TEXT_FILE K [N_TOKENS]   (N_TOKENS default 256, the text is cut to it) */
+ * Usage: lmq-expertkl MODEL_DIR TEXT_FILE K [N_TOKENS]   (N_TOKENS default 256, the text is cut to it)
+ *        K may be car:SKIP,MARGIN: the test run keeps the expert count and uses cache-aware routing instead. */
 #include <dirent.h>
 #include <math.h>
 #include <stdio.h>
@@ -59,7 +60,9 @@ static double run(char **paths, size_t np, uint32_t experts, const int32_t *seq,
 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: lmq-expertkl MODEL_DIR TEXT_FILE K [N_TOKENS]\n"); return 2; }
-    const uint32_t K = (uint32_t)atoi(argv[3]); const int want = argc > 4 ? atoi(argv[4]) : 256;
+    float car_skip = 0, car_margin = 0.5f; const bool car = !strncmp(argv[3], "car:", 4);
+    if (car) sscanf(argv[3] + 4, "%f,%f", &car_skip, &car_margin);
+    const uint32_t K = car ? 0 : (uint32_t)atoi(argv[3]); const int want = argc > 4 ? atoi(argv[4]) : 256;
     char *paths[8]; const size_t np = find_shards(argv[1], paths, 8); if (!np) { fprintf(stderr, "no shards in %s\n", argv[1]); return 2; }
     FILE *f = fopen(argv[2], "rb"); if (!f) { perror(argv[2]); return 2; }
     char *text = malloc(1 << 20); const size_t tl = fread(text, 1, (1 << 20) - 1, f); fclose(f); text[tl] = 0;
@@ -79,6 +82,7 @@ int main(int argc, char **argv) {
     if (!ref || !alt) { fprintf(stderr, "out of memory\n"); return 1; }
     double s_ref, s_alt;
     const double nll_ref = run(paths, np, 0, seq, n, ref, &V, &s_ref);
+    if (car) lmq_set_cache_route(car_skip, car_margin);
     const double nll_alt = run(paths, np, K, seq, n, alt, &V, &s_alt);
 
     double *a = malloc((size_t)V * 8), *b = malloc((size_t)V * 8); float *row = malloc((size_t)V * 4);
@@ -92,9 +96,11 @@ int main(int argc, char **argv) {
         for (size_t k = 0; k < V; k++) { const double pa = exp(a[k]); if (pa > 1e-12) kl += pa * (a[k] - b[k]); if (a[k] > a[ta]) ta = k; if (b[k] > b[tb]) tb = k; }
         kl_sum += kl; if (kl > kl_worst) kl_worst = kl; agree += ta == tb;
     }
-    printf("%d tokens of %s, reference = the checkpoint's expert count, test = %u experts\n", n, argv[2], K);
+    if (car) printf("%d tokens of %s, reference = normal routing, test = cache-aware routing (skip %.3f, margin %.2f)\n", n, argv[2], car_skip, car_margin);
+    else printf("%d tokens of %s, reference = the checkpoint's expert count, test = %u experts\n", n, argv[2], K);
     printf("top-1 agreement %d/%d (%.1f%%), mean KL %.4f, worst KL %.4f\n", agree, n, 100.0 * agree / n, kl_sum / n, kl_worst);
     printf("perplexity: reference %.3f, %u experts %.3f\n", exp(nll_ref / (n - 1)), K, exp(nll_alt / (n - 1)));
     printf("time: reference %.1f s (%.2f tok/s), %u experts %.1f s (%.2f tok/s)\n", s_ref, n / s_ref, K, s_alt, n / s_alt);
+    lmq_prof_report();
     return 0;
 }

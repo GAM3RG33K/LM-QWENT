@@ -164,6 +164,7 @@ static uint64_t gpu_scratch_bytes(const lmq_model *m, uint32_t bind_layers) {
 }
 
 static double g_t_gwait, g_t_ghost, g_t_gcpu_total; static unsigned long g_n_gpu_tokens;
+static unsigned long g_car_layers, g_car_missing, g_car_swapped, g_car_dropped;
 static double g_pf_dense, g_pf_route, g_pf_fetch, g_pf_expert, g_pf_setup;   /* prefill wall time: dense half (encode + wait), host routing, expert reads, expert step wait, token setup */
 static double g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2; static unsigned long g_n_layer;
 static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec; }
@@ -625,7 +626,7 @@ static void layer_post(const lmq_model *m, uint32_t il, float *streams, const fl
 }
 
 /* Optional timing (LMQ_PROF=1): seconds spent in the attention-side half, the MoE and the expert fetches. */
-void lmq_prof_report(void) { if (g_pf_dense > 0) fprintf(stderr, "prof prefill wall: token setup %.2f s, dense half %.2f s, host routing %.2f s, expert reads %.2f s, expert step %.2f s\n", g_pf_setup, g_pf_dense, g_pf_route, g_pf_fetch, g_pf_expert); if (g_n_gpu_tokens) fprintf(stderr, "prof gpu: %lu tokens: encode dense half %.2f s, wait for dense half + router %.2f s, host routing + expert reads %.2f s; GPU busy: gdn layers %.2f s, attention layers %.2f s, expert step %.2f s, head %.2f s\n", g_n_gpu_tokens, g_t_ghost, g_t_gwait, g_t_gcpu_total, lmq_mtl_gpu_seconds(0), lmq_mtl_gpu_seconds(1), lmq_mtl_gpu_seconds(2), lmq_mtl_gpu_seconds(3)); if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
+void lmq_prof_report(void) { if (g_pf_dense > 0) fprintf(stderr, "prof prefill wall: token setup %.2f s, dense half %.2f s, host routing %.2f s, expert reads %.2f s, expert step %.2f s\n", g_pf_setup, g_pf_dense, g_pf_route, g_pf_fetch, g_pf_expert); if (g_car_layers) fprintf(stderr, "prof cache-aware routing: %lu layer-steps, %lu chosen experts missing, %lu swapped for a resident one, %lu dropped\n", g_car_layers, g_car_missing, g_car_swapped, g_car_dropped); if (g_n_gpu_tokens) fprintf(stderr, "prof gpu: %lu tokens: encode dense half %.2f s, wait for dense half + router %.2f s, host routing + expert reads %.2f s; GPU busy: gdn layers %.2f s, attention layers %.2f s, expert step %.2f s, head %.2f s\n", g_n_gpu_tokens, g_t_ghost, g_t_gwait, g_t_gcpu_total, lmq_mtl_gpu_seconds(0), lmq_mtl_gpu_seconds(1), lmq_mtl_gpu_seconds(2), lmq_mtl_gpu_seconds(3)); if (g_n_layer) fprintf(stderr, "prof: %lu layer-steps: attention/gdn half %.2f s, moe %.2f s (of which expert fetch %.2f s), output head %.2f s\nprof: attn-side hc mix %.2f s, gdn block %.2f s, attention block %.2f s, combine+ffn-side mix %.2f s\n", g_n_layer, g_t_pre, g_t_moe, g_t_fetch, g_t_head, g_t_mix1, g_t_blk_gdn, g_t_blk_attn, g_t_mix2); }
 
 /* One layer for the token at slot pos. */
 static bool layer_body(const lmq_model *m, lmq_session *s, uint32_t il, uint32_t pos, const uint32_t *rp, const float *ple_emb, float *streams, float *cur, float *blk, float *ffn, float *inject) {
@@ -687,6 +688,42 @@ static lmq_mtl_cmd *gpu_encode_head(const lmq_model *m) {
     return cb;
 }
 
+/* Cache-aware routing (LMQ_CACHE_ROUTE="SKIP[,MARGIN]", off by default): after the normal top-k, a chosen expert whose
+ * slices are not all in the cache and whose routing weight is below SKIP is replaced by the best-ranked resident expert
+ * outside the top-k whose logit is within MARGIN of it, or else dropped; at most 2 changes per layer. The weights are
+ * the softmax over the final set, as the model would compute it for that set. Decode only; prefill is unchanged. */
+static int g_car_on = -1; static float g_car_skip = 0.05f, g_car_margin = 0.5f;
+void lmq_set_cache_route(float skip, float margin) { g_car_on = skip > 0; if (skip > 0) g_car_skip = skip; if (margin >= 0) g_car_margin = margin; }
+static bool expert_resident(const lmq_model *m, uint32_t il, uint32_t e) {
+    for (uint32_t w = 0; w < 3; w++) if (!lmq_ecache_has(m->ecache, (il * 3u + w) * m->cfg.n_expert + e)) return false;
+    return true;
+}
+/* ex/wts hold the normal top-U choice; on return keep[i] says whether entry i is used (dropped entries get weight 0). */
+static void cache_aware_route(const lmq_model *m, uint32_t il, const float *logits, uint32_t NE, uint32_t U, uint32_t *ex, float *wts, bool *keep) {
+    for (uint32_t i = 0; i < U; i++) keep[i] = true;
+    if (g_car_on < 0) { const char *e = getenv("LMQ_CACHE_ROUTE"); float a = 0, b = 0; const int n = e ? sscanf(e, "%f,%f", &a, &b) : 0; g_car_on = n >= 1 && a > 0; if (g_car_on) { g_car_skip = a; if (n >= 2 && b >= 0) g_car_margin = b; } }
+    if (!g_car_on || !m->ecache || NE > 256) return;
+    g_car_layers++;
+    bool chosen[256] = { false }; for (uint32_t i = 0; i < U; i++) chosen[ex[i]] = true;
+    uint32_t changes = 0;
+    for (int pass = 0; pass < (int)U && changes < 2; pass++) {
+        /* the lowest-weight missing expert not handled yet */
+        int lo = -1;
+        for (uint32_t i = 0; i < U; i++) if (keep[i] && wts[i] < g_car_skip && !expert_resident(m, il, ex[i]) && (lo < 0 || wts[i] < wts[lo])) lo = (int)i;
+        if (lo < 0) break;
+        if (pass == 0) for (uint32_t i = 0; i < U; i++) if (!expert_resident(m, il, ex[i])) g_car_missing++;
+        int best = -1;
+        for (uint32_t e = 0; e < NE; e++) if (!chosen[e] && logits[e] >= logits[ex[lo]] - g_car_margin && expert_resident(m, il, e) && (best < 0 || logits[e] > logits[best])) best = (int)e;
+        if (best >= 0) { chosen[ex[lo]] = false; ex[lo] = (uint32_t)best; chosen[best] = true; g_car_swapped++; wts[lo] = 1.0f;   /* resident now: not picked again */ }
+        else { keep[lo] = false; g_car_dropped++; }
+        changes++;
+    }
+    if (!changes) return;
+    float mx = -INFINITY; for (uint32_t i = 0; i < U; i++) if (keep[i] && logits[ex[i]] > mx) mx = logits[ex[i]];
+    double z = 0; for (uint32_t i = 0; i < U; i++) if (keep[i]) z += exp((double)logits[ex[i]] - mx);
+    for (uint32_t i = 0; i < U; i++) wts[i] = keep[i] ? (float)(exp((double)logits[ex[i]] - mx) / z) : 0.0f;
+}
+
 /* LMQ_ROUTE_TRACE=file: append one record per layer step (uint8 layer, uint8 count, uint16 expert ids) for offline cache-policy replay (scripts/cachesim.py) */
 static void route_trace(uint32_t il, const uint32_t *ex, uint32_t n) {
     static FILE *f; static int init;
@@ -716,16 +753,25 @@ static bool gpu_layers(const lmq_model *m, lmq_session *s, const float *ple_emb,
         size_t ids[64]; float wts[64]; uint32_t ex[64];
         if (!lmq_qwen4_route(g->logits_r, c->n_expert, U, 1.0f, ids, wts)) return false;
         for (uint32_t i = 0; i < U; i++) ex[i] = (uint32_t)ids[i];
+        bool keep[64]; cache_aware_route(m, il, g->logits_r, c->n_expert, U, ex, wts, keep);
         route_trace(il, ex, U);
-        int jobs[3 * 64]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, ex, U, jobs);
+        uint32_t kex[64], kidx[64], nk = 0; for (uint32_t i = 0; i < U; i++) if (keep[i]) { kidx[nk] = i; kex[nk++] = ex[i]; }
+        int kjobs[3 * 64], jobs[3 * 64]; void *pf = L->moe.prefetch_begin(L->moe.fetch_ctx, kex, nk, kjobs);
         if (!pf) return false;
-        /* resident experts first: they and the shared expert run while the missing slices are still being read */
-        uint32_t order[64], nres = 0, nmiss = 0;
-        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (!pend) order[nres++] = i; }
-        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (pend) order[nres + nmiss++] = i; }
+        for (uint32_t i = 0; i < U; i++) jobs[3 * i] = jobs[3 * i + 1] = jobs[3 * i + 2] = -1;
+        for (uint32_t j = 0; j < nk; j++) for (int k = 0; k < 3; k++) jobs[3 * kidx[j] + k] = kjobs[3 * j + k];
+        /* resident experts first: they and the shared expert run while the missing slices are still being read; dropped entries last, never computed */
+        uint32_t order[64], nres = 0, nmiss = 0, ndrop = 0;
+        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (keep[i] && !pend) order[nres++] = i; }
+        for (uint32_t i = 0; i < U; i++) { const bool pend = jobs[3 * i] >= 0 || jobs[3 * i + 1] >= 0 || jobs[3 * i + 2] >= 0; if (keep[i] && pend) order[nres + nmiss++] = i; }
+        for (uint32_t i = 0; i < U; i++) if (!keep[i]) order[nres + nmiss + ndrop++] = i;
         lmq_mtl_moe_slab sl = { 0, 0, 0, g->slab, g->slot_bytes };
         bool ok = true;
-        for (uint32_t r = 0; r < U && ok; r++) {
+        if (ndrop) {   /* the combine step reads all U output rows: zero the dropped ones (the GPU finished with this scratch before the dense half returned) */
+            float *Y = g->s_moe + (size_t)3 * U * c->expert_ff;
+            for (uint32_t r = nres + nmiss; r < U; r++) { memset(Y + (size_t)r * c->n_embd, 0, (size_t)c->n_embd * sizeof(float)); g->wts[r] = 0.0f; for (int k = 0; k < 3; k++) g->ids[k * U + r] = 0; }
+        }
+        for (uint32_t r = 0; r < nres + nmiss && ok; r++) {
             const uint32_t i = order[r];
             for (int k = 0; k < 3; k++) {
                 lmq_weight w;
@@ -964,12 +1010,21 @@ bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it,
     if (HC > 16) return false;
     if (m->gx) lmq_mtl_sync();
     if (m->gx && !g_hook && !g_rhook && !lmq_debug_enabled()) {
-        while (n) {
+        /* a long prompt streams nearly every expert through the cache: keep those reads on the cache's cold list (a quarter
+         * of the slots, at least one layer's worth) so the slices decoding uses most survive it. LMQ_SCAN_PREFILL=0 turns it off. */
+        static int scan_on = -1; if (scan_on < 0) { const char *e = getenv("LMQ_SCAN_PREFILL"); scan_on = !(e && *e == '0'); }
+        const uint32_t slots = m->ecache ? lmq_ecache_stats_get(m->ecache).slots : 0, need = 3u * c->n_expert + 48u, cap = slots / 4 > need ? slots / 4 : need;
+        const bool scan = scan_on && n >= 256 && slots >= 2 * cap;
+        if (scan) lmq_ecache_set_scan(m->ecache, true, cap);
+        bool ok = true;
+        while (n && ok) {
             const size_t B = n < LMQ_PREFILL_BLOCK ? n : LMQ_PREFILL_BLOCK;
-            if (s->pos + B > m->max_context) return false;
-            if (!gpu_prefill_block(m, s, it, B)) return false;
+            if (s->pos + B > m->max_context) { ok = false; break; }
+            if (!gpu_prefill_block(m, s, it, B)) { ok = false; break; }
             it += B; n -= B;
         }
+        if (scan) lmq_ecache_set_scan(m->ecache, false, 0);
+        if (!ok) return false;
         if (!n) return true;
     }
     if (g_hook || g_rhook || lmq_debug_enabled()) {            /* observers expect one token at a time */
