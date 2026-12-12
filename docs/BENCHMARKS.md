@@ -75,6 +75,20 @@ Kernel-level: GPU against CPU for every layer op 1e-7 to 1e-6 (`make test-mtl-op
 | image 640x488 | 234 tokens, encoded in 4.6 s; answer "MEN WALK ON MOON", follow-up "July 21, 1969" |
 | startup (warm) | model ready in 1.5 to 4.5 s |
 
+## Larger quantization (IQ4_XS, 4-bit)
+
+OpenUncensored `IQ4_XS` (32.2 GB, bartowski revision `e5f9144f`), same machine, Metal engine, thinking on, effort low. Measured 2026-12-12; these are single runs, not a sweep.
+
+| Check | Result |
+|---|---|
+| load | ready in 8 s; footprint 6.2 GB at load, peak 7.9 GB |
+| decode, `lmq chat` | 11.8 tok/s |
+| decode through `lmq serve` | 9 to 10 tok/s |
+| agent run through pi, opencode, Claude Code, Codex (warm snapshots) | 82 s, 141 s, 177 s, 106 s; the prompt was almost entirely reused from the snapshot (for example pi 11,808 of 11,948 tokens) |
+| warm-up of the four tools | about 8 minutes in all |
+
+Decode is slower than the 25 tok/s of `UD-IQ1_S` because the weights are larger. Accuracy against llama.cpp was not measured for this file.
+
 ## Comparison with llama.cpp
 
 Only the accuracy harness ran llama.cpp on this machine. Its CPU reference read the 2,300-token prompt in 48 s; LM-QWENT's GPU path took 32 s for the same prompt and positions. That reference was configured for exact comparison, not speed, so this is not a llama.cpp benchmark. A fair comparison (llama.cpp Metal backend, same prompt and context, memory footprint) is still to do.
