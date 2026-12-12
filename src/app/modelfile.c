@@ -159,6 +159,11 @@ bool lmq_modelfile_form(lmq_modelfile *m, const char *save_path, bool for_serve)
     snprintf(def, sizeof def, "%d", m->max_tokens);
     if (!ask("longest reply in tokens", def, v, sizeof v)) return false;
     if (atoi(v) > 0) m->max_tokens = atoi(v);
+    if (!ask("faster generation from a near-equal expert already in memory (cache route), off, on or SKIP,MARGIN: about 2x on the 4-bit file, perplexity +6%", m->cache_route[0] ? m->cache_route : "off", v, sizeof v)) return false;
+    { float a1 = 0, b1 = 0; if (!strcmp(v, "off") || !strcmp(v, "on") || (sscanf(v, "%f,%f", &a1, &b1) >= 1 && a1 >= 0 && a1 <= 1 && b1 >= 0)) snprintf(m->cache_route, sizeof m->cache_route, "%s", v); else fprintf(stderr, "  not understood, cache route stays %s\n", m->cache_route); }
+    snprintf(def, sizeof def, "%u", m->prefill_block ? m->prefill_block : 1024);
+    if (!ask("prompt block size, 1024 or 2048 (2048 reads long prompts about a quarter faster)", def, v, sizeof v)) return false;
+    if (atoi(v) == 1024 || atoi(v) == 2048) m->prefill_block = (unsigned)atoi(v);
     if (!for_serve) {
         if (!ask("tools for the chat (files, shell, web search), on or off", m->tools ? "on" : "off", v, sizeof v)) return false;
         m->tools = strcmp(v, "off") != 0;
