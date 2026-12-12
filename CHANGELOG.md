@@ -4,14 +4,15 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
-### Added
-- `--prefill-block 1024|2048` for `lmq chat` and `lmq serve` (1024 by default): read long prompts in blocks of 2048 tokens. Every block reads each expert once, so doubling the block halves the SSD reads. The larger buffers borrow slots from the end of the expert cache only while a prompt longer than 1024 tokens is read and give them back empty afterwards, so generation keeps the whole cache. Measured on the 4-bit file with a 35,312-token prompt: prompt reading went from 130 to 160 tok/s (about 23% faster), SSD reads from 604 to 314 GB, peak footprint 7,973 MB against 7,959 MB, generation speed afterwards unchanged, both hidden notes found. The block stays at 1024 if the larger buffers would need more than a third of the cache. 4096 was faster still (173 tok/s) but its peak footprint reached 8,057 MB, over the 8 GB limit, so it is not offered.
-- The lmq-modelfile has two new keys, `cache_route` (off, on or SKIP,MARGIN) and `prefill_block` (1024 or 2048), so `lmq chat`, `lmq serve` and `lmq launch` can use `--cache-route` and `--prefill-block` without arguments. Both are off by default. `lmq setup` asks about them.
-- `--cache-route on|off|SKIP,MARGIN` for `lmq chat` and `lmq serve` (off by default): cache-aware routing while generating. When a chosen expert is not in memory and its routing weight is below SKIP (on = 0.15), the engine uses the best-ranked expert that is in memory and whose router score is within MARGIN (on = 1.5) of it, or else leaves the expert out (at most 2 changes per layer); the weights are recomputed for the final set. Measured on the 4-bit OpenUncensored IQ4_XS file: a 300-token story went from 7.6 to 9.4 tok/s to 18.5 to 18.7 tok/s (two runs each, back to back), SSD reads per run halved (33.8 to 16.7 GB); after a 10K-token prompt, decode went from 6.7 to 10.9 tok/s. Accuracy cost (`build/lmq-expertkl ... car:0.15,1.5`, 256 tokens teacher forced): top-1 agreement 85.5%, mean KL 0.099, perplexity 9.66 to 10.26, which is better than `--experts 6` (10.64) at a much larger speed gain.
-- `--experts N` for `lmq chat` and `lmq serve`: route N experts per token instead of the checkpoint's 8. Fewer experts mean less GPU work and fewer SSD reads, at an accuracy cost. Measured on the 4-bit OpenUncensored IQ4_XS file (256 tokens of docs/ARCHITECTURE.md, teacher forced, `build/lmq-expertkl`): 6 experts agree with 8 on the top token at 87.5% of positions, mean KL 0.09, perplexity 9.66 to 10.64, 22% faster on that text and 7% faster in a 300-token story; 4 experts: 74.6%, mean KL 0.40, perplexity 12.62, 40% faster. The default stays at the checkpoint's count. Prompt snapshots made with another expert count are not reused.
+## 0.2.5 - 2026-12-13
 
-### Changed
-- Reading a prompt of 256 tokens or more no longer pushes the most-used expert slices out of the cache: slices read for the prompt go to a cold part of the cache (a quarter of it) that recycles itself, and are the first to go afterwards. Output is unchanged (identical text with and without it); decode after a 10K-token prompt on the 4-bit file went from 5.4 to 6.7 tok/s. `LMQ_SCAN_PREFILL=0` restores the old behaviour.
+What's new
+
+- New --cache-route option (off by default): when an expert the model wants is not in memory and matters little, a near-equal one that is in memory is used instead. On the 4-bit model generation went from about 8 to about 18.6 tok/s in a 300-token story, for a 6% rise in perplexity. Turn it on with `--cache-route on` or `cache_route on` in the modelfile
+- New --prefill-block 2048 option (off by default): long prompts are read in bigger blocks, about 23% faster on a 35,000-token prompt, with half the SSD reads. The extra memory comes from the expert cache only while a long prompt is read, so generation is not slowed
+- New --experts N option: use fewer experts per token. 6 experts is about 7% to 22% faster for a 10% rise in perplexity; the default stays at the model's own count
+- Reading a long prompt no longer pushes the most-used experts out of the cache, so generation right after a long prompt is about 23% faster (same output)
+- lmq setup now asks about cache route and prompt block size, and the lmq-modelfile has two new keys, `cache_route` and `prefill_block`, used by lmq chat, lmq serve and lmq launch
 
 ## 0.2.4 - 2026-12-12
 
