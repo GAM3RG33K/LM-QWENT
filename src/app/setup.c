@@ -23,10 +23,18 @@
 
 #define GB 1000000000ull
 /* what a set-up needs on disk (standard checkpoint; sizes pinned in scripts/verify_qwen4.py) */
-#define SHARDS_STD 21272334624ull          /* the two UD-IQ1_S shards */
-#define MMPROJ_STD 899283200ull
-#define SHARDS_UNC 21796426624ull          /* the uncensored IQ1_M file */
-#define MMPROJ_UNC 899283680ull
+/* the checkpoints setup can fetch: files are relative to the model folder, sizes pinned in scripts/verify_qwen4.py */
+typedef struct { const char *rel; uint64_t size; } vfile;
+typedef struct { const char *profile, *sub, *label, *mmproj; vfile f[3]; int nf; } variant;
+static const variant V_STD1 = { "standard", "", "Model shards (UD-IQ1_S, 2 files)", "mmproj-F16.gguf",
+    { { "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 9752076384ull }, { "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", 11520258240ull }, { "mmproj-F16.gguf", 899283200ull } }, 3 };
+static const variant V_UNC1 = { "uncensored", "uncensored", "Model file (OpenUncensored IQ1_M)", "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+    { { "uncensored/OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ1_M.gguf", 21796426624ull }, { "uncensored/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf", 899283680ull } }, 2 };
+static const variant V_STD4 = { "standard-iq4xs", "standard-iq4xs", "Model shards (UD-IQ4_XS, 2 files)", "mmproj-F16.gguf",
+    { { "standard-iq4xs/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464ull }, { "standard-iq4xs/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240ull }, { "standard-iq4xs/mmproj-F16.gguf", 899283200ull } }, 3 };
+static const variant V_UNC4 = { "uncensored-iq4xs", "uncensored-iq4xs", "Model file (OpenUncensored IQ4_XS)", "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+    { { "uncensored-iq4xs/OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ4_XS.gguf", 32227349376ull }, { "uncensored-iq4xs/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf", 899283680ull } }, 2 };
+
 #define WARMUP_BYTES (1 * GB)              /* system-prompt snapshots of four coding tools: 0.84 GB measured */
 #define CHAT_BYTES (3 * GB)                /* chat sessions and snapshots: the snapshot folder is capped at 3 GB */
 #define HEADROOM_BYTES (4 * GB)            /* swap and free space the system wants; 1 to 3 GB of swap has been seen under load */
@@ -78,18 +86,13 @@ static void fmt_gb(char *o, size_t cap, uint64_t b) { if (b >= GB / 10) snprintf
 
 typedef struct { uint64_t need_now, recommended, avail; bool enough, comfortable; } disk_t;
 
-/* prints the checks and the breakdown for a model folder; returns whether the machine can go on (Apple silicon) in *ok */
-static disk_t report(const char *dir, bool uncensored, bool want_warmup, bool *ok) {
-    sysinfo si; probe_system(&si);
-    const uint64_t shards = uncensored ? SHARDS_UNC : SHARDS_STD, mm = uncensored ? MMPROJ_UNC : MMPROJ_STD;
-    char sp[PATH_MAX], mp[PATH_MAX];
-    if (uncensored) { snprintf(sp, sizeof sp, "%s/uncensored/OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ1_M.gguf", dir); snprintf(mp, sizeof mp, "%s/uncensored/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf", dir); }
-    else { snprintf(sp, sizeof sp, "%s/UD-IQ1_S", dir); snprintf(mp, sizeof mp, "%s/mmproj-F16.gguf", dir); }
-    bool shards_present;
-    if (uncensored) shards_present = file_size_is(sp, shards);
-    else { char a[PATH_MAX], b[PATH_MAX]; snprintf(a, sizeof a, "%s/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", sp); snprintf(b, sizeof b, "%s/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", sp); shards_present = file_size_is(a, 9752076384ull) && file_size_is(b, 11520258240ull); }
-    const bool mm_present = file_size_is(mp, mm);
+static bool variant_file_ok(const char *dir, const vfile *f) { char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s", dir, f->rel); return file_size_is(p, f->size); }
+static bool variant_complete(const char *dir, const variant *v) { for (int i = 0; i < v->nf; i++) if (!variant_file_ok(dir, &v->f[i])) return false; return true; }
+static uint64_t variant_missing(const char *dir, const variant *v) { uint64_t n = 0; for (int i = 0; i < v->nf; i++) if (!variant_file_ok(dir, &v->f[i])) n += v->f[i].size; return n; }
 
+/* prints the checks and the breakdown for a model folder; returns whether the machine can go on (Apple silicon) in *ok */
+static disk_t report(const char *dir, const variant *const *vs, int nv, bool want_warmup, bool *ok) {
+    sysinfo si; probe_system(&si);
     fprintf(stderr, "\n %sLM-QWENT%s  %ssetup%s\n\n", col(BOLD CYAN), col(RST), col(BOLD), col(RST));
     fprintf(stderr, " %sSystem%s\n", col(BOLD), col(RST));
     fprintf(stderr, "   %s Apple silicon%s\n", si.arm ? (G_color ? "\033[32m✔\033[0m" : "ok") : (G_color ? "\033[31m✘\033[0m" : "NO"), si.arm ? "" : "  (this build needs an M-series Mac)");
@@ -99,17 +102,21 @@ static disk_t report(const char *dir, bool uncensored, bool want_warmup, bool *o
     fprintf(stderr, "   %s Python 3: %s %s(only the model download uses it)%s\n", si.python ? (G_color ? "\033[32m✔\033[0m" : "ok") : (G_color ? "\033[33m!\033[0m" : "!"), si.python ? si.py : "not found", col(DIM), col(RST));
     *ok = si.arm;
 
-    const uint64_t need_shards = shards_present ? 0 : shards, need_mm = mm_present ? 0 : mm;
+    uint64_t need_dl = 0; for (int k = 0; k < nv; k++) need_dl += variant_missing(dir, vs[k]);
     const uint64_t warm = want_warmup ? WARMUP_BYTES : WARMUP_BYTES;
     disk_t d; memset(&d, 0, sizeof d);
-    d.need_now = need_shards + need_mm + warm;
-    d.recommended = need_shards + need_mm + warm + CHAT_BYTES + HEADROOM_BYTES;
+    d.need_now = need_dl + warm;
+    d.recommended = need_dl + warm + CHAT_BYTES + HEADROOM_BYTES;
     d.avail = free_bytes_for(dir);
     d.enough = d.avail >= d.need_now; d.comfortable = d.avail >= d.recommended;
     char b[48], c[48];
     fprintf(stderr, "\n %sDisk space%s for %s\n", col(BOLD), col(RST), dir);
-    fmt_gb(b, sizeof b, shards); fprintf(stderr, "   %-44s %9s   %s\n", uncensored ? "Model file (OpenUncensored IQ1_M)" : "Model shards (UD-IQ1_S, 2 files)", b, shards_present ? "already downloaded" : "to download");
-    fmt_gb(b, sizeof b, mm); fprintf(stderr, "   %-44s %9s   %s\n", "Vision projector (mmproj)", b, mm_present ? "already downloaded" : "to download");
+    for (int k = 0; k < nv; k++) {
+        uint64_t sh = 0, mm = 0; bool shp = true, mmp = true;
+        for (int q = 0; q < vs[k]->nf; q++) { const bool isg = strstr(vs[k]->f[q].rel, "mmproj") != NULL; const bool okf = variant_file_ok(dir, &vs[k]->f[q]); if (isg) { mm += vs[k]->f[q].size; mmp = mmp && okf; } else { sh += vs[k]->f[q].size; shp = shp && okf; } }
+        fmt_gb(b, sizeof b, sh); fprintf(stderr, "   %-44s %9s   %s\n", vs[k]->label, b, shp ? "already downloaded" : "to download");
+        fmt_gb(b, sizeof b, mm); fprintf(stderr, "   %-44s %9s   %s\n", "Vision projector (mmproj)", b, mmp ? "already downloaded" : "to download");
+    }
     fprintf(stderr, "   %-44s %9s\n", "Settings and tool configs (modelfile, ...)", "< 1 MB");
     fmt_gb(b, sizeof b, WARMUP_BYTES); fprintf(stderr, "   %-44s %9s   %s\n", "Warm-up snapshots (system prompts of 4 tools)", b, "~0.84 GB measured");
     fmt_gb(b, sizeof b, CHAT_BYTES); fprintf(stderr, "   %-44s %9s   %s\n", "Chat sessions and snapshots (capped)", b, "grows with use, never above this");
@@ -120,7 +127,7 @@ static disk_t report(const char *dir, bool uncensored, bool want_warmup, bool *o
     fmt_gb(b, sizeof b, d.recommended);
     fprintf(stderr, "   %-44s %9s   %s%s%s\n", "Recommended free space", b, col(d.comfortable ? GREEN : YELLOW), d.comfortable ? "comfortable" : d.enough ? "tight: caches and swap may crowd the disk" : "below what is needed", col(RST));
     fprintf(stderr, "   %-44s %9s\n", "Free on this volume", c);
-    fprintf(stderr, "   %s(Not counted: Xcode command-line tools about 1.5 to 3 GB if missing, a second model about 22 GB, logs about 1 MB.)%s\n\n", col(DIM), col(RST));
+    fprintf(stderr, "   %s(Not counted: Xcode command-line tools about 1.5 to 3 GB if missing, another model about 22 to 33 GB, logs about 1 MB.)%s\n\n", col(DIM), col(RST));
     return d;
 }
 
@@ -155,8 +162,8 @@ static void draw(const wu_step *steps, int n, const char *file, uint64_t done, u
     wu_draw(stderr, buf, lines, &g_lines); free(buf);
 }
 
-/* runs `python3 verify_qwen4.py DIR --download-only [--profile uncensored]`, drawing progress from its report; returns the exit status */
-static int run_download(const char *script, const char *dir, bool uncensored, wu_step *steps, int n, double t_all, bool tty) {
+/* runs `python3 verify_qwen4.py DIR --download-only --profile NAME`, drawing progress from its report; returns the exit status */
+static int run_download(const char *script, const char *dir, const char *profile, wu_step *steps, int n, double t_all, bool tty) {
     char *logp = home_join(".cache/lmq/setup-download.log"); char *ld = home_join(".cache/lmq"); if (ld) { char cmd[PATH_MAX + 16]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", ld); if (system(cmd)) {} free(ld); }
     const pid_t pid = fork();
     if (pid < 0) { free(logp); return -1; }
@@ -164,8 +171,7 @@ static int run_download(const char *script, const char *dir, bool uncensored, wu
         if (logp) { FILE *f = freopen(logp, "w", stdout); (void)f; f = freopen(logp, "a", stderr); (void)f; }
         freopen("/dev/null", "r", stdin);
         const char *py = access("/usr/bin/python3", X_OK) == 0 ? "/usr/bin/python3" : "python3";
-        if (uncensored) execlp(py, py, "-I", script, dir, "--download-only", "--profile", "uncensored", (char *)NULL);
-        else execlp(py, py, "-I", script, dir, "--download-only", (char *)NULL);
+        execlp(py, py, "-I", script, dir, "--download-only", "--profile", profile, (char *)NULL);
         _exit(127);
     }
     free(logp);
@@ -190,15 +196,17 @@ static int run_download(const char *script, const char *dir, bool uncensored, wu
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-typedef struct { const char *dir; bool auto_mode, check_only, uncensored, no_download, warm_up, force; } opts_t;
+typedef struct { const char *dir; bool auto_mode, check_only, uncensored, four_bit, no_download, warm_up, force; } opts_t;
 
 static int usage_setup(void) {
-    fprintf(stderr, "usage: lmq setup [--auto] [--check] [--dir DIR] [--uncensored] [--no-download] [--warm-up] [--force]\n"
+    fprintf(stderr, "usage: lmq setup [--auto] [--check] [--dir DIR] [--uncensored] [--4bit] [--no-download] [--warm-up] [--force]\n"
                     "  (no flags)    checks the machine and the disk space, then asks for the model folder and your defaults\n"
                     "  --check       only reports: system checks, disk-space breakdown, whether the model is there\n"
                     "  --auto        no questions: checks, downloads the model (about 22 GB, resumable, hashes verified), saves the lmq-modelfile\n"
                     "  --dir DIR     the model folder (default: the one in the lmq-modelfile, else ~/models/qwen4)\n"
                     "  --uncensored  use the OpenUncensored IQ1_M fine-tune instead of the standard checkpoint\n"
+                    "  --4bit        fetch the 4-bit checkpoints instead of the 1-bit ones: both the standard UD-IQ4_XS and the OpenUncensored\n"
+                    "                IQ4_XS (about 66 GB in all); with --uncensored only the uncensored one (about 33 GB). Slower, closer to the original\n"
                     "  --no-download do not download anything (use what is in DIR)\n"
                     "  --warm-up     after the set-up, read the system prompts of the installed coding tools (about 11 minutes for four)\n"
                     "  --force       go on although the free disk space is below what is needed\n");
@@ -212,6 +220,7 @@ int lmq_setup(int argc, char **argv) {
         else if (!strcmp(argv[i], "--check")) o.check_only = true;
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) o.dir = argv[++i];
         else if (!strcmp(argv[i], "--uncensored")) o.uncensored = true;
+        else if (!strcmp(argv[i], "--4bit")) o.four_bit = true;
         else if (!strcmp(argv[i], "--no-download")) o.no_download = true;
         else if (!strcmp(argv[i], "--warm-up")) o.warm_up = true;
         else if (!strcmp(argv[i], "--force")) o.force = true;
@@ -229,12 +238,18 @@ int lmq_setup(int argc, char **argv) {
     if (!dir) { remembered = home_join("models/qwen4"); dir = remembered; }
     if (dir[0] == '~' && dir[1] == '/') { char *e = home_join(dir + 2); if (e) { snprintf(dirbuf, sizeof dirbuf, "%s", e); free(e); dir = dirbuf; } }
 
-    bool arm_ok = true; const disk_t d = report(dir, o.uncensored, o.warm_up, &arm_ok);
+    const variant *vs[2]; int nv = 0;                                                /* which checkpoints this run is about */
+    if (o.four_bit) { if (!o.uncensored) vs[nv++] = &V_STD4; vs[nv++] = &V_UNC4; }
+    else vs[nv++] = o.uncensored ? &V_UNC1 : &V_STD1;
+    bool arm_ok = true; const disk_t d = report(dir, vs, nv, o.warm_up, &arm_ok);
     if (!arm_ok) { fprintf(stderr, " lmq needs an Apple silicon Mac.\n\n"); free(remembered); return 1; }
     if (!o.auto_mode && !o.check_only) { free(remembered); return LMQ_SETUP_FORM; }
 
-    char ucheck[PATH_MAX]; snprintf(ucheck, sizeof ucheck, "%s/uncensored", dir);
-    const bool have_model = lmq_modelfile_dir_ok(o.uncensored ? ucheck : dir);       /* the uncensored checkpoint lives in DIR/uncensored */
+    bool have_model = true;                                                          /* 4-bit files are checked by exact size, the 1-bit ones by "any .gguf there" */
+    for (int k = 0; k < nv; k++) {
+        char sub[PATH_MAX]; snprintf(sub, sizeof sub, "%s%s%s", dir, vs[k]->sub[0] ? "/" : "", vs[k]->sub);
+        have_model = have_model && (o.four_bit ? variant_complete(dir, vs[k]) : lmq_modelfile_dir_ok(sub));
+    }
     if (o.check_only) { fprintf(stderr, " Model %s in %s.\n\n", have_model ? "found" : "not found", dir); free(remembered); return d.enough || have_model ? 0 : 1; }
 
     /* --auto */
@@ -256,9 +271,14 @@ int lmq_setup(int argc, char **argv) {
     else {
         steps[2].state = 1; steps[3].state = 0;
         if (!find_downloader(script, sizeof script)) { steps[2].state = 3; draw(steps, n, NULL, 0, 0, 0, 0, 0, tty); fprintf(stderr, "\n setup: cannot find the downloader script (verify_qwen4.py). Download the model by hand with scripts/download_tui.py, then run `lmq setup --auto --no-download --dir DIR`.\n\n"); free(remembered); return 1; }
-        if (!tty) fprintf(stderr, "setup: downloading into %s (about %.1f GB)\n", dir, (double)(o.uncensored ? SHARDS_UNC + MMPROJ_UNC : SHARDS_STD + MMPROJ_STD) / 1e9);
+        uint64_t want = 0; for (int k = 0; k < nv; k++) want += variant_missing(dir, vs[k]);
+        if (!tty) fprintf(stderr, "setup: downloading into %s (about %.1f GB)\n", dir, (double)want / 1e9);
         if (tty) fputs("\033[?25l", stderr);
-        const int rc = run_download(script, dir, o.uncensored, steps, n, t_all, tty);
+        int rc = 0;
+        for (int k = 0; k < nv && rc == 0; k++) {
+            if (o.four_bit && variant_complete(dir, vs[k])) continue;
+            rc = run_download(script, dir, vs[k]->profile, steps, n, t_all, tty);
+        }
         if (tty) fputs("\033[?25h", stderr);
         if (rc != 0) { steps[2].state = 3; snprintf(steps[2].note, sizeof steps[2].note, "failed (exit %d)", rc); draw(steps, n, NULL, 0, 0, 0, 0, now() - t_all, tty);
                        fprintf(stderr, "\n setup: the download did not finish; the log is in ~/.cache/lmq/setup-download.log. Run `lmq setup --auto` again: it resumes where it stopped.\n\n"); free(remembered); return 1; }
@@ -267,11 +287,11 @@ int lmq_setup(int argc, char **argv) {
 
     /* settings */
     steps[3].state = 1;
-    char err[200]; const char *target = o.uncensored ? NULL : dir; char ud[PATH_MAX]; if (o.uncensored) { snprintf(ud, sizeof ud, "%s/uncensored", dir); target = ud; }
-    if (mf_exists && !o.dir && !o.uncensored) { steps[3].state = 4; snprintf(steps[3].note, sizeof steps[3].note, "kept %s", mfpath); }
+    char err[200]; char ud[PATH_MAX]; snprintf(ud, sizeof ud, "%s%s%s", dir, vs[0]->sub[0] ? "/" : "", vs[0]->sub); const char *target = ud;
+    if (mf_exists && !o.dir && !o.uncensored && !o.four_bit) { steps[3].state = 4; snprintf(steps[3].note, sizeof steps[3].note, "kept %s", mfpath); }
     else if (mf_exists && !o.force && mf.model_dir[0] && !strcmp(mf.model_dir, target)) { steps[3].state = 4; snprintf(steps[3].note, sizeof steps[3].note, "already points here"); }
     else if (mf_exists && !o.force) { steps[3].state = 4; snprintf(steps[3].note, sizeof steps[3].note, "kept %s (--force replaces its folder)", mfpath); }
-    else { snprintf(mf.model_dir, sizeof mf.model_dir, "%s", target); char *slash = strrchr(mfpath, '/'); if (slash) { *slash = 0; char cmd[PATH_MAX + 16]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", mfpath); if (system(cmd)) {} *slash = '/'; }
+    else { snprintf(mf.model_dir, sizeof mf.model_dir, "%s", target); if (o.uncensored || o.four_bit) snprintf(mf.mmproj, sizeof mf.mmproj, "%s", vs[0]->mmproj); char *slash = strrchr(mfpath, '/'); if (slash) { *slash = 0; char cmd[PATH_MAX + 16]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", mfpath); if (system(cmd)) {} *slash = '/'; }
            if (lmq_modelfile_save(mfpath, &mf, err, sizeof err)) { steps[3].state = 2; snprintf(steps[3].note, sizeof steps[3].note, "saved %s", mfpath); } else { steps[3].state = 3; snprintf(steps[3].note, sizeof steps[3].note, "%s", err); } }
     draw(steps, n, NULL, 0, 0, 0, 0, now() - t_all, tty);
 

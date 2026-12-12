@@ -50,6 +50,21 @@ PROFILES = {
         "notice": ["Community fine-tune with refusals removed (Apache-2.0).",
                    "Not evaluated by this project. Run it with: lmq chat MODEL_DIR/uncensored -i"],
     },
+    "standard-iq4xs": {
+        "label": "Qwen4-35B-A3B  ·  Unsloth UD-IQ4_XS, larger and closer to the original",
+        "repo": REPO, "revision": REVISION,
+        "files": {
+            "standard-iq4xs/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf":
+                (20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
+            "standard-iq4xs/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf":
+                (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+            "standard-iq4xs/mmproj-F16.gguf":
+                (899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
+        },
+        "prefix": "standard-iq4xs/",
+        "notice": ["4-bit mix: about 32 GB, slower than UD-IQ1_S but closer to the original model.",
+                   "Run it with: lmq chat MODEL_DIR/standard-iq4xs -i"],
+    },
     "uncensored-iq4xs": {
         "label": "Qwen4-35B-A3B Uncensored  ·  OpenUncensored IQ4_XS (bartowski), larger and closer to the original",
         "repo": "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
@@ -238,14 +253,33 @@ def reference_run(directory, server, report_dir, record):
                         process.wait()
 
 
+FOUR_BIT_PROFILES = ("standard-iq4xs", "uncensored-iq4xs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("--download-only", action="store_true")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="standard", help="which checkpoint to fetch")
+    parser.add_argument("--4bit", dest="four_bit", action="store_true",
+                        help="fetch both 4-bit checkpoints (Unsloth UD-IQ4_XS and OpenUncensored IQ4_XS, about 65 GB) "
+                             "instead of one 1-bit one; needs --download-only")
     parser.add_argument("--offline", action="store_true", help="Require already downloaded weights")
     parser.add_argument("--server", default="llama-server")
     args = parser.parse_args()
+    if args.four_bit:
+        if not args.download_only:
+            parser.error("--4bit only downloads: add --download-only")
+        status = 0
+        for name in FOUR_BIT_PROFILES:
+            args.profile = name
+            print(f"== {PROFILES[name]['label']}", flush=True)
+            status = run(parser, args) or status
+        return status
+    return run(parser, args)
+
+
+def run(parser, args):
     select_profile(args.profile)
     directory = args.model_dir.expanduser().resolve()
     if directory.is_relative_to(ROOT):

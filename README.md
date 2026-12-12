@@ -99,6 +99,8 @@ python3 scripts/download_tui.py ~/models/qwen4                         # checkou
 
 An uncensored fine-tune (OpenUncensored `IQ1_M`, 21.8 GB, Apache-2.0, same architecture and size class) is available with `--uncensored`; it lands in `~/models/qwen4/uncensored`. It is a community model this project has barely evaluated: it loads and answers on the engine (one short prompt, 2026-12-10), nothing more has been measured.
 
+The default download is the 1-bit checkpoint. For better answers at a lower speed there are 4-bit (`IQ4_XS`) checkpoints: `lmq setup --auto --4bit` (or `scripts/download_tui.py ~/models/qwen4 --4bit`) fetches both the standard Unsloth `UD-IQ4_XS` (32.0 GB, lands in `~/models/qwen4/standard-iq4xs`) and the OpenUncensored `IQ4_XS` (32.2 GB, `~/models/qwen4/uncensored-iq4xs`), about 66 GB in all with the vision projectors; add `--uncensored` to fetch only the uncensored one. The saved lmq-modelfile points at the standard 4-bit folder (the uncensored one with `--uncensored`); each folder can also be used directly, e.g. `lmq chat ~/models/qwen4/standard-iq4xs -i`. Sizes and SHA-256 hashes are pinned like the 1-bit files, and downloads resume. Measured on a 16 GB M2 Pro: the uncensored `IQ4_XS` generates about 10 to 12 tok/s (the `IQ1_M` about 13) with a peak footprint near 8 GB.
+
 **Uninstall:** `brew uninstall lmq` (and `brew untap GAM3RG33K/tap` if you like). The engine keeps its caches in `~/.cache/lmq` and its settings in `~/.config/lmq`; delete them by hand to remove everything.
 
 ## Updating

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactively download a pinned Qwen4 checkpoint (default: Unsloth UD-IQ1_S; --uncensored: OpenUncensored IQ1_M)."""
+"""Interactively download a pinned Qwen4 checkpoint (default: Unsloth UD-IQ1_S; --uncensored: OpenUncensored IQ1_M; --4bit: both IQ4_XS ones)."""
 
 import argparse
 import curses
@@ -125,21 +125,29 @@ def main():
     parser.add_argument("model_dir", type=Path, metavar="MODEL_DIR")
     parser.add_argument("--uncensored", "--unsensored", dest="uncensored", action="store_true",
                         help="download the OpenUncensored IQ1_M fine-tune (21.8 GB) instead of the Unsloth checkpoint")
+    parser.add_argument("--4bit", dest="four_bit", action="store_true",
+                        help="download the 4-bit checkpoints instead of the 1-bit ones: Unsloth UD-IQ4_XS and OpenUncensored IQ4_XS "
+                             "(about 66 GB in all; with --uncensored only the uncensored one, about 33 GB)")
     args = parser.parse_args()
     global PROFILE
-    PROFILE = "uncensored" if args.uncensored else "standard"
-    vq.select_profile(PROFILE)
+    if args.four_bit:
+        profiles = ["uncensored-iq4xs"] if args.uncensored else list(vq.FOUR_BIT_PROFILES)
+    else:
+        profiles = ["uncensored" if args.uncensored else "standard"]
     directory = args.model_dir.expanduser().resolve()
     if directory.is_relative_to(ROOT):
         parser.error("Choose a model directory outside the repository.")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("Run the downloader in an interactive terminal.")
-    try:
-        details = curses.wrapper(run, directory)
-    except KeyboardInterrupt:
-        return 130
-    if details:
-        print("\n".join(details))
+    for PROFILE in profiles:
+        vq.select_profile(PROFILE)
+        print(f"== {vq.PROFILES[PROFILE]['label']}", flush=True)
+        try:
+            details = curses.wrapper(run, directory)
+        except KeyboardInterrupt:
+            return 130
+        if details:
+            print("\n".join(details))
     return 0
 
 

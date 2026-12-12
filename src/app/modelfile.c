@@ -69,7 +69,7 @@ bool lmq_modelfile_save(const char *path, const lmq_modelfile *m, char *err, siz
     fprintf(f,
         "# lmq-modelfile: remembered by `lmq chat` and `lmq serve` so the next run needs no arguments.\n"
         "# Edit freely. Command-line flags override these values. Run `lmq setup` to answer the questions again.\n\n"
-        "# folder with the GGUF shards (directly, or in a UD-IQ1_S sub-folder)\n"
+        "# folder with the GGUF shards (directly, or in a UD-IQ1_S or UD-IQ4_XS sub-folder)\n"
         "model_dir %s\n\n"
         "# context window in tokens, and KV cache precision (8 or 16 bits)\n"
         "context %u\nkv_bits %d\n\n"
@@ -98,6 +98,8 @@ static bool has_gguf(const char *dir) {
 
 bool lmq_modelfile_dir_ok(const char *dir) {
     char sub[1100]; snprintf(sub, sizeof sub, "%s/UD-IQ1_S", dir);
+    if (has_gguf(sub)) return true;
+    snprintf(sub, sizeof sub, "%s/UD-IQ4_XS", dir);
     return has_gguf(sub) || has_gguf(dir);
 }
 
@@ -125,7 +127,7 @@ bool lmq_modelfile_form(lmq_modelfile *m, const char *save_path, bool for_serve)
         expand_home(v, sizeof v);
         if (!v[0]) { fprintf(stderr, "  a model folder is needed\n"); continue; }
         if (lmq_modelfile_dir_ok(v)) { snprintf(m->model_dir, sizeof m->model_dir, "%s", v); break; }
-        fprintf(stderr, "  no model .gguf files found in %s (or its UD-IQ1_S folder); try the sub-folder that holds them\n", v);
+        fprintf(stderr, "  no model .gguf files found in %s (or its UD-IQ1_S or UD-IQ4_XS folder); try the sub-folder that holds them\n", v);
     }
     snprintf(def, sizeof def, "%u", m->context ? m->context : 131072);
     if (!ask("context window in tokens (more uses more memory)", def, v, sizeof v)) return false;

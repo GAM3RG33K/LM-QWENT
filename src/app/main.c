@@ -1,7 +1,7 @@
 /* lmq: command-line front end.
  *   lmq info  MODEL_DIR
  *   lmq chat  MODEL_DIR [options] PROMPT
- * MODEL_DIR holds the shards, directly or in a UD-IQ1_S subdirectory.
+ * MODEL_DIR holds the shards, directly or in a UD-IQ1_S or UD-IQ4_XS subdirectory.
  * The full-depth run pages ~22 GB of weights from SSD through the page cache and
  * is slow on this CPU-only engine; run it with other heavy apps closed. */
 #include <dirent.h>
@@ -54,6 +54,7 @@ static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *
 static size_t find_shards(const char *dir, char **paths, size_t max) {
     char sub[1024]; snprintf(sub, sizeof sub, "%s/UD-IQ1_S", dir);
     DIR *d = opendir(sub); const char *base = sub;
+    if (!d) { snprintf(sub, sizeof sub, "%s/UD-IQ4_XS", dir); d = opendir(sub); base = sub; }
     if (!d) { d = opendir(dir); base = dir; }
     if (!d) return 0;
     size_t n = 0; struct dirent *e;
