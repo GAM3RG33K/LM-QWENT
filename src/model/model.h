@@ -24,6 +24,7 @@ typedef struct {
     bool use_mtp;                 /* bind the multi-token-prediction block (blk.40) and charge it to the ledger; enables lmq_mtp_step */
     const char *kv_ssd_dir;       /* spill full attention pages to an unlinked temporary file in this directory (NULL: keep all in RAM) */
     uint32_t kv_resident_pages;   /* with kv_ssd_dir: pages of 128 positions kept in RAM per attention layer (0: 8) */
+    uint32_t experts_used;        /* routed experts per token; 0 keeps the checkpoint's count, a smaller value trades accuracy for speed */
 } lmq_model_options;
 
 typedef struct {

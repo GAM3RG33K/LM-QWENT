@@ -4,6 +4,9 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+### Added
+- `--experts N` for `lmq chat` and `lmq serve`: route N experts per token instead of the checkpoint's 8. Fewer experts mean less GPU work and fewer SSD reads, at an accuracy cost. Measured on the 4-bit OpenUncensored IQ4_XS file (256 tokens of docs/ARCHITECTURE.md, teacher forced, `build/lmq-expertkl`): 6 experts agree with 8 on the top token at 87.5% of positions, mean KL 0.09, perplexity 9.66 to 10.64, 22% faster on that text and 7% faster in a 300-token story; 4 experts: 74.6%, mean KL 0.40, perplexity 12.62, 40% faster. The default stays at the checkpoint's count. Prompt snapshots made with another expert count are not reused.
+
 ## 0.2.4 - 2026-12-12
 
 What's new

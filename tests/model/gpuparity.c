@@ -22,7 +22,7 @@ static size_t find_shards(const char *dir, char **out, size_t max) {
 
 /* Feeds seq[0..total); when generate is set the positions after the prompt are filled with the greedy token of the previous logits. */
 static float *run(char **paths, size_t np, bool gpu, int32_t *seq, int n, int total, bool generate, bool batch_prefill, double *secs) {
-    char msg[512]; lmq_model_options mo = { 0, 0, gpu, false, 1024, false, NULL, 0 };
+    char msg[512]; lmq_model_options mo = { 0, 0, gpu, false, 1024, false, NULL, 0, 0 };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open (%s): %s\n", gpu ? "gpu" : "cpu", msg); exit(1); }
     const uint32_t V = lmq_model_vocab(m), full = lmq_model_layers(m);

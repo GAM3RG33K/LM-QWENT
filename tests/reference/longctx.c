@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     }
     char *paths[8]; size_t np = find_shards(dir, paths, 8); if (!np) { fprintf(stderr, "no shards\n"); return 1; }
     char msg[512];
-    lmq_model_options mo = { 0, 0, use_gpu, false, (uint32_t)N + 8, false, kvdir, kvres };
+    lmq_model_options mo = { 0, 0, use_gpu, false, (uint32_t)N + 8, false, kvdir, kvres, 0 };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg);
     if (!m) { fprintf(stderr, "open: %s\n", msg); return 1; }
     const uint32_t V = lmq_model_vocab(m);

@@ -247,6 +247,10 @@ test-mtl-ops: $(BUILD)/test-mtl-ops
 $(BUILD)/lmq-gpuparity: tests/model/gpuparity.c $(MODEL_SRC) src/model/model.h | $(BUILD)
 	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/gpuparity.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
 
+# Accuracy cost of fewer routed experts (--experts): build/lmq-expertkl MODEL_DIR TEXT_FILE K [N_TOKENS]
+$(BUILD)/lmq-expertkl: tests/model/expertkl.c $(MODEL_SRC) src/model/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/expertkl.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@
+
 # make install PREFIX=/usr/local   (Homebrew passes its own prefix)
 install: $(BUILD)/lmq
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/lmq

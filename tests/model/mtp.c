@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) { if (!strcmp(argv[i], "--gpu")) gpu = 1; else if (!strcmp(argv[i], "--ggml-compat")) compat = 1; else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]); else prompt = argv[i]; }
     if (!prompt) return 2;
     char *paths[8]; size_t np = find_shards(argv[1], paths, 8); if (!np) return 2;
-    char msg[400]; lmq_model_options mo = { 0, 0, gpu != 0, compat != 0, 0, true, NULL, 0 };
+    char msg[400]; lmq_model_options mo = { 0, 0, gpu != 0, compat != 0, 0, true, NULL, 0, 0 };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg); if (!m) { fprintf(stderr, "open: %s\n", msg); return 1; }
     const uint32_t V = lmq_model_vocab(m), full = lmq_model_layers(m), HD = 8192;
     int32_t ids[256]; lmq_chat_msg um = LMQ_MSG("user", prompt); lmq_chat_opts co = lmq_chat_default_opts(); co.enable_thinking = 0;

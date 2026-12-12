@@ -65,6 +65,7 @@ typedef struct {
 
 struct lmq_model {
     lmq_qwen4_config cfg;
+    uint32_t experts_file;        /* the checkpoint's routed experts per token (cfg.n_expert_used may be lowered by experts_used) */
     lmq_gguf *g[MAXSHARDS]; int fd[MAXSHARDS], nfd[MAXSHARDS]; /* nfd: F_NOCACHE descriptors for explicit reads */ uint8_t *map[MAXSHARDS]; size_t maplen[MAXSHARDS]; size_t n;
     lmq_tokenizer *tok;
     layer_t layer[MAXL];
@@ -283,6 +284,11 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         lmq_attn_set_gpu_alloc(lmq_mtl_alloc, lmq_mtl_free);
     }
     if (!lmq_qwen4_config_load(m->g[0], m->fd[0], &m->cfg, msg, msg_size)) goto fail;
+    m->experts_file = m->cfg.n_expert_used;
+    if (opts && opts->experts_used) {
+        if (opts->experts_used > m->cfg.n_expert_used) FAIL("--experts %u: the checkpoint routes %u experts per token, use a value from 1 to %u", opts->experts_used, m->cfg.n_expert_used, m->cfg.n_expert_used);
+        m->cfg.n_expert_used = opts->experts_used;
+    }
     { const lmq_gguf *gs[MAXSHARDS]; for (size_t i = 0; i < n_shards; i++) gs[i] = m->g[i];
       if (!lmq_qwen4_check_tensors(&m->cfg, gs, n_shards, msg, msg_size)) goto fail; }
     if (!lmq_gguf_get_string(m->g[0], m->fd[0], "general.name", m->name, sizeof m->name) || !m->name[0]) snprintf(m->name, sizeof m->name, "Qwen4");
@@ -388,7 +394,7 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
     for (uint32_t i = 0; i < c->ple_head_count && i < LMQ_NGRAM_HEADS; i++) m->ngram.head_sizes[i] = (uint32_t)c->ple_head_vocab[i];
     /* ---- ledger: charge everything the engine owns, then size the expert cache ---- */
     {
-        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false, NULL, 0 };
+        lmq_model_options o = opts ? *opts : (lmq_model_options){ 0, 0, false, false, 0, false, NULL, 0, 0 };
         m->max_context = o.max_context ? o.max_context : 8192;
         if (!o.headroom_bytes) o.headroom_bytes = 250000000ull;
         if (!lmq_budget_init(&m->ledger, o.headroom_bytes)) FAIL("headroom exceeds the engine cap");
@@ -508,6 +514,7 @@ static uint64_t snap_sig(const lmq_model *m) {
     const uint64_t v[] = { m->cfg.n_embd, m->cfg.n_layers, m->cfg.vocab, m->cfg.hc_count, m->max_context, m->run_layers, m->layer[0].recurrent, (uint64_t)m->kvopt.page_positions, m->snap_model_id };
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) { h ^= v[i]; h *= 1099511628211ull; }
     h ^= lmq_attn_kv_q8() ? 7u : 11u; h *= 1099511628211ull;
+    if (m->cfg.n_expert_used != m->experts_file) { h ^= 0x45585000u + m->cfg.n_expert_used; h *= 1099511628211ull; }   /* fewer experts give a different state; the default keeps its old signature */
     for (uint32_t il = 0; il < m->run_layers; il++) { h ^= m->layer[il].recurrent ? 1u : 2u; h *= 1099511628211ull; if (!m->layer[il].recurrent) { h ^= m->layer[il].attn.kv_half ? 3u : 5u; h *= 1099511628211ull; } }
     return h;
 }

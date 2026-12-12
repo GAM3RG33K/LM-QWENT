@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
 
     /* ours */
     lmq_set_ggml_compat(true); lmq_set_qdot(true);
-    char msg[512]; lmq_model_options mo = { 0, 0, false, false, 1024, false, NULL, 0 };
+    char msg[512]; lmq_model_options mo = { 0, 0, false, false, 1024, false, NULL, 0, 0 };
     lmq_model *m = lmq_model_open_ex((const char *const *)paths, np, &mo, msg, sizeof msg); if (!m) { fprintf(stderr, "open: %s\n", msg); return 1; }
     lmq_vision *vis = lmq_vision_open(argv[2], msg, sizeof msg); if (!vis) { fprintf(stderr, "vision: %s\n", msg); return 1; }
     lmq_vision_image img; if (!lmq_vision_encode(vis, rgb, iw, ih, IT, &img, msg, sizeof msg)) { fprintf(stderr, "encode: %s\n", msg); return 1; }

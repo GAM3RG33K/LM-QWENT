@@ -153,7 +153,7 @@ static void usage(void) {
                     "       lmq launch pi|opencode|claude|codex [--model DIR] [--port N] [-- CLIENT ARGS]   (starts lmq serve and runs the agent against it; lmq launch --list)\n"
                     "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--experts N] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 
@@ -452,7 +452,7 @@ int main(int argc, char **argv) {
     char msg[512];
     double t0 = now();
     bool exact = false, cpu_only = false;
-    lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0 };
+    lmq_model_options mopt = { 0, 0, false, false, 0, false, NULL, 0, 0 };
     if (is_chat || is_serve) lmq_attn_set_kv_q8(true);
     if ((is_chat || is_serve) && have_mf) {
         if (mf.context) mopt.max_context = mf.context;
@@ -476,6 +476,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) mopt.kv_ssd_dir = argv[i + 1];
         if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) mopt.kv_resident_pages = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
+        if (!strcmp(argv[i], "--experts") && i + 1 < argc) { const long v = strtol(argv[i + 1], NULL, 10); if (v < 1 || v > 64) { fprintf(stderr, "--experts takes a number of routed experts per token (1 to the checkpoint's count)\n"); return 2; } mopt.experts_used = (uint32_t)v; }
         if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
     if ((!strcmp(cmd, "chat") || is_serve) && !mopt.max_context) mopt.max_context = 131072;
@@ -526,7 +527,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--no-snap")) sc.snapshots = false;
             else if (!strcmp(argv[i], "--no-checkpoint")) sc.checkpoints = false;
             else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) sc.snap_dir = argv[++i];
-            else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++;     /* read before the model opened */
+            else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts")) && i + 1 < argc) i++;     /* read before the model opened */
             else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--cpu")) { }
             else { fprintf(stderr, "serve: unknown option %s\n", argv[i]); usage(); return 2; }
         }
@@ -581,7 +582,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--video-frames") && i + 1 < argc) video_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
-        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb")) && i + 1 < argc) i++; /* read before the model opens */
+        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts")) && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot") || !strcmp(argv[i], "--cpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }

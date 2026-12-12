@@ -220,3 +220,15 @@ Same command and machine as the profile above, one run each, run back to back (a
 - Early reads: before layer N+1 is routed, its router was applied to the input of layer N's MoE block on the CPU and the missing slices of the 8 best experts were read while the GPU ran layer N. The guess was right for 69% of the experts (64,496 of 93,912), the hit rate rose by two points, but the wrong 31% added 17 GB of SSD reads, and the GPU phases got slower (delta-net layers 6.0 to 8.3 s, expert step 5.5 to 7.1 s), probably because the reads compete for memory bandwidth. Net result: slower. The change was removed. An untried variant reads only the few most confident guesses; it would waste less, but the gain is bounded by the two points of hit rate seen here.
 - Output text differed after about 360 characters between the runs with and without early reads (greedy). The only change that could cause it is the order in which resident and missing experts are summed, so it is rounding, not a different model.
 - Where the time goes did not change: about half of decode is GPU work (delta-net layers, expert step), the other half host routing and SSD reads. The remaining untested levers are the IQ4_XS expert kernel's bandwidth and the delta-net layers.
+
+### Same day: fewer routed experts per token (`--experts N`)
+
+Idea from flash-moe, which runs a 35B-A3B 4-bit model with 6 experts on a 16 GB M4 Mac mini (11.5 tok/s reported). Accuracy with `build/lmq-expertkl MODEL docs/ARCHITECTURE.md K 256` (the same 256 tokens teacher forced with 8 experts and with K, Metal engine, OpenUncensored IQ4_XS):
+
+| Experts | Top-1 agreement with 8 | Mean KL | Worst KL | Perplexity | tok/s (teacher forced) |
+|---|---|---|---|---|---|
+| 8 (checkpoint) | | | | 9.66 | 10.5 to 11.5 |
+| 6 | 87.5% | 0.094 | 0.99 | 10.64 | 12.7 |
+| 4 | 74.6% | 0.399 | 2.92 | 12.62 | 14.7 |
+
+For scale: 8-bit KV against 16-bit KV is a mean KL of about 0.005 against llama.cpp, so 6 experts is a clearly visible change, not rounding. In the 300-token story (`lmq chat --experts 6`) decode went from 11.3 to 12.1 tok/s; that run read its prompt cold (snapshots made with 8 experts are not reused), so its cache hit rate was lower (79% against 85%) and the gain is understated. Kept as an option, not the default.
