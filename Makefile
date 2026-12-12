@@ -262,3 +262,7 @@ install: $(BUILD)/lmq
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/lmq
 	rm -rf $(DESTDIR)$(PREFIX)/share/lmq
+
+# Cost of a K-token verify batch against one decode step: build/lmq-verifycost MODEL_DIR TEXT_FILE [CONTEXT] [ROUNDS]
+$(BUILD)/lmq-verifycost: tests/model/verifycost.c $(MODEL_SRC) src/model/model.h | $(BUILD)
+	$(CC) -std=c11 -O2 $(WARN) -fobjc-arc $(INC) tests/model/verifycost.c $(MODEL_SRC) $(METAL_LIBS) -lm -o $@

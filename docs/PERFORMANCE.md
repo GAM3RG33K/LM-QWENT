@@ -270,3 +270,17 @@ The needle prompt above (35,312 tokens, OpenUncensored IQ4_XS, `--context 40960 
 | 1,024 blocks, `--kv-bits 8` | 282 s (125.4 tok/s) | 604 GB | 7,399 | 8.33 tok/s | 7,961 MB |
 
 All four answered both notes. Each block reads nearly every expert of each layer once, so doubling the block halves the SSD reads, but the block scratch buffers are allocated for the whole session and come out of the expert cache: 4,096-token blocks cost 2,236 slots (30%), which makes decode 12% slower and would hurt short chats that never use the larger blocks. Prefill is only 33% faster for 3.8 times fewer reads, so GPU compute now dominates prompt reading. The default stays at 1,024; a build for long-document work can raise it. 8-bit KV gives nothing at 35K either: the cache already fits, and the extra conversion makes prefill a little slower.
+
+### 2026-12-13: cost of a speculative verify batch
+
+Speculative decoding (Betelgeuse's DFlash2 draft, llama.cpp's n-gram drafts, MTP) only pays if checking K drafted tokens in one pass costs much less than K decode steps. `build/lmq-verifycost MODEL TEXT 16384 6` alternates one decode step with a K-token batch through the batched prompt path on real text (OpenUncensored IQ4_XS, M2 Pro 16 GB, 7,659 cache slots, positions 288 to 504, 6 rounds, idle machine with 2 GB of swap in use). The batch path computes no logits; the head adds about 4 ms per position.
+
+| K | Decode step | SSD per step | K-token batch | SSD per batch | Batch / decode | Batch per token |
+|---|---|---|---|---|---|---|
+| 1 | 90 ms | 85 MB | 224 ms | 67 MB | 2.5 | 224 ms |
+| 2 | 75 ms | 53 MB | 293 ms | 146 MB | 3.9 | 147 ms |
+| 4 | 83 ms | 78 MB | 437 ms | 301 MB | 5.3 | 109 ms |
+| 8 | 83 ms | 67 MB | 713 ms | 678 MB | 8.6 | 89 ms |
+| 16 | 89 ms | 81 MB | 1,106 ms | 1,284 MB | 12.4 | 69 ms |
+
+Two findings. SSD reads grow linearly with K, about 80 MB per token in a batch as in decode: consecutive tokens share few of their 8-of-256 experts per layer, so a batch saves no reads, and at 3 GB/s an 8-token batch spends at least 225 ms reading (2.7 decode steps) before any compute. And the batched path is slow for small K (224 ms for one token against 90 ms decode; most of it in the dense half, which is built for 1,024-token blocks). A draft would need about 9 of 8 tokens accepted to break even today, and even with a perfect small-batch kernel the reads alone need about 3 accepted tokens per 8-token check. Speculation stays off the plan unless the verify step only uses resident experts (as `--cache-route` does), which would no longer reproduce the target model exactly.
