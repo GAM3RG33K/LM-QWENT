@@ -257,3 +257,16 @@ Cache-aware routing: after the normal top-8 choice, a chosen expert whose slices
 In `lmq chat` (300-token story, `--no-snap`, alternating runs on a machine with 3 GB of swap in use): normal 7.6 and 9.4 tok/s, `--cache-route on` 18.5 and 18.7 tok/s; expert hits 80% to 90%, SSD reads 33.8 to 16.7 GB. The text stays coherent. Swaps far outnumber drops: when a low-weight expert is missing there is nearly always a resident one close by.
 
 Scan-resistant cache for prompts: the expert cache now has a hot and a cold list. While a prompt of 256 tokens or more is read, new slices go to the cold list, which holds at most a quarter of the slots (at least one layer's worth, 3 x 256 + 48) and recycles its own oldest; hits are not promoted. Afterwards, misses take cold slots first. `tests/unit/ecache.c` checks that a long scan leaves an earlier hot set resident. After a 9,970-token prompt (`--context 16384`), 200 generated tokens: 5.42 tok/s before, 6.67 tok/s with the cold list (identical output, it only changes which slices stay cached), 10.89 tok/s with `--cache-route on` as well. On by default; `LMQ_SCAN_PREFILL=0` turns it off.
+
+### Same day: larger prompt blocks and 8-bit KV at 35K tokens
+
+The needle prompt above (35,312 tokens, OpenUncensored IQ4_XS, `--context 40960 --no-think --temp 0`, 36 tokens generated), on an otherwise idle machine with 2.2 GB of swap in use. The block size is a build-time constant: `make build/lmq DEFS=-DLMQ_PREFILL_BLOCK=2048`.
+
+| Build | Prefill | SSD read | Expert slots | Decode after | Peak footprint |
+|---|---|---|---|---|---|
+| 1,024-token blocks (default) | 266 s (132.6 tok/s) | 604 GB | 7,399 | 8.31 tok/s | 7,961 MB |
+| 2,048-token blocks | 218 s (162.3 tok/s) | 314 GB | 6,654 | 7.70 tok/s | 7,992 MB |
+| 4,096-token blocks | 201 s (176.2 tok/s) | 161 GB | 5,163 | 7.32 tok/s | 8,091 MB |
+| 1,024 blocks, `--kv-bits 8` | 282 s (125.4 tok/s) | 604 GB | 7,399 | 8.33 tok/s | 7,961 MB |
+
+All four answered both notes. Each block reads nearly every expert of each layer once, so doubling the block halves the SSD reads, but the block scratch buffers are allocated for the whole session and come out of the expert cache: 4,096-token blocks cost 2,236 slots (30%), which makes decode 12% slower and would hurt short chats that never use the larger blocks. Prefill is only 33% faster for 3.8 times fewer reads, so GPU compute now dominates prompt reading. The default stays at 1,024; a build for long-document work can raise it. 8-bit KV gives nothing at 35K either: the cache already fits, and the extra conversion makes prefill a little slower.
