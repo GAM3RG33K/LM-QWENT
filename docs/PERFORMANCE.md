@@ -232,3 +232,13 @@ Idea from flash-moe, which runs a 35B-A3B 4-bit model with 6 experts on a 16 GB 
 | 4 | 74.6% | 0.399 | 2.92 | 12.62 | 14.7 |
 
 For scale: 8-bit KV against 16-bit KV is a mean KL of about 0.005 against llama.cpp, so 6 experts is a clearly visible change, not rounding. In the 300-token story (`lmq chat --experts 6`) decode went from 11.3 to 12.1 tok/s; that run read its prompt cold (snapshots made with 8 experts are not reused), so its cache hit rate was lower (79% against 85%) and the gain is understated. Kept as an option, not the default.
+
+Needle test with fewer experts (same day, OpenUncensored IQ4_XS, `--context 40960 --no-think --temp 0`, under `scripts/guarded_run.sh`): 35,312 tokens of the engine's own source with two hidden notes at 10% and 60% of the text, then a question asking for both. Every run answered both correctly.
+
+| Experts | Prefill | Decode after 35K tokens | Answer |
+|---|---|---|---|
+| 8 | 273.7 s (129 tok/s) | 7.74 tok/s | both notes |
+| 6 | 267.7 s (132 tok/s) | 7.75 tok/s | both notes |
+| 4 | 264.2 s (134 tok/s) | 8.50 tok/s | both notes |
+
+Prefill barely changes because each 1,024-token block reads nearly every expert of a layer anyway (about 610 GB of SSD reads per run, hit rate 42 to 46%). At this length decode is dominated by attention over the long context, so fewer experts save little there. Retrieval survived 4 experts; the accuracy loss shows up in the token-level numbers above, not in this test.
