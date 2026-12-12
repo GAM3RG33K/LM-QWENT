@@ -151,9 +151,9 @@ static void usage(void) {
                     "       lmq --version\n"
                     "       lmq warm-up [pi|opencode|claude|codex]...      (reads each installed tool's system prompt once and saves its snapshot, so the first real session starts in seconds)\n"
                     "       lmq launch pi|opencode|claude|codex [--model DIR] [--port N] [-- CLIENT ARGS]   (starts lmq serve and runs the agent against it; lmq launch --list)\n"
-                    "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint]\n"
+                    "       lmq serve MODEL_DIR [--host IP] [--port N] [--api-key KEY] [--context N] [--ram-gb N] [--kv-bits 8|16] [--effort xhigh|high|low] [--no-think] [--temp T] [--top-k K] [--top-p P] [--max-tokens N] [--no-snap] [--no-checkpoint] [--experts N] [--cache-route on|off|SKIP,MARGIN] [--prefill-block 1024|2048]\n"
                     "       lmq chat MODEL_DIR [--system TEXT] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--experts N] [--cache-route on|off|SKIP,MARGIN] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
+                    "                           [--effort xhigh|high|low|off] [--no-think] [--interactive|-i] [--context N] [--ram-fraction 0.45..0.5 | --ram-gb N] [--kv-bits 8|16] [--os-cache on|off] [--gpu] [--ggml-compat]\n                           [--kv-dir DIR] [--kv-resident PAGES]\n                           [--mmproj FILE --image FILE ... [--image-tokens N]]\n                           [--video FILE [--video-frames N] [--video-tokens N]]\n                           [--no-batch] [--exact-dot] [--cpu] [--expert-cache-mb N] [--experts N] [--cache-route on|off|SKIP,MARGIN] [--prefill-block 1024|2048] [--tools] [--tools-config FILE] [--yes-tools] [--max-rounds N] PROMPT\n");
 }
 
 
@@ -401,6 +401,23 @@ static bool set_ram_gb(double gb) {
     lmq_budget_set_cap(cap); return true;
 }
 
+/* --cache-route / modelfile cache_route: on (0.15,1.5), off, or SKIP[,MARGIN] */
+static bool apply_cache_route(const char *v) {
+    float a = 0.15f, b = 1.5f;
+    if (!strcmp(v, "off")) a = 0;
+    else if (strcmp(v, "on") && (sscanf(v, "%f,%f", &a, &b) < 1 || a < 0 || a > 1 || b < 0)) return false;
+    lmq_set_cache_route(a, b);
+    return true;
+}
+/* --prefill-block / modelfile prefill_block: 1024 or 2048 tokens */
+static unsigned g_req_pblock = 1024;
+static bool apply_prefill_block_n(unsigned n) {
+    if (n != 1024 && n != 2048) return false;
+    lmq_set_prefill_block(n); g_req_pblock = n;
+    return true;
+}
+static bool apply_prefill_block(const char *v) { return apply_prefill_block_n((unsigned)strtoul(v, NULL, 10)); }
+
 int main(int argc, char **argv) {
     lmq_rng_randomize();                           /* sampling differs from run to run; --seed N (or a request's "seed") makes it repeatable */
     if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V") || !strcmp(argv[1], "version"))) { printf("%s\n", lmq_version_string()); return 0; }
@@ -458,6 +475,8 @@ int main(int argc, char **argv) {
         if (mf.context) mopt.max_context = mf.context;
         lmq_attn_set_kv_q8(mf.kv_bits != 16);
         if (mf.ram_gb > 0 && !set_ram_gb(mf.ram_gb)) fprintf(stderr, "modelfile: ram_gb %g is outside the allowed range; using the default budget\n", mf.ram_gb);
+        if (mf.cache_route[0] && !apply_cache_route(mf.cache_route)) fprintf(stderr, "modelfile: cache_route %s is not on, off or SKIP,MARGIN; leaving it off\n", mf.cache_route);
+        if (mf.prefill_block && !apply_prefill_block_n(mf.prefill_block)) fprintf(stderr, "modelfile: prefill_block %u is not 1024 or 2048; using 1024\n", mf.prefill_block);
     }          /* chat defaults: 8-bit KV cache, 131072-token window (command-line flags override) */
     for (int i = opt0; i < argc; i++) {
         if (!strcmp(argv[i], "--context") && i + 1 < argc) mopt.max_context = (uint32_t)strtoul(argv[i + 1], NULL, 10);
@@ -476,12 +495,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kv-dir") && i + 1 < argc) mopt.kv_ssd_dir = argv[i + 1];
         if (!strcmp(argv[i], "--kv-resident") && i + 1 < argc) mopt.kv_resident_pages = (uint32_t)strtoul(argv[i + 1], NULL, 10);
         if (!strcmp(argv[i], "--mtp")) mopt.use_mtp = true;
-        if (!strcmp(argv[i], "--cache-route") && i + 1 < argc) {      /* on | off | SKIP[,MARGIN] */
-            const char *v = argv[i + 1]; float a = 0.15f, b = 1.5f;
-            if (!strcmp(v, "off")) a = 0;
-            else if (strcmp(v, "on") && (sscanf(v, "%f,%f", &a, &b) < 1 || a < 0 || a > 1 || b < 0)) { fprintf(stderr, "--cache-route takes on, off or SKIP[,MARGIN] (for example 0.15,1.5)\n"); return 2; }
-            lmq_set_cache_route(a, b);
-        }
+        if (!strcmp(argv[i], "--cache-route") && i + 1 < argc && !apply_cache_route(argv[i + 1])) { fprintf(stderr, "--cache-route takes on, off or SKIP[,MARGIN] (for example 0.15,1.5)\n"); return 2; }
+        if (!strcmp(argv[i], "--prefill-block") && i + 1 < argc && !apply_prefill_block(argv[i + 1])) { fprintf(stderr, "--prefill-block takes 1024 or 2048\n"); return 2; }
         if (!strcmp(argv[i], "--experts") && i + 1 < argc) { const long v = strtol(argv[i + 1], NULL, 10); if (v < 1 || v > 64) { fprintf(stderr, "--experts takes a number of routed experts per token (1 to the checkpoint's count)\n"); return 2; } mopt.experts_used = (uint32_t)v; }
         if (!strcmp(argv[i], "--exact-dot")) exact = true;
     }
@@ -498,6 +513,10 @@ int main(int argc, char **argv) {
     if (!m) { fprintf(stderr, "cannot open model: %s\n", msg); return 1; }
     fprintf(stderr, "model ready in %.2f s (%zu shards, %u layers, vocab %u, context window %u); footprint %.0f MB\n",
             now() - t0, np, lmq_model_layers(m), lmq_model_vocab(m), lmq_model_window(m), (double)phys_footprint() / 1e6);
+    if (g_req_pblock > 1024) {
+        if (lmq_model_prefill_block(m) == g_req_pblock) fprintf(stderr, "prompt blocks of %u tokens (borrow %u expert-cache slots while a long prompt is read)\n", g_req_pblock, lmq_model_prefill_block_slots(m));
+        else fprintf(stderr, "prompt blocks stay at 1024 tokens: %u-token blocks would need more than a third of the expert cache (GPU engine only)\n", g_req_pblock);
+    }
 
     if (is_chat && dir) {
         char sd[1100], canon[1100]; size_t nt = 0; long nw = 0;
@@ -533,7 +552,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--no-snap")) sc.snapshots = false;
             else if (!strcmp(argv[i], "--no-checkpoint")) sc.checkpoints = false;
             else if (!strcmp(argv[i], "--snap-dir") && i + 1 < argc) sc.snap_dir = argv[++i];
-            else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts") || !strcmp(argv[i], "--cache-route")) && i + 1 < argc) i++;     /* read before the model opened */
+            else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts") || !strcmp(argv[i], "--cache-route") || !strcmp(argv[i], "--prefill-block")) && i + 1 < argc) i++;     /* read before the model opened */
             else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--cpu")) { }
             else { fprintf(stderr, "serve: unknown option %s\n", argv[i]); usage(); return 2; }
         }
@@ -588,7 +607,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--video-frames") && i + 1 < argc) video_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--video-tokens") && i + 1 < argc) video_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--image-tokens") && i + 1 < argc) image_tokens = atoi(argv[++i]);
-        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts") || !strcmp(argv[i], "--cache-route")) && i + 1 < argc) i++; /* read before the model opens */
+        else if ((!strcmp(argv[i], "--context") || !strcmp(argv[i], "--kv-bits") || !strcmp(argv[i], "--ram-gb") || !strcmp(argv[i], "--os-cache") || !strcmp(argv[i], "--ram-fraction") || !strcmp(argv[i], "--kv-dir") || !strcmp(argv[i], "--kv-resident") || !strcmp(argv[i], "--expert-cache-mb") || !strcmp(argv[i], "--experts") || !strcmp(argv[i], "--cache-route") || !strcmp(argv[i], "--prefill-block")) && i + 1 < argc) i++; /* read before the model opens */
         else if (!strcmp(argv[i], "--gpu") || !strcmp(argv[i], "--ggml-compat") || !strcmp(argv[i], "--mtp") || !strcmp(argv[i], "--exact-dot") || !strcmp(argv[i], "--cpu")) { /* read before the model opens */ }
         else if (argv[i][0] != '-' && !prompt) prompt = argv[i];
         else { usage(); return 2; }
@@ -797,9 +816,10 @@ int main(int argc, char **argv) {
             }
             /* a run of plain tokens; the last prompt token goes alone through lmq_forward for its logits */
             int64_t run = 0;
-            while (!no_batch && run < LMQ_PREFILL_BLOCK && i + run < todo - 1 && !(pad >= 0 && ids[nfed + (size_t)run] == pad)) run++;
+            const int64_t pblock = (int64_t)lmq_model_prefill_block(m);
+            while (!no_batch && run < pblock && i + run < todo - 1 && !(pad >= 0 && ids[nfed + (size_t)run] == pad)) run++;
             if (run > 0) {
-                lmq_prefill_item items[LMQ_PREFILL_BLOCK];
+                lmq_prefill_item items[LMQ_PREFILL_BLOCK_MAX];
                 for (int64_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[nfed + (size_t)b], NULL, false, { 0, 0, 0 } };
                 if (!lmq_prefill(m, s, items, (size_t)run)) { fprintf(stderr, "\nforward failed at prompt token %zu\n", nfed); if (interactive) goto turn_recover; exit_code = 1; break; }
             } else {

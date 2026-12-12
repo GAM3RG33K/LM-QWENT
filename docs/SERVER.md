@@ -17,7 +17,7 @@ Defaults match the chat: 131,072-token window, 8-bit KV cache, thinking on with 
 |---|---|
 | `--host IP`, `--port N` | bind address (default 127.0.0.1) and port (default 8080) |
 | `--api-key KEY` | require this bearer token |
-| `--context N`, `--kv-bits 8\|16`, `--ram-gb N`, `--ram-fraction F`, `--os-cache on\|off`, `--expert-cache-mb N`, `--experts N`, `--cache-route on\|off\|SKIP,MARGIN` | engine settings, as for `lmq chat` |
+| `--context N`, `--kv-bits 8\|16`, `--ram-gb N`, `--ram-fraction F`, `--os-cache on\|off`, `--expert-cache-mb N`, `--experts N`, `--cache-route on\|off\|SKIP,MARGIN`, `--prefill-block 1024\|2048` | engine settings, as for `lmq chat` |
 | `--effort xhigh\|high\|low`, `--no-think` | reasoning defaults; a request can override them |
 | `--temp T`, `--top-k K`, `--top-p P`, `--max-tokens N`, `--seed S` | sampling defaults; a request can override temperature, top_p, top_k, max_tokens and seed |
 | `--no-snap`, `--no-checkpoint`, `--snap-dir DIR` | turn off the system-prompt snapshot or the rolling checkpoint, or move them (default `~/.cache/lmq`) |

@@ -284,3 +284,15 @@ Speculative decoding (Betelgeuse's DFlash2 draft, llama.cpp's n-gram drafts, MTP
 | 16 | 89 ms | 81 MB | 1,106 ms | 1,284 MB | 12.4 | 69 ms |
 
 Two findings. SSD reads grow linearly with K, about 80 MB per token in a batch as in decode: consecutive tokens share few of their 8-of-256 experts per layer, so a batch saves no reads, and at 3 GB/s an 8-token batch spends at least 225 ms reading (2.7 decode steps) before any compute. And the batched path is slow for small K (224 ms for one token against 90 ms decode; most of it in the dense half, which is built for 1,024-token blocks). A draft would need about 9 of 8 tokens accepted to break even today, and even with a perfect small-batch kernel the reads alone need about 3 accepted tokens per 8-token check. Speculation stays off the plan unless the verify step only uses resident experts (as `--cache-route` does), which would no longer reproduce the target model exactly.
+
+### 2026-12-13: `--prefill-block 2048` borrows expert-cache slots only while a prompt is read
+
+The 35,312-token needle prompt again (OpenUncensored IQ4_XS, `--context 40960 --no-think --temp 0`, 36 tokens generated, 2.5 to 3.3 GB of swap in use, all runs the same session). Blocks larger than 1,024 tokens now keep their buffers (15 scratch buffers plus the per-block PLE rows) in slots lent from the end of the expert cache for the duration of a prompt longer than 1,024 tokens (`lmq_ecache_lend`, `lmq_ecache_unlend`); outside that, the cache has all its slots.
+
+| Build | Prefill | SSD read | Slots lent | Decode after | Peak footprint |
+|---|---|---|---|---|---|
+| 1,024 (default) | 271 s (130.4 tok/s) | 604 GB | 0 | 6.38 tok/s | 7,959 MB |
+| 2,048 | 221 s (159.9 tok/s) | 314 GB | 1,521 | 6.63 tok/s | 7,973 MB |
+| 4,096, limit lifted to half the cache | 204 s (172.9 tok/s) | 160 GB | 3,042 | 7.34 tok/s | 8,057 MB |
+
+Decode after the prompt is no slower than the default (the machine was busier than in the earlier table, hence the lower absolute numbers; the earlier build-time test cost 12% decode at 4,096 because it shrank the cache for the whole session). Both hidden notes were found in every run. The 4,096 run exceeded the 8 GB engine limit by 57 MB at peak even with the PLE rows moved into the lent region (8,091 MB before that change), for 8% more prefill speed than 2,048, so `--prefill-block` accepts 1024 or 2048 only. The remaining footprint above the default grows with the block size and is not yet accounted for.

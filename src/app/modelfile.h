@@ -25,6 +25,8 @@ typedef struct {
     char system[2048];        /* empty = the default prompt, "none" = no system prompt, otherwise one line of text */
     char host[64];            /* serve */
     int port;                 /* serve */
+    char cache_route[32];     /* off, on or SKIP,MARGIN (--cache-route) */
+    unsigned prefill_block;   /* 1024 or 2048 tokens (--prefill-block) */
 } lmq_modelfile;
 
 void lmq_modelfile_defaults(lmq_modelfile *m);

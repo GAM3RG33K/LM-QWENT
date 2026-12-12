@@ -18,6 +18,13 @@ void lmq_model_set_progress(void (*cb)(void *ctx, const char *stage, uint64_t do
 /* Cache-aware routing for decode (see LMQ_CACHE_ROUTE in model.c): a chosen expert that is not in the cache and weighs
  * less than skip is swapped for a resident expert whose router logit is within margin, or dropped. skip 0 turns it off. */
 void lmq_set_cache_route(float skip, float margin);
+/* Prefill block size for models opened afterwards (GPU engine): 1024 (default) or 2048 tokens (4096 measured faster still, but its peak footprint passed the 8 GB limit). Larger blocks read each
+ * expert once per block, so long prompts read fewer bytes; their buffers borrow slots at the end of the expert cache only while a
+ * prompt longer than 1,024 tokens is processed, then hand them back empty. If the buffers would need more than a third of the
+ * cache, the model stays at 1,024. lmq_model_prefill_block reports the size in effect (feed lmq_prefill chunks of that size). */
+void lmq_set_prefill_block(uint32_t n);
+uint32_t lmq_model_prefill_block(const lmq_model *m);
+uint32_t lmq_model_prefill_block_slots(const lmq_model *m);
 
 typedef struct {
     uint64_t headroom_bytes;      /* kept free inside the 8 GB engine cap; 0 selects 250 MB */
@@ -102,6 +109,8 @@ typedef struct { uint32_t token; const float *embd; bool has_rp; uint32_t rp[3];
 #ifndef LMQ_PREFILL_BLOCK
 #define LMQ_PREFILL_BLOCK 1024
 #endif
+/* Largest block lmq_set_prefill_block accepts; callers that chunk prompts size their item arrays with it. */
+#define LMQ_PREFILL_BLOCK_MAX 2048
 bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *items, size_t n);
 
 /* Debug hook: called after each layer of every lmq_forward with the layer index

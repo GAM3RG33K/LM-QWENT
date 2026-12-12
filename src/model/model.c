@@ -50,7 +50,22 @@ typedef struct {
     /* prefill block buffers (LMQ_PREFILL_BLOCK tokens) */
     float *streams_n, *cur_n, *cur2_n, *blk_n, *inj1_n, *inj2_n, *logits_rn, *wts_n, *shc_n, *sg_n, *sa_n, *sm_n;
     uint32_t *rps_n, *tok_n, *dst_n;
+    float *ple_lent;        /* per-block PLE rows, carved from the lent cache slots (NULL: malloc per block) */
+    void *pb_saved[15];     /* the 1,024-token buffers while larger ones borrowed from the expert cache are in use */
 } gpu_ctx;
+
+/* The prefill-block buffers, in allocation order (the larger block layout carved from lent cache slots uses the same order). */
+#define PB_FIELDS(X) X(streams_n) X(cur_n) X(cur2_n) X(blk_n) X(inj1_n) X(inj2_n) X(logits_rn) X(wts_n) X(shc_n) X(sg_n) X(sa_n) X(sm_n) X(rps_n) X(tok_n) X(dst_n)
+static void **pb_field(gpu_ctx *g, int i) {
+    void **f[15]; int k = 0;
+#define PB_ADDR(name) f[k++] = (void **)&g->name;
+    PB_FIELDS(PB_ADDR)
+#undef PB_ADDR
+    return f[i];
+}
+
+static uint32_t g_pblock = 1024;     /* requested prefill block (lmq_set_prefill_block); larger than 1,024 borrows expert-cache slots while a long prompt is read */
+void lmq_set_prefill_block(uint32_t n) { g_pblock = n < 1024 ? 1024 : n > LMQ_PREFILL_BLOCK_MAX ? LMQ_PREFILL_BLOCK_MAX : n / 1024 * 1024; }
 
 typedef struct {
     bool recurrent;
@@ -81,6 +96,7 @@ struct lmq_model {
     lmq_attn_cache_opts kvopt; char *kv_dir;
     lmq_weight mtp_eh; const float *mtp_enorm, *mtp_hnorm; lmq_hc_mix_weights mtp_head;
     lmq_budget ledger; lmq_ecache *ecache; uint64_t hot_bytes, session_bytes;
+    uint32_t pb_n, pb_slots; size_t pb_sz[15], pb_bytes, pb_ple_off;   /* larger prefill block: tokens, cache slots it borrows, buffer sizes and their total (pb_n 0: off) */
     const lmq_gguf_tensor *tok_t, *ple_t; size_t tok_shard, ple_shard;
     lmq_ngram_config ngram;
     uint64_t snap_model_id;
@@ -142,6 +158,20 @@ static const float *vec(lmq_model *m, const char *name, uint64_t expect_n) {
     if (m->arena) { const float *r = (const float *)arena_put(m, f, n * sizeof *f); free(f); return r; }
     m->owned[m->n_owned++] = f;
     return f;
+}
+
+/* Byte sizes of the 15 prefill-block buffers (PB_FIELDS order) for blocks of NB tokens. */
+static void pb_sizes(const lmq_model *m, uint32_t NB, uint32_t bind_layers, size_t sz[15]) {
+    const lmq_qwen4_config *c = &m->cfg; const uint32_t U = c->n_expert_used, E = c->n_embd, HC = c->hc_count; const size_t HD = (size_t)E * HC;
+    size_t hcn = lmq_mtl_hc_scratch_floats_n(&m->head_mix, NB), gdnn = 0, attnn = 0, moen = 0;
+    for (uint32_t il = 0; il < bind_layers; il++) {
+        size_t t = lmq_mtl_hc_scratch_floats_n(&m->layer[il].attn_mix, NB); if (t > hcn) hcn = t;
+        if (m->layer[il].recurrent) { t = lmq_mtl_gdn_scratch_floats_n(&m->layer[il].gdn, NB); if (t > gdnn) gdnn = t; } else { t = lmq_mtl_attn_scratch_floats_n(&m->layer[il].attn, NB); if (t > attnn) attnn = t; }
+        t = lmq_mtl_moe_scratch_floats_n(&m->layer[il].moe, NB); if (t > moen) moen = t;
+    }
+    const size_t v[15] = { (size_t)NB * HD * 4, (size_t)NB * E * 4, (size_t)NB * E * 4, (size_t)NB * E * 4, (size_t)NB * HC * 4, (size_t)NB * HC * 4,
+        (size_t)NB * c->n_expert * 4, (size_t)NB * U * 4, hcn * 4, gdnn * 4 + 64, attnn * 4 + 64, moen * 4, (size_t)NB * 12, (size_t)NB * U * 4, (size_t)NB * U * 4 };
+    memcpy(sz, v, sizeof v);
 }
 
 /* Bytes of the GPU decode and prefill-block scratch buffers (mirrors the allocations in lmq_model_open_ex) */
@@ -447,16 +477,16 @@ lmq_model *lmq_model_open_ex(const char *const *paths, size_t n_shards, const lm
         g->s_hc = lmq_mtl_alloc(hcs * 4); g->s_gdn = lmq_mtl_alloc((gdns + 16) * 4); g->s_attn = lmq_mtl_alloc((attns + 16) * 4); g->s_moe = lmq_mtl_alloc(moes * 4);
         g->ids = lmq_mtl_alloc(3 * U * 4); g->wts = lmq_mtl_alloc(U * 4);
         g->slab = lmq_ecache_slab(m->ecache, &g->slot_bytes);
-        {   const uint32_t NB = LMQ_PREFILL_BLOCK; size_t hcn = lmq_mtl_hc_scratch_floats_n(&m->head_mix, NB), gdnn = 0, attnn = 0, moen = 0;
-            for (uint32_t il = 0; il < bind_layers; il++) {
-                size_t t = lmq_mtl_hc_scratch_floats_n(&m->layer[il].attn_mix, NB); if (t > hcn) hcn = t;
-                if (m->layer[il].recurrent) { t = lmq_mtl_gdn_scratch_floats_n(&m->layer[il].gdn, NB); if (t > gdnn) gdnn = t; } else { t = lmq_mtl_attn_scratch_floats_n(&m->layer[il].attn, NB); if (t > attnn) attnn = t; }
-                t = lmq_mtl_moe_scratch_floats_n(&m->layer[il].moe, NB); if (t > moen) moen = t;
+        {   size_t sz[15]; pb_sizes(m, LMQ_PREFILL_BLOCK, bind_layers, sz);
+            for (int i = 0; i < 15; i++) *pb_field(g, i) = lmq_mtl_alloc(sz[i]);
+            /* a larger block borrows the end of the expert cache while a long prompt is read (at most a third of the slots) */
+            if (g_pblock > LMQ_PREFILL_BLOCK && m->ecache && g->slot_bytes) {
+                pb_sizes(m, g_pblock, bind_layers, m->pb_sz); m->pb_bytes = 0;
+                for (int i = 0; i < 15; i++) m->pb_bytes += (m->pb_sz[i] + 255) / 256 * 256;
+                m->pb_ple_off = m->pb_bytes; m->pb_bytes += (size_t)g_pblock * c->ple_layer_dim * LMQ_NGRAM_HEADS * 4;     /* the PLE rows of a block live there too, so the borrowed memory covers all of the larger block */
+                const uint64_t ns = (m->pb_bytes + g->slot_bytes - 1) / g->slot_bytes; const uint32_t total = lmq_ecache_stats_get(m->ecache).slots;
+                if (ns <= total / 3) { m->pb_n = g_pblock; m->pb_slots = (uint32_t)ns; }
             }
-            g->streams_n = lmq_mtl_alloc((size_t)NB * HD * 4); g->cur_n = lmq_mtl_alloc((size_t)NB * E * 4); g->cur2_n = lmq_mtl_alloc((size_t)NB * E * 4); g->blk_n = lmq_mtl_alloc((size_t)NB * E * 4);
-            g->inj1_n = lmq_mtl_alloc((size_t)NB * HC * 4); g->inj2_n = lmq_mtl_alloc((size_t)NB * HC * 4); g->logits_rn = lmq_mtl_alloc((size_t)NB * c->n_expert * 4); g->wts_n = lmq_mtl_alloc((size_t)NB * U * 4);
-            g->shc_n = lmq_mtl_alloc(hcn * 4); g->sg_n = lmq_mtl_alloc(gdnn * 4 + 64); g->sa_n = lmq_mtl_alloc(attnn * 4 + 64); g->sm_n = lmq_mtl_alloc(moen * 4);
-            g->rps_n = lmq_mtl_alloc((size_t)NB * 12); g->tok_n = lmq_mtl_alloc((size_t)NB * U * 4); g->dst_n = lmq_mtl_alloc((size_t)NB * U * 4);
             if (!g->streams_n || !g->cur_n || !g->cur2_n || !g->blk_n || !g->inj1_n || !g->inj2_n || !g->logits_rn || !g->wts_n || !g->shc_n || !g->sg_n || !g->sa_n || !g->sm_n || !g->rps_n || !g->tok_n || !g->dst_n) FAIL("cannot allocate GPU prefill buffers");
         }
         if (!g->streams || !g->cur || !g->cur2 || !g->blk || !g->inj1 || !g->inj2 || !g->mixed || !g->logits_r || !g->logits || !g->s_hc || !g->s_gdn || !g->s_attn || !g->s_moe || !g->ids || !g->wts) FAIL("cannot allocate GPU scratch memory");
@@ -693,6 +723,8 @@ static lmq_mtl_cmd *gpu_encode_head(const lmq_model *m) {
  * outside the top-k whose logit is within MARGIN of it, or else dropped; at most 2 changes per layer. The weights are
  * the softmax over the final set, as the model would compute it for that set. Decode only; prefill is unchanged. */
 static int g_car_on = -1; static float g_car_skip = 0.05f, g_car_margin = 0.5f;
+uint32_t lmq_model_prefill_block(const lmq_model *m) { return m && m->pb_n ? m->pb_n : LMQ_PREFILL_BLOCK; }
+uint32_t lmq_model_prefill_block_slots(const lmq_model *m) { return m ? m->pb_slots : 0; }
 void lmq_set_cache_route(float skip, float margin) { g_car_on = skip > 0; if (skip > 0) g_car_skip = skip; if (margin >= 0) g_car_margin = margin; }
 static bool expert_resident(const lmq_model *m, uint32_t il, uint32_t e) {
     for (uint32_t w = 0; w < 3; w++) if (!lmq_ecache_has(m->ecache, (il * 3u + w) * m->cfg.n_expert + e)) return false;
@@ -877,7 +909,7 @@ bool lmq_forward_embd(const lmq_model *m, lmq_session *s, const float *embd, uin
 static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it, size_t nsz) {
     gpu_ctx *g = m->gx; const lmq_qwen4_config *c = &m->cfg;
     const uint32_t n = (uint32_t)nsz, E = c->n_embd, HC = c->hc_count, U = c->n_expert_used, NE = c->n_expert, NL = m->run_layers; const size_t HD = (size_t)E * HC, PD = (size_t)c->ple_layer_dim * LMQ_NGRAM_HEADS;
-    float *ple = malloc(n * PD * 4);
+    float *ple = g->ple_lent ? g->ple_lent : malloc(n * PD * 4);
     uint32_t *toks = malloc((size_t)n * sizeof *toks), *rows_all = malloc((size_t)n * LMQ_NGRAM_HEADS * sizeof *rows_all);
     bool ok = ple && toks && rows_all;
     lmq_ngram_history h = s->hist; uint32_t np = s->next_pos; double tw = wall();
@@ -996,7 +1028,8 @@ static bool gpu_prefill_block(const lmq_model *m, lmq_session *s, const lmq_pref
     END_SPEC();
     lmq_mtl_sync();
     if (ok) { s->hist = h; s->pos += n; s->next_pos = np; memcpy(s->h_last, g->streams_n + (size_t)(n - 1) * HD, HD * sizeof(float)); }
-    free(ple); free(toks); free(rows_all);
+    if (ple != g->ple_lent) free(ple);
+    free(toks); free(rows_all);
     return ok;
 }
 
@@ -1013,17 +1046,26 @@ bool lmq_prefill(const lmq_model *m, lmq_session *s, const lmq_prefill_item *it,
         /* a long prompt streams nearly every expert through the cache: keep those reads on the cache's cold list (a quarter
          * of the slots, at least one layer's worth) so the slices decoding uses most survive it. LMQ_SCAN_PREFILL=0 turns it off. */
         static int scan_on = -1; if (scan_on < 0) { const char *e = getenv("LMQ_SCAN_PREFILL"); scan_on = !(e && *e == '0'); }
+        /* a larger block (--prefill-block) for a prompt longer than the default one: its buffers live in expert-cache slots lent for this call */
+        gpu_ctx *g = m->gx; uint8_t *lent = m->pb_n && n > LMQ_PREFILL_BLOCK ? lmq_ecache_lend(m->ecache, m->pb_slots) : NULL;
+        const size_t NB = lent ? m->pb_n : LMQ_PREFILL_BLOCK;
+        if (lent) {
+            memset(lent, 0, m->pb_bytes); size_t off = 0;
+            for (int i = 0; i < 15; i++) { g->pb_saved[i] = *pb_field(g, i); *pb_field(g, i) = lent + off; off += (m->pb_sz[i] + 255) / 256 * 256; }
+            g->ple_lent = (float *)(lent + m->pb_ple_off);
+        }
         const uint32_t slots = m->ecache ? lmq_ecache_stats_get(m->ecache).slots : 0, need = 3u * c->n_expert + 48u, cap = slots / 4 > need ? slots / 4 : need;
         const bool scan = scan_on && n >= 256 && slots >= 2 * cap;
         if (scan) lmq_ecache_set_scan(m->ecache, true, cap);
         bool ok = true;
         while (n && ok) {
-            const size_t B = n < LMQ_PREFILL_BLOCK ? n : LMQ_PREFILL_BLOCK;
+            const size_t B = n < NB ? n : NB;
             if (s->pos + B > m->max_context) { ok = false; break; }
             if (!gpu_prefill_block(m, s, it, B)) { ok = false; break; }
             it += B; n -= B;
         }
         if (scan) lmq_ecache_set_scan(m->ecache, false, 0);
+        if (lent) { lmq_mtl_sync(); for (int i = 0; i < 15; i++) *pb_field(g, i) = g->pb_saved[i]; g->ple_lent = NULL; lmq_ecache_unlend(m->ecache); }
         if (!ok) return false;
         if (!n) return true;
     }

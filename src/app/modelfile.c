@@ -13,6 +13,7 @@ void lmq_modelfile_defaults(lmq_modelfile *m) {
     m->context = 131072; m->kv_bits = 8; m->ram_gb = 0; m->think = 1; snprintf(m->effort, sizeof m->effort, "low");
     m->temp = 0.7f; m->top_k = 20; m->top_p = 0.95f; m->max_tokens = 32768; m->tools = 1; snprintf(m->permissions, sizeof m->permissions, "ask");
     snprintf(m->host, sizeof m->host, "127.0.0.1"); m->port = 8080;
+    snprintf(m->cache_route, sizeof m->cache_route, "off"); m->prefill_block = 1024;
 }
 
 static bool is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
@@ -56,6 +57,8 @@ bool lmq_modelfile_load(const char *path, lmq_modelfile *m, char *err, size_t en
         else if (!strcmp(k, "system")) snprintf(m->system, sizeof m->system, "%s", !strcmp(val, "default") ? "" : val);
         else if (!strcmp(k, "host")) snprintf(m->host, sizeof m->host, "%s", val);
         else if (!strcmp(k, "port")) m->port = atoi(val) > 0 ? atoi(val) : m->port;
+        else if (!strcmp(k, "cache_route")) snprintf(m->cache_route, sizeof m->cache_route, "%s", val);
+        else if (!strcmp(k, "prefill_block")) m->prefill_block = (unsigned)strtoul(val, NULL, 10);
     }
     fclose(f); return true;
 }
@@ -81,9 +84,15 @@ bool lmq_modelfile_save(const char *path, const lmq_modelfile *m, char *err, siz
         "# system prompt (default, none, or one line of text)\n"
         "tools %s\npermissions %s\nvision %s\nsystem %s\n\n"
         "# serve\n"
-        "host %s\nport %d\n",
+        "host %s\nport %d\n\n"
+        "# speed options (both off by default)\n"
+        "# cache_route: on lets a token use a near-equal expert already in memory instead of a low-weight one that must be read\n"
+        "#   from the SSD (about 2x faster generation on the 4-bit file, perplexity +6%%); off, on, or SKIP,MARGIN such as 0.10,1.0\n"
+        "# prefill_block: 2048 reads long prompts in bigger blocks (about a quarter faster); the extra memory is borrowed\n"
+        "#   from the expert cache only while a long prompt is read. 1024 = off\n"
+        "cache_route %s\nprefill_block %u\n",
         m->model_dir, m->context, m->kv_bits, m->ram_gb, m->think ? "on" : "off", m->effort, (double)m->temp, m->top_k, (double)m->top_p, m->max_tokens,
-        m->tools ? "on" : "off", m->permissions, m->mmproj[0] ? m->mmproj : "off", m->system[0] ? m->system : "default", m->host, m->port);
+        m->tools ? "on" : "off", m->permissions, m->mmproj[0] ? m->mmproj : "off", m->system[0] ? m->system : "default", m->host, m->port, m->cache_route, m->prefill_block);
     const bool ok = fclose(f) == 0;
     if (!ok || rename(tmp, path)) { snprintf(err, en, "cannot write %s", path); remove(tmp); return false; }
     return true;

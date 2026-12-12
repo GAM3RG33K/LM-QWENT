@@ -89,6 +89,30 @@ int main(void) {
         lmq_ecache_free(sc);
     }
 
+    /* lending the end of the slab as scratch: those slots lose their keys, are never refilled while lent, and come back empty */
+    {
+        lmq_budget ll; lmq_budget_init(&ll, 0); lmq_ecache *lc = lmq_ecache_new(&ll, 10 * SLOT, SLOT, 100);   /* 10 slots */
+        for (uint32_t k = 0; k < 10; k++) lmq_ecache_get(lc, k, fd, (k % 8) * 256, 200);
+        uint32_t sb; const uint8_t *slab = lmq_ecache_slab(lc, &sb);
+        CHECK(lmq_ecache_lend(lc, 6) == NULL, "lent more than half the slots");
+        uint8_t *lent = lmq_ecache_lend(lc, 4);
+        CHECK(lent == slab + (size_t)6 * sb, "lent region is not the last 4 slots");
+        CHECK(lmq_ecache_lend(lc, 1) == NULL, "lent twice");
+        CHECK(lmq_ecache_stats_get(lc).slots == 6 && lmq_ecache_stats_get(lc).used == 6, "stats while lent: slots %u used %u", lmq_ecache_stats_get(lc).slots, lmq_ecache_stats_get(lc).used);
+        memset(lent, 0xAB, (size_t)4 * sb);
+        for (uint32_t k = 20; k < 40; k++) { const uint8_t *p = lmq_ecache_get(lc, k, fd, (k % 8) * 256, 200); CHECK(p && p < lent, "key %u placed in a lent slot", k); }
+        { lmq_prefetch *h; uint32_t keys[8]; int fds2[8]; uint64_t offs2[8]; uint32_t nb2[8];
+          for (int i = 0; i < 8; i++) { keys[i] = 50 + (uint32_t)i; fds2[i] = fd; offs2[i] = (uint64_t)(i % 8) * 256; nb2[i] = 200; }
+          h = lmq_ecache_prefetch_begin(lc, 8, keys, fds2, offs2, nb2, NULL); CHECK(lmq_prefetch_end(h), "prefetch while lent failed"); }
+        for (size_t i = 0; i < (size_t)4 * sb; i++) if (lent[i] != 0xAB) { CHECK(0, "lent memory overwritten at byte %zu", i); break; }
+        lmq_ecache_unlend(lc);
+        CHECK(lmq_ecache_stats_get(lc).slots == 10, "slots not restored");
+        const uint8_t *p = lmq_ecache_get(lc, 90, fd, 0, 200);
+        CHECK(p >= slab + (size_t)6 * sb, "returned slots are not refilled first");
+        CHECK(p && memcmp(p, data, 200) == 0, "read into a returned slot wrong");
+        lmq_ecache_free(lc);
+    }
+
     /* ledger limits */
     lmq_budget small; lmq_budget_init(&small, 7999999000ull);  /* only 1000 usable bytes */
     CHECK(lmq_ecache_new(&small, 5 * SLOT, SLOT, 10) == NULL && small.reserved_bytes == 0, "cache created beyond the ledger");

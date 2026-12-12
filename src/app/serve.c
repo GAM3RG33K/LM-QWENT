@@ -487,9 +487,10 @@ static int prefill_to(server *S, const int32_t *ids, size_t target, out_ctx *o, 
     }
     while (S->nfed < target) {
         if (g_stop || !o->alive || peer_closed(o->fd)) { o->alive = false; if (pan_on) { pan.stop = true; pthread_join(th, NULL); wu_clear(stderr, &pan.lines); } return PF_ABORT; }
-        size_t run = target - S->nfed; if (run > LMQ_PREFILL_BLOCK) run = LMQ_PREFILL_BLOCK;
+        const size_t pblock = lmq_model_prefill_block(S->m);
+        size_t run = target - S->nfed; if (run > pblock) run = pblock;
         const bool grid = grid_on(S); if (grid) { const size_t to_edge = GRID_TOKENS - S->nfed % GRID_TOKENS; if (run > to_edge) run = to_edge; }
-        lmq_prefill_item items[LMQ_PREFILL_BLOCK];
+        static lmq_prefill_item items[LMQ_PREFILL_BLOCK_MAX];     /* one session at a time; too big for a thread's stack */
         for (size_t b = 0; b < run; b++) items[b] = (lmq_prefill_item){ (uint32_t)ids[S->nfed + b], NULL, false, { 0, 0, 0 } };
         if (!lmq_prefill(S->m, S->s, items, run)) { if (pan_on) { pan.stop = true; pthread_join(th, NULL); wu_clear(stderr, &pan.lines); } return PF_FAIL; }
         memcpy(S->fed + S->nfed, ids + S->nfed, run * sizeof *ids); S->nfed += run;

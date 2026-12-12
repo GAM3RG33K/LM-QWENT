@@ -19,6 +19,7 @@ struct lmq_ecache {
     uint8_t *cold;            /* slot is on the cold list: filled while scan mode was on and not used since */
     uint32_t ncold, cold_cap; /* cold slots, and how many a scan may hold before it evicts its own */
     bool scan;
+    uint32_t lent;            /* slots at the end of the slab lent out as scratch (lmq_ecache_lend): on no list, never refilled */
     uint32_t used;
     lmq_ecache_stats st;
 };
@@ -53,7 +54,28 @@ static void insert_new(lmq_ecache *c, int32_t s) { unlink_slot(c, s); push_list(
 
 void lmq_ecache_set_scan(lmq_ecache *c, bool on, uint32_t cold_cap) {
     if (!c) return;
-    c->scan = on && cold_cap > 0 && cold_cap < c->n_slots; c->cold_cap = cold_cap;
+    c->scan = on && cold_cap > 0 && cold_cap < c->n_slots - c->lent; c->cold_cap = cold_cap;
+}
+
+uint8_t *lmq_ecache_lend(lmq_ecache *c, uint32_t n) {
+    if (!c || c->lent || !n || n > c->n_slots / 2) return NULL;
+    for (uint32_t s = c->n_slots - n; s < c->n_slots; s++) {
+        const int32_t k = c->key_of_slot[s];
+        if (k >= 0) { c->slot_of_key[k] = -1; c->key_of_slot[s] = -1; c->used--; }
+        c->fresh[s] = 0; unlink_slot(c, (int32_t)s); c->cold[s] = 0;
+    }
+    c->lent = n; c->st.slots = c->n_slots - n;
+    return c->mem + (size_t)(c->n_slots - n) * c->slot_bytes;
+}
+
+void lmq_ecache_unlend(lmq_ecache *c) {
+    if (!c || !c->lent) return;
+    for (uint32_t s = c->n_slots - c->lent; s < c->n_slots; s++) {      /* empty: at the least recent end of the hot list, so they are refilled first */
+        c->cold[s] = 0; c->next[s] = -1; c->prev[s] = c->tail[0];
+        if (c->tail[0] >= 0) c->next[c->tail[0]] = (int32_t)s; else c->head[0] = (int32_t)s;
+        c->tail[0] = (int32_t)s;
+    }
+    c->lent = 0; c->st.slots = c->n_slots;
 }
 
 lmq_ecache *lmq_ecache_new(lmq_budget *ledger, uint64_t capacity_bytes, uint32_t slot_bytes, uint32_t n_keys) { return lmq_ecache_new_with(ledger, capacity_bytes, slot_bytes, n_keys, NULL, NULL); }
@@ -136,7 +158,7 @@ static void run_p(void *ctx) {
 }
 
 lmq_prefetch *lmq_ecache_prefetch_begin(lmq_ecache *c, size_t n, const uint32_t *keys, const int *fds, const uint64_t *offsets, const uint32_t *nbytes, int *job_of_req) {
-    if (n > c->n_slots) n = c->n_slots;
+    if (n > c->n_slots - c->lent) n = c->n_slots - c->lent;
     lmq_prefetch *h = calloc(1, sizeof *h);
     if (!h) return NULL;
     h->c = c; h->jobs = calloc(n ? n : 1, sizeof(pjob));
