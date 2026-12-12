@@ -4,6 +4,8 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+## 0.2.4 - 2026-12-12
+
 ### Added
 - `--4bit` for the downloaders: `lmq setup --4bit`, `scripts/download_tui.py MODEL_DIR --4bit` and `scripts/verify_qwen4.py MODEL_DIR --download-only --4bit` fetch both 4-bit checkpoints (Unsloth `UD-IQ4_XS`, 32.0 GB, into `MODEL_DIR/standard-iq4xs`, and OpenUncensored `IQ4_XS`, 32.2 GB, into `MODEL_DIR/uncensored-iq4xs`, each with its vision projector) instead of the default 1-bit one; with `--uncensored` only the uncensored one. New downloader profiles `standard-iq4xs` and `uncensored-iq4xs` (pinned revision, size and SHA-256). The model loader also finds shards in a `UD-IQ4_XS` sub-folder, and `lmq setup` now sets the vision projector file for the uncensored checkpoints.
 - Repetition control for every client. While the model thinks, a mild repeat penalty (1.08 over the last 512 tokens) is applied unless the request sets its own `repeat_penalty`, `repetition_penalty`, `presence_penalty` or `frequency_penalty` (then those apply to the whole reply). Thinking is also limited: by the request's `thinking_budget`, `thinking_token_budget`, `max_thinking_tokens`, `reasoning.max_tokens` or Anthropic `budget_tokens`, otherwise by effort (low 2,048, high 8,192, xhigh 24,576 tokens), never more than half of the reply budget. When the limit is reached, or the last tokens are one block repeated four times, the server closes the thinking block for the model and it goes on to the answer. Checked on the OpenUncensored model: a 150-token budget cut the thinking and the reply was a normal answer.
