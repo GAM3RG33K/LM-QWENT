@@ -6,15 +6,15 @@ All notable changes are listed here. Dates are YYYY-MM-DD.
 
 ## 0.2.4 - 2026-12-12
 
-### Added
-- `--4bit` for the downloaders: `lmq setup --4bit`, `scripts/download_tui.py MODEL_DIR --4bit` and `scripts/verify_qwen4.py MODEL_DIR --download-only --4bit` fetch both 4-bit checkpoints (Unsloth `UD-IQ4_XS`, 32.0 GB, into `MODEL_DIR/standard-iq4xs`, and OpenUncensored `IQ4_XS`, 32.2 GB, into `MODEL_DIR/uncensored-iq4xs`, each with its vision projector) instead of the default 1-bit one; with `--uncensored` only the uncensored one. New downloader profiles `standard-iq4xs` and `uncensored-iq4xs` (pinned revision, size and SHA-256). The model loader also finds shards in a `UD-IQ4_XS` sub-folder, and `lmq setup` now sets the vision projector file for the uncensored checkpoints.
-- Repetition control for every client. While the model thinks, a mild repeat penalty (1.08 over the last 512 tokens) is applied unless the request sets its own `repeat_penalty`, `repetition_penalty`, `presence_penalty` or `frequency_penalty` (then those apply to the whole reply). Thinking is also limited: by the request's `thinking_budget`, `thinking_token_budget`, `max_thinking_tokens`, `reasoning.max_tokens` or Anthropic `budget_tokens`, otherwise by effort (low 2,048, high 8,192, xhigh 24,576 tokens), never more than half of the reply budget. When the limit is reached, or the last tokens are one block repeated four times, the server closes the thinking block for the model and it goes on to the answer. Checked on the OpenUncensored model: a 150-token budget cut the thinking and the reply was a normal answer.
+What's new
 
-### Fixed
-- `lmq launch opencode` could answer with another model. opencode 2.x serves its clients from a background service that never reads the config `lmq launch` points it to, and it also reuses the model you picked last, so a run answered from a cloud model while the local server sat idle. `lmq launch` now starts opencode with `--standalone` (a private service that uses our config), names `lmq/qwen4` with `--model`, and the config limits opencode to the lmq provider and uses it for the small title model too. Found in a test run whose answer came from `subq-savant-1.4-free`.
-- `lmq launch` now warns when the client finished without sending a single request to the server, so an answer from another model cannot pass unnoticed.
-- Other clients' thinking settings were ignored too. The server now also reads `reasoning: {effort | enabled}` (OpenRouter style) and `thinking: {type}` or a bare `thinking` string (z.ai / DeepSeek style) on chat requests, and on the Anthropic endpoint `thinking: {type: "enabled", budget_tokens}` (up to 4096 tokens = low, up to 24000 = high, more = xhigh) and `output_config.effort`. Before, only `thinking: disabled` was read there, so Claude Code could turn thinking off but never choose a level. Checked on the OpenUncensored model through both endpoints.
-- Thinking could not be turned off from pi. The pi entry written by `lmq launch pi` set `supportsReasoningEffort` to false, so pi sent no thinking setting at all and the server fell back to its default (thinking on). The entry now sets `supportsReasoningEffort: true` and `thinkingFormat: "qwen"`, and the server accepts the top-level `enable_thinking` field that format sends. Existing installs: re-run `lmq launch pi`, or add those two keys to the `lmq` entry's `compat` in `~/.pi/agent/models.json`. Checked on the OpenUncensored model: `enable_thinking: false` (top-level or inside `chat_template_kwargs`) and `reasoning_effort: "none"` give 0 thinking characters; `enable_thinking: true` thinks.
+- New --4bit option for the downloaders: lmq setup --4bit fetches both 4-bit models (standard and uncensored, about 32 GB each) instead of the 1-bit one. Add --uncensored to get only the uncensored one
+- Replies that go round in circles, in answers and in tool calls, are now cut short and the model moves on
+- Thinking now has a limit (set by the client or by the effort level) and a mild repeat penalty applies while the model thinks
+- Thinking settings sent by more clients (OpenRouter, z.ai and Anthropic style, including Claude Code) are now respected
+- Fixed: thinking could not be turned off from pi. If you already use pi, run lmq launch pi again
+- Fixed: lmq launch opencode could answer with a different model than the local one
+- lmq launch now warns when the client finished without sending any request to the server
 
 ## 0.2.3 - 2026-12-10
 
