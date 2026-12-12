@@ -205,3 +205,18 @@ One run, M2 Pro 16 GB, macOS 26.6, `LMQ_PROF=1 lmq chat MODEL --max-tokens 300 -
 - Where the time goes (decode): GPU busy 15.3 s (50 ms per token: delta-net layers 5.5 s, attention 2.3 s, expert step 6.3 s, head 1.2 s); host routing plus expert reads from the SSD 12.0 s (40 ms per token); the rest is waiting for the dense half and encoding. The 1-bit file spends about 26 ms of GPU time and about 13 ms on the host.
 - Experts: 80% hits over the whole run (prefill included, where the cache starts cold), 35.1 GB read from the SSD, peak footprint 7,885 MB, all 5,412 cache slots used. Prefill of the 231-token prompt: 8 s, of which 5.4 s were expert reads.
 - Reading: both halves grew. GPU time per token is about twice the 1-bit file's, and misses cost three times as much on the host side because each 4-bit expert slice is larger and the cache holds fewer experts. Untested ideas, in order: free memory for more cache slots (smaller `--context`, `--kv-bits 8`) and see whether the hit rate and decode speed move; start the next layer's expert reads while the GPU runs the current one; check the IQ4_XS expert kernel's bandwidth against the 133 to 190 GB/s of the K-quants.
+
+### Same day: `--kv-bits 8` and early reads for the next layer on the 4-bit checkpoint (both measured, neither kept)
+
+Same command and machine as the profile above, one run each, run back to back (a first `--kv-bits 8` run overlapped with a compile and was discarded).
+
+| Run | tok/s | Expert hits | SSD read | Peak footprint |
+|---|---|---|---|---|
+| default (16-bit KV), earlier run | 11.1 | 80.0% | 35.1 GB | 7,885 MB |
+| `--kv-bits 8` | 10.1 | 84.9% | 24.8 GB | 7,883 MB |
+| `--kv-bits 8` + early reads for the next layer | 9.2 | 86.9% | 42.1 GB | 7,884 MB |
+
+- `--kv-bits 8`: no gain. The footprint at load (6,193 MB) and the number of cache slots (5,412) did not change, so the cache is not sized by the KV format at this context. The hit rate differences between runs come from how much of the prompt was reused from a snapshot, so they are not comparable. At a 20-token prompt the KV cache is tiny anyway; a long-context run may differ.
+- Early reads: before layer N+1 is routed, its router was applied to the input of layer N's MoE block on the CPU and the missing slices of the 8 best experts were read while the GPU ran layer N. The guess was right for 69% of the experts (64,496 of 93,912), the hit rate rose by two points, but the wrong 31% added 17 GB of SSD reads, and the GPU phases got slower (delta-net layers 6.0 to 8.3 s, expert step 5.5 to 7.1 s), probably because the reads compete for memory bandwidth. Net result: slower. The change was removed. An untried variant reads only the few most confident guesses; it would waste less, but the gain is bounded by the two points of hit rate seen here.
+- Output text differed after about 360 characters between the runs with and without early reads (greedy). The only change that could cause it is the order in which resident and missing experts are summed, so it is rounding, not a different model.
+- Where the time goes did not change: about half of decode is GPU work (delta-net layers, expert step), the other half host routing and SSD reads. The remaining untested levers are the IQ4_XS expert kernel's bandwidth and the delta-net layers.
